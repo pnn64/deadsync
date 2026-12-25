@@ -156,6 +156,35 @@ macro_rules! fma_leaf {
     };
 }
 
+/// `value as f32`, with nothing left over in the rest of the register.
+///
+/// The AVX conversion keeps the other lanes of an old register. The compiler
+/// knows that they are unused and still computes with all four, and a small
+/// integer left there is a denormal float: some processors then take over a
+/// hundred cycles for one addition. Writing zeros to those lanes in the source
+/// has no effect, because the optimizer removes them again.
+#[inline(always)]
+fn whole_f32(value: i32) -> f32 {
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[allow(
+        unsafe_code,
+        reason = "an empty assembly block hides the register from the optimizer"
+    )]
+    {
+        use std::arch::{asm, x86_64};
+        // SAFETY: every x86_64 processor has SSE, and the block does nothing.
+        unsafe {
+            let mut lanes = x86_64::_mm_cvtsi32_ss(x86_64::_mm_setzero_ps(), value);
+            asm!("/* {0} */", inout(xmm_reg) lanes, options(pure, nomem, nostack, preserves_flags));
+            x86_64::_mm_cvtss_f32(lanes)
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    {
+        value as f32
+    }
+}
+
 #[derive(Default)]
 struct FrameBuilder {
     items: Vec<DrawItem>,
@@ -181,25 +210,55 @@ impl FrameBuilder {
         self.items.reserve(additional);
     }
 
-    fn append_retained(&mut self, cached: &Self, sprite_start: u32, order_counter: &mut u32) {
+    #[inline(always)]
+    fn append_retained(
+        &mut self,
+        cached: &Self,
+        sprite_start: u32,
+        camera: u8,
+        order_counter: &mut u32,
+    ) {
         self.has_encoded_vertex_colors |= cached.has_encoded_vertex_colors;
         let mesh_start = saturating_u32(self.meshes.len());
         let textured_mesh_start = saturating_u32(self.textured_meshes.len());
         self.meshes.extend(cached.meshes.iter().cloned());
-        self.textured_meshes
-            .extend(cached.textured_meshes.iter().cloned());
+        self.append_textured_meshes(&cached.textured_meshes);
 
-        self.items.extend(cached.items.iter().map(|item| {
-            let mut item = *item;
+        let item_start = self.items.len();
+        self.items.extend_from_slice(&cached.items);
+        for item in &mut self.items[item_start..] {
             item.payload_index = match item.kind {
                 DrawKind::Sprite => item.payload_index.saturating_add(sprite_start),
                 DrawKind::Mesh => item.payload_index.saturating_add(mesh_start),
                 DrawKind::TexturedMesh => item.payload_index.saturating_add(textured_mesh_start),
             };
             item.order = *order_counter;
+            item.camera = camera;
             *order_counter = order_counter.saturating_add(1);
-            item
-        }));
+        }
+    }
+
+    /// Clones each payload straight into its slot. `Vec::extend` would build a
+    /// payload of over 200 bytes on the stack and call `memcpy` for each.
+    #[inline(always)]
+    #[allow(
+        unsafe_code,
+        reason = "sets the length after filling the reserved slots"
+    )]
+    fn append_textured_meshes(&mut self, source: &[Option<TexturedMeshPayload>]) {
+        self.textured_meshes.reserve(source.len());
+        let slots = &mut self.textured_meshes.spare_capacity_mut()[..source.len()];
+        for (slot, payload) in slots.iter_mut().zip(source) {
+            slot.write(payload.as_ref().map(|payload| TexturedMeshPayload {
+                vertices: payload.vertices.clone(),
+                ..*payload
+            }));
+        }
+        // SAFETY: the loop initialized the `source.len()` slots after the old end.
+        unsafe {
+            self.textured_meshes
+                .set_len(self.textured_meshes.len() + source.len());
+        }
     }
 
     fn truncate(&mut self, len: usize) {
@@ -1689,6 +1748,9 @@ impl ComposeScratch {
     pub fn clear_retained_frames(&mut self) {
         self.retained_frames.entries.clear();
         self.retained_frames.stats = RetainedFrameCacheStats::default();
+        for target in &mut self.render_target_scratches {
+            target.clear_retained_frames();
+        }
     }
 
     #[must_use]
@@ -1788,23 +1850,31 @@ struct RetainedFrameKey {
     blend: u8,
 }
 
+#[derive(Default)]
 struct CachedRetainedFrame {
+    /// Fragment revision and texture generation this output was composed from.
+    /// Constant for a fragment that never changes.
+    stamp: (u64, u64),
     builder: FrameBuilder,
     sprite_instances: Vec<renderer::SpriteInstanceRaw>,
+    /// Own copies of vertices that live in rotating or recycled buffers.
+    vertices: Vec<Arc<Vec<renderer::TexturedMeshVertex>>>,
 }
 
-/// Precomposed immutable actor fragments owned by the gameplay compose scratch.
+/// Precomposed actor fragments owned by the gameplay compose scratch.
 ///
 /// Owner/thread model: the game/render frame loop is the sole owner and caller.
 /// Lifetime: one song, cleared explicitly before gameplay prewarm. Capacity: 64
 /// placement variants. Warmup: gameplay's transition prewarm composes every
 /// retained fragment once. A hit copies typed payloads and compact items and
 /// does not traverse actors or query text layout. A miss composes once and
-/// inserts if capacity remains. Saturation bypasses insertion; there is no scan,
+/// inserts if capacity remains. A live fragment that was refilled, or whose
+/// textures may have changed, composes once and replaces its entry in place,
+/// reusing the entry's buffers. Saturation bypasses insertion; there is no scan,
 /// eviction, or destruction on live frames. Entries are destroyed on the next
 /// song transition. Counters are exposed through `retained_frame_stats`. Hit
-/// cost is linear only in the fragment's final draw count; misses are
-/// bounded by the immutable child count supplied by the screen.
+/// cost is linear only in the fragment's final draw count; misses are bounded by
+/// the child count supplied by the screen.
 #[derive(Default)]
 struct RetainedFrameCache {
     entries: HashMap<RetainedFrameKey, CachedRetainedFrame, deadlib_hash::FxBuildHasher>,
@@ -2062,7 +2132,7 @@ fn finish_frame_core(
                 let identity = tmesh_identity(vertices, geom_cache_key);
                 let additive_texture = instance.additive_texture;
                 let instance_start = saturating_u32(tmesh_instances.len());
-                tmesh_instances.push(*instance);
+                push_copy(tmesh_instances, instance);
                 let geometry = push_tmesh_geometry(
                     std::mem::replace(
                         vertices,
@@ -2102,7 +2172,7 @@ fn finish_frame_core(
                         break;
                     };
                     clear_depth_after = payload.clear_depth_after;
-                    tmesh_instances.push(payload.instance);
+                    push_copy(tmesh_instances, &payload.instance);
                     object_count += 1;
                 }
                 ops.push(renderer::DrawOp::TexturedMesh(renderer::TexturedMeshRun {
@@ -2130,6 +2200,13 @@ fn finish_frame_core(
     }
     builder.clear();
     sprite_stats
+}
+
+/// `Vec::push` passes a large value through the stack, and reading it back there
+/// waits for the stores of the first copy. This copies straight into the vector.
+#[inline(always)]
+fn push_copy<T: Copy>(out: &mut Vec<T>, value: &T) {
+    out.extend_from_slice(std::slice::from_ref(value));
 }
 
 fn push_tmesh_geometry(
@@ -4519,18 +4596,15 @@ fn resolve_text_layout_placement(
         return None;
     }
 
-    let block_w_logical_even = quantize_up_even_i32(layout.max_logical_width_i) as f32;
-    let cap_height = if layout.font_height > 0 {
-        layout.font_height as f32
-    } else {
-        layout.line_spacing as f32
-    };
+    let block_w_logical_even = whole_f32(quantize_up_even_i32(layout.max_logical_width_i));
     let block_h_logical_i = text_block_height_i(layout.font_height, layout.line_spacing, num_lines);
-    let block_h_logical = if block_h_logical_i > 0 {
-        block_h_logical_i as f32
+    let block_h_logical = whole_f32(if block_h_logical_i > 0 {
+        block_h_logical_i
+    } else if layout.font_height > 0 {
+        layout.font_height
     } else {
-        cap_height
-    };
+        layout.line_spacing
+    });
 
     let [sx, sy] = if fit_width.is_some()
         || fit_height.is_some()
@@ -4551,9 +4625,6 @@ fn resolve_text_layout_placement(
         return None;
     }
 
-    // Whole vectors with zeroed spare lanes: left to itself the compiler pairs
-    // these up with stale register contents in the unused lanes, and a denormal
-    // there costs a microcode assist per text.
     let size = Vector4::new(block_w_logical_even, block_h_logical, 0.0, 0.0)
         * Vector4::new(sx, sy, 0.0, 0.0);
     let origin =
@@ -5169,7 +5240,7 @@ fn transient_text_mesh_core(
             break;
         }
         pen_y_logical += layout.font_height;
-        let baseline_local_logical = pen_y_logical as f32;
+        let baseline_local_logical = whole_f32(pen_y_logical);
         let mut pen_x_logical =
             start_x_logical(text_align, block_w_logical_even, line.width_i32 as f32);
         let glyph_end = (line.glyph_start + line.glyph_len).min(visible_glyphs);
@@ -5193,7 +5264,7 @@ fn transient_text_mesh_core(
                 builders,
                 recycled_vertices,
                 texture_page,
-                pen_x_logical as f32 + glyph.offset[0],
+                whole_f32(pen_x_logical) + glyph.offset[0],
                 baseline_local_logical + glyph.offset[1],
                 glyph.size,
                 glyph.uv_scale,
@@ -5545,16 +5616,26 @@ fn retained_frame_key(
     }
 }
 
+/// Copies the output composed since `object_start` into `cached`, whose buffers
+/// are reused. Returns `None` when that output cannot be retained.
 fn capture_retained_frame(
+    cached: &mut CachedRetainedFrame,
     objects: &FrameBuilder,
     sprite_instances: &[renderer::SpriteInstanceRaw],
     object_start: usize,
     sprite_start: usize,
-) -> Option<CachedRetainedFrame> {
+) -> Option<()> {
     let sprite_start_u32 = u32::try_from(sprite_start).ok()?;
     let items = objects.items.get(object_start..)?;
-    let mut cached_builder = FrameBuilder::default();
+    let CachedRetainedFrame {
+        stamp: _,
+        builder: cached_builder,
+        sprite_instances: cached_sprites,
+        vertices: own_vertices,
+    } = cached;
+    cached_builder.clear();
     cached_builder.reserve(items.len());
+    let mut own_used = 0;
     // Copy the compact headers and typed payloads directly. Capturing never
     // edits geometry, so it needs no detached EditableDraw representation.
     for &source in items {
@@ -5575,14 +5656,27 @@ fn capture_retained_frame(
                     .textured_meshes
                     .get(source.payload_index as usize)?
                     .as_ref()?;
-                if matches!(
-                    payload.vertices,
-                    renderer::TexturedMeshVertices::Transient(_)
-                ) {
-                    return None;
-                }
+                let vertices = match &payload.vertices {
+                    renderer::TexturedMeshVertices::Shared(vertices) => {
+                        renderer::TexturedMeshVertices::Shared(Arc::clone(vertices))
+                    }
+                    // Prepared text rotates its buffers and a transient buffer
+                    // returns to the pool, so neither may be held here. The copy
+                    // gets the same capacity, so longer text needs no growth.
+                    renderer::TexturedMeshVertices::Transient(source) => {
+                        retained_vertex_copy(own_vertices, &mut own_used, source)
+                    }
+                    renderer::TexturedMeshVertices::Reusable(source) => {
+                        retained_vertex_copy(own_vertices, &mut own_used, source)
+                    }
+                };
                 let index = saturating_u32(cached_builder.textured_meshes.len());
-                cached_builder.textured_meshes.push(Some(payload.clone()));
+                cached_builder
+                    .textured_meshes
+                    .push(Some(TexturedMeshPayload {
+                        vertices,
+                        ..*payload
+                    }));
                 index
             }
         };
@@ -5591,21 +5685,53 @@ fn capture_retained_frame(
             item.vertex_color_encoding != actors::VertexColorEncoding::Float;
         cached_builder.items.push(item);
     }
-    Some(CachedRetainedFrame {
-        builder: cached_builder,
-        sprite_instances: sprite_instances.get(sprite_start..)?.to_vec(),
-    })
+    cached_sprites.clear();
+    cached_sprites.extend_from_slice(sprite_instances.get(sprite_start..)?);
+    Some(())
 }
 
-fn append_retained_frame(
+/// Copies `source` into the next of the entry's own buffers. A buffer that an
+/// unfinished frame still draws from is left to that frame.
+fn retained_vertex_copy(
+    buffers: &mut Vec<Arc<Vec<renderer::TexturedMeshVertex>>>,
+    used: &mut usize,
+    source: &Vec<renderer::TexturedMeshVertex>,
+) -> renderer::TexturedMeshVertices {
+    let index = *used;
+    *used += 1;
+    if index == buffers.len() {
+        buffers.push(Arc::default());
+    } else if Arc::get_mut(&mut buffers[index]).is_none() {
+        buffers[index] = Arc::default();
+    }
+    let buffer = Arc::get_mut(&mut buffers[index]).expect("the buffer was just made unique");
+    buffer.clear();
+    buffer.reserve(source.capacity());
+    buffer.extend_from_slice(source);
+    renderer::TexturedMeshVertices::Reusable(Arc::clone(&buffers[index]))
+}
+
+fma_leaf! {
+    fn append_retained_frame = append_retained_frame_core(
+        cached: &CachedRetainedFrame,
+        camera: u8,
+        order_counter: &mut u32,
+        out: &mut FrameBuilder,
+        sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
+    )
+}
+
+#[inline(always)]
+fn append_retained_frame_core(
     cached: &CachedRetainedFrame,
+    camera: u8,
     order_counter: &mut u32,
     out: &mut FrameBuilder,
     sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
 ) {
     let sprite_start = sprite_instances.len().min(u32::MAX as usize) as u32;
     sprite_instances.extend_from_slice(&cached.sprite_instances);
-    out.append_retained(&cached.builder, sprite_start, order_counter);
+    out.append_retained(&cached.builder, sprite_start, camera, order_counter);
 }
 
 #[inline(always)]
@@ -7471,14 +7597,26 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
     let rect = place_actor_rect(place, *align, *offset, *size);
     let layer = place.base_z.saturating_add(*z);
     let child_style = place.style.child(*tint, *blend);
-    let cacheable = place.camera == 0 && pass.masks.is_empty();
+    // Draw items name their camera, and nothing else in them depends on it.
+    let cacheable = pass.masks.is_empty();
     let key = retained_frame_key(frame.id(), rect, pass.m, layer, child_style);
+    let stamp = if frame.is_live() {
+        (frame.revision(), pass.texture_cache.generation)
+    } else {
+        (0, 0)
+    };
 
     if cacheable {
         let RetainedFrameCache { entries, stats } = &mut pass.scratch.retained_frames;
-        if let Some(cached) = entries.get(&key) {
+        if let Some(cached) = entries.get(&key).filter(|cached| cached.stamp == stamp) {
             stats.hits = stats.hits.saturating_add(1);
-            append_retained_frame(cached, pass.order_counter, pass.out, pass.sprite_instances);
+            append_retained_frame(
+                cached,
+                place.camera,
+                pass.order_counter,
+                pass.out,
+                pass.sprite_instances,
+            );
             return;
         }
         stats.misses = stats.misses.saturating_add(1);
@@ -7503,16 +7641,28 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
     if !cacheable || pass.cameras.len() != camera_start || pass.masks.len() != mask_start {
         return;
     }
-    let Some(cached) =
-        capture_retained_frame(pass.out, pass.sprite_instances, object_start, sprite_start)
-    else {
-        return;
+    let RetainedFrameCache { entries, stats } = &mut pass.scratch.retained_frames;
+    let full = entries.len() >= MAX_RETAINED_FRAME_ENTRIES;
+    let mut entry = match entries.entry(key) {
+        Entry::Occupied(entry) => entry,
+        Entry::Vacant(_) if full => {
+            stats.saturated = stats.saturated.saturating_add(1);
+            return;
+        }
+        Entry::Vacant(entry) => entry.insert_entry(CachedRetainedFrame::default()),
     };
-    let cache = &mut pass.scratch.retained_frames;
-    if cache.entries.len() < MAX_RETAINED_FRAME_ENTRIES {
-        cache.entries.insert(key, cached);
-    } else {
-        cache.stats.saturated = cache.stats.saturated.saturating_add(1);
+    let cached = entry.get_mut();
+    cached.stamp = stamp;
+    if capture_retained_frame(
+        cached,
+        pass.out,
+        pass.sprite_instances,
+        object_start,
+        sprite_start,
+    )
+    .is_none()
+    {
+        entry.remove();
     }
 }
 
@@ -15023,6 +15173,200 @@ mod tests {
             scratch.retained_frame_stats(),
             super::RetainedFrameCacheStats::default()
         );
+    }
+
+    fn live_frame_children(value: &str, count: u32, z: i16) -> Vec<Actor> {
+        let sprite = |x: f32| {
+            let mut actor = test_sprite(SpriteSource::Texture("live_frame_tex".into()));
+            let Actor::Sprite { offset, z: own, .. } = &mut actor else {
+                unreachable!("test sprite actor remains a sprite");
+            };
+            *offset = [x, 4.0];
+            *own = z;
+            actor
+        };
+        let mut prepared = test_stroked_text_actor();
+        let Actor::Text { content, .. } = &mut prepared else {
+            unreachable!("test text actor remains text");
+        };
+        *content = TextContent::frame_inline_slot(
+            InlineText::copy_from(value).expect("test value fits inline"),
+            3,
+        );
+        let transient = test_numeric_actor(TextContent::inline_u32(count));
+        let camera = Actor::Camera {
+            view_proj: Matrix4::from_scale(Vector3::new(0.5, 0.25, 1.0)),
+            children: vec![sprite(2.0), transient.clone()],
+        };
+        vec![sprite(1.0), prepared, transient, camera]
+    }
+
+    #[test]
+    fn live_retained_frames_compose_like_plain_actors() {
+        let fonts = font::FontMap::from_iter([
+            ("test", test_font_split_pages()),
+            ("numeric", test_numeric_font()),
+        ]);
+        let metrics = Metrics {
+            left: 0.0,
+            right: 640.0,
+            top: 240.0,
+            bottom: -240.0,
+        };
+        let camera = Matrix4::from_scale(Vector3::new(2.0, 1.0, 1.0));
+        let mut texture_ctx = TestTextureContext {
+            generation: 1,
+            ..TestTextureContext::default()
+        };
+        texture_ctx.handles.insert("live_frame_tex".into(), 7);
+        // Every step names the content, whether that rebuilds the fragment, the
+        // texture generation, and whether the fragment sits under a camera.
+        let steps = [
+            ("A", 1, true, 1, false),
+            ("A", 1, false, 1, false),
+            ("A", 1, false, 1, true),
+            ("BAB", 1234, true, 1, true),
+            ("BAB", 1234, false, 1, false),
+            ("BAB", 1234, false, 2, false),
+            ("", 0, true, 2, false),
+            ("ABBA", 98_765, true, 2, false),
+            ("ABBA", 98_765, false, 2, true),
+        ];
+        // With a nested camera the output is composed again on every frame.
+        for nested_camera in [false, true] {
+            let mut live = RetainedActorFrame::live();
+            let mut live_cache = TextLayoutCache::new(8);
+            let mut live_scratch = ComposeScratch::default();
+            let mut plain_cache = TextLayoutCache::new(8);
+            let mut plain_scratch = ComposeScratch::default();
+            let mut composed_generation = 0;
+            let mut expected_misses = 0;
+            for (value, count, refill, generation, under_camera) in steps {
+                let mut children = live_frame_children(value, count, 3);
+                if !nested_camera {
+                    children.pop();
+                }
+                if refill {
+                    RetainedActorFrame::refill(&mut live, |kept| {
+                        kept.clear();
+                        kept.extend(children.iter().cloned());
+                    });
+                }
+                expected_misses +=
+                    u32::from(refill || nested_camera || generation != composed_generation);
+                composed_generation = generation;
+                texture_ctx.generation = generation;
+                texture_ctx
+                    .handles
+                    .insert("live_frame_tex".into(), 6 + generation);
+
+                // Other text drawn from the same prepared slot must not reach
+                // the retained copy.
+                let mut other = live_frame_children("AAB", 5, 1);
+                other.truncate(2);
+                let screen = |inner: Vec<Actor>| {
+                    let mut actors = other.clone();
+                    if under_camera {
+                        actors.push(Actor::Camera {
+                            view_proj: camera,
+                            children: inner,
+                        });
+                    } else {
+                        actors.extend(inner);
+                    }
+                    actors
+                };
+                let mut actual = build_screen_cached_with_scratch_and_texture_context(
+                    &screen(vec![RetainedActorFrame::actor(&live)]),
+                    [0.0; 4],
+                    &metrics,
+                    &fonts,
+                    0.0,
+                    &mut live_cache,
+                    &mut live_scratch,
+                    &texture_ctx,
+                );
+                let mut expected = build_screen_cached_with_scratch_and_texture_context(
+                    &screen(children),
+                    [0.0; 4],
+                    &metrics,
+                    &fonts,
+                    0.0,
+                    &mut plain_cache,
+                    &mut plain_scratch,
+                    &texture_ctx,
+                );
+                assert_test_frames_equal(&expected, &actual);
+                live_scratch.recycle_frame(&mut actual);
+                plain_scratch.recycle_frame(&mut expected);
+            }
+            let stats = live_scratch.retained_frame_stats();
+            assert_eq!(stats.misses, expected_misses);
+            assert_eq!(stats.hits + stats.misses, steps.len() as u32);
+            assert_eq!(stats.entries, u32::from(!nested_camera));
+        }
+    }
+
+    #[test]
+    fn static_retained_frames_outlive_texture_generations() {
+        let metrics = Metrics {
+            left: 0.0,
+            right: 100.0,
+            top: 100.0,
+            bottom: 0.0,
+        };
+        let fonts = font::FontMap::default();
+        let actors = [RetainedActorFrame::actor(&Arc::new(
+            RetainedActorFrame::new(vec![test_sprite(SpriteSource::Solid)]),
+        ))];
+        let mut text_cache = TextLayoutCache::new(1);
+        let mut scratch = ComposeScratch::default();
+        for generation in 1..=3 {
+            let mut frame = build_screen_cached_with_scratch_and_texture_context(
+                &actors,
+                [0.0; 4],
+                &metrics,
+                &fonts,
+                0.0,
+                &mut text_cache,
+                &mut scratch,
+                &TestTextureContext {
+                    generation,
+                    ..TestTextureContext::default()
+                },
+            );
+            scratch.recycle_frame(&mut frame);
+        }
+        let stats = scratch.retained_frame_stats();
+        assert_eq!((stats.hits, stats.misses, stats.entries), (2, 1, 1));
+    }
+
+    #[test]
+    fn refilling_a_shared_live_frame_leaves_the_capture_alone() {
+        let sprite = || test_sprite(SpriteSource::Solid);
+        let mut live = RetainedActorFrame::live();
+        RetainedActorFrame::refill(&mut live, |children| children.push(sprite()));
+        let captured = Arc::clone(&live);
+        RetainedActorFrame::refill(&mut live, |children| {
+            assert!(children.is_empty());
+            children.extend([sprite(), sprite()]);
+        });
+
+        assert_eq!(captured.children().len(), 1);
+        assert_eq!(live.children().len(), 2);
+        assert_eq!(live.id(), captured.id());
+        assert!(live.revision() > captured.revision());
+    }
+
+    #[test]
+    fn whole_f32_converts_like_a_cast() {
+        let edges = [0, 1, -1, 16_777_217, -16_777_219, i32::MIN, i32::MAX];
+        for value in edges
+            .into_iter()
+            .chain((i32::MIN..=i32::MAX).step_by(65_537))
+        {
+            assert_eq!(super::whole_f32(value).to_bits(), (value as f32).to_bits());
+        }
     }
 
     #[test]

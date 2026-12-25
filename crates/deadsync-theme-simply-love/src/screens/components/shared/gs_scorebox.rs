@@ -13,6 +13,7 @@ use deadsync_theme::color::{JudgmentColorRole as Role, JudgmentPalette};
 use deadsync_theme::views::ScoreboxSideView;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub(crate) const SCOREBOX_NUM_ENTRIES: usize = 5;
@@ -142,7 +143,11 @@ struct GameplayScoreboxPane {
 #[derive(Default)]
 pub(crate) struct GameplayScoreboxPlan {
     panes: Vec<GameplayScoreboxPane>,
+    /// Tells apart the plans that take turns on one side.
+    revision: u64,
 }
+
+static NEXT_PLAN_REVISION: AtomicU64 = AtomicU64::new(1);
 
 impl GameplayScoreboxPlan {
     pub(crate) fn new_with_palette(
@@ -158,7 +163,20 @@ impl GameplayScoreboxPlan {
             panes: snapshot.map_or_else(Vec::new, |snapshot| {
                 gameplay_panes_from_snapshot(snapshot, filter, palette)
             }),
+            revision: NEXT_PLAN_REVISION.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The pane shown alone and unmoving at this time. There is none while two
+    /// panes crossfade, or while the drifting golf pattern is up.
+    pub(crate) fn steady_pane(&self, elapsed_seconds: f32) -> Option<usize> {
+        let cycle = scorebox_cycle_state(self.panes.len(), elapsed_seconds);
+        let pane = self.panes.get(cycle.cur_idx)?;
+        (cycle.cur_idx == cycle.next_idx && pane.kind != PaneKind::Golf).then_some(cycle.cur_idx)
     }
 
     pub(crate) fn push_actors(

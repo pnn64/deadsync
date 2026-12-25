@@ -1,4 +1,5 @@
 use super::*;
+use deadlib_collection::move_front;
 
 // Ordinary charts share the native field/HUD buffers and segment iterator with
 // scripted charts, but do not evaluate actor timelines, proxies or Lua cameras.
@@ -153,10 +154,15 @@ pub(super) fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: Notesk
         });
         scratch.notefield_underlay_actors[player].clear();
         scratch.notefield_underlay_draws[player].clear();
-        scratch.notefield_underlay_actors[player]
-            .extend(scratch.notefield_hud_actor_scratch[player].drain(..hud_parts.underlay_actors));
-        scratch.notefield_underlay_draws[player].extend(
-            scratch.notefield_hud_flat_draw_scratch[player].drain(..hud_parts.underlay_draws),
+        move_front(
+            &mut scratch.notefield_hud_actor_scratch[player],
+            hud_parts.underlay_actors,
+            &mut scratch.notefield_underlay_actors[player],
+        );
+        move_front(
+            &mut scratch.notefield_hud_flat_draw_scratch[player],
+            hud_parts.underlay_draws,
+            &mut scratch.notefield_underlay_draws[player],
         );
     }
     if !view.hide_gameplay_hud {

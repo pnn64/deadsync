@@ -2384,8 +2384,15 @@ pub(crate) fn song_time_ns_to_seconds(time_ns: SongTimeNs) -> f32 {
     (time_ns as f64 * 1.0e-9) as f32
 }
 
+#[inline]
 pub(crate) fn song_time_ns_delta_seconds(lhs: SongTimeNs, rhs: SongTimeNs) -> f32 {
-    ((i128::from(lhs) - i128::from(rhs)) as f64 * 1.0e-9) as f32
+    // Two times in one song are close enough for 64 bits. Only invalid ones need
+    // the wide subtraction, whose conversion is a library call.
+    let delta = lhs.checked_sub(rhs).map_or_else(
+        || (i128::from(lhs) - i128::from(rhs)) as f64,
+        |delta| delta as f64,
+    );
+    (delta * 1.0e-9) as f32
 }
 
 #[cfg(test)]

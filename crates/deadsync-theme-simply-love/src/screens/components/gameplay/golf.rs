@@ -1,14 +1,15 @@
 use crate::act;
 use crate::fonts::machine_font_key;
 use crate::i18n::tr;
-use crate::screens::gameplay::GameplayScreenView;
+use crate::screens::gameplay::{GameplayCoreState, GameplayScreenView};
 use deadlib_present::actors::Actor;
 use deadlib_present::cache::{TextCache, cached_text, text_cache_with_capacity};
 use deadsync_config::theme::MachineFont;
+use deadsync_core::input::MAX_PLAYERS;
 use deadsync_profile::PlayerSide;
 use deadsync_rules::golf::GolfScore;
 use deadsync_theme::FontRole;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 thread_local! {
     static PAR_TEXT: RefCell<TextCache<(Option<u64>, u64)>> = RefCell::new(text_cache_with_capacity(128));
@@ -16,6 +17,33 @@ thread_local! {
 }
 
 pub(crate) const COLOR: [f32; 4] = [0.2, 0.8, 0.2, 1.0];
+
+/// The pars of the charts being played. Finding one takes a lock and splits the
+/// song path, so the game thread keeps it until a library scan replaces pars.
+#[derive(Default)]
+pub(crate) struct ChartPars([Cell<(u64, Option<f64>)>; MAX_PLAYERS]);
+
+impl ChartPars {
+    #[inline]
+    pub(crate) fn get(&self, state: &GameplayCoreState, player: usize) -> Option<f64> {
+        let revision = deadsync_chart::golf::revision();
+        let (kept, par) = self.0[player].get();
+        if kept == revision {
+            return par;
+        }
+        self.find(state, player, revision)
+    }
+
+    #[cold]
+    fn find(&self, state: &GameplayCoreState, player: usize, revision: u64) -> Option<f64> {
+        let par = deadsync_chart::golf::par(
+            &state.song().simfile_path,
+            &state.charts()[player].difficulty,
+        );
+        self.0[player].set((revision, par));
+        par
+    }
+}
 
 pub(crate) fn format_par(par: Option<f64>) -> String {
     par.map_or_else(
@@ -64,8 +92,8 @@ pub(crate) fn score(state: &impl GameplayScreenView, player: usize) -> Option<(G
     if !profile.show_golf_score {
         return None;
     }
-    let chart = state.chart(player)?;
-    let par = deadsync_chart::golf::par(&state.song().simfile_path, &chart.difficulty);
+    state.chart(player)?;
+    let par = state.presentation().golf_pars().get(state, player);
     if par.is_none() && !profile.golf_all_charts {
         return None;
     }

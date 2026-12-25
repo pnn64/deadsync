@@ -561,9 +561,9 @@ pub enum Actor {
         blend: Option<BlendMode>,
     },
 
-    /// Immutable actor children whose composed output may be retained by the
-    /// song-local composition cache. The wrapper stays compact and may change
-    /// placement, visibility, tint, blend, and z without rebuilding children.
+    /// Actor children whose composed output may be retained by the song-local
+    /// composition cache. The wrapper stays compact and may change placement,
+    /// visibility, tint, blend, and z without rebuilding children.
     RetainedFrame {
         align: [f32; 2],
         offset: [f32; 2],
@@ -1074,21 +1074,37 @@ pub fn actor_tree_stats(actors: &[Actor]) -> ActorTreeStats {
     stats
 }
 
-/// Song-owned immutable presentation fragment.
+/// Song-owned presentation fragment.
 ///
 /// The screen state owns this value for one song and may emit cheap
 /// `Actor::RetainedFrame` wrappers every frame. Children must not depend on a
 /// frame clock; animation belongs in the wrapper's compact live values or in a
 /// separate dynamic actor fragment. Composition output is retained outside this
 /// value and is explicitly cleared at gameplay prewarm/transition boundaries.
+///
+/// A fragment made by `new` never changes. One made by `live` holds content
+/// that changes now and then, such as a count: its owner calls `refill`, which
+/// tells the composer to replace what it kept.
 #[derive(Debug)]
 pub struct RetainedActorFrame {
     id: u64,
-    children: Arc<[Actor]>,
+    revision: u64,
+    live: bool,
+    children: Vec<Actor>,
 }
 
 impl RetainedActorFrame {
     pub fn new(children: Vec<Actor>) -> Self {
+        Self::with_children(children, false)
+    }
+
+    /// An empty fragment for its owner to fill.
+    #[must_use]
+    pub fn live() -> Arc<Self> {
+        Arc::new(Self::with_children(Vec::new(), true))
+    }
+
+    fn with_children(children: Vec<Actor>, live: bool) -> Self {
         debug_assert!(
             children.iter().all(Actor::retained_static),
             "retained actor frames cannot contain frame-clock animation"
@@ -1097,13 +1113,63 @@ impl RetainedActorFrame {
             id: NEXT_RETAINED_FRAME_ID
                 .fetch_add(1, Ordering::Relaxed)
                 .max(1),
-            children: Arc::from(children),
+            revision: 0,
+            live,
+            children,
+        }
+    }
+
+    /// Rebuilds a live fragment in place. `build` receives the previous children
+    /// so it can reuse their storage. They are missing while a capture still
+    /// shares the fragment, which then keeps its own copy.
+    pub fn refill(frame: &mut Arc<Self>, build: impl FnOnce(&mut Vec<Actor>)) {
+        debug_assert!(frame.live, "static retained frames never change");
+        if Arc::get_mut(frame).is_none() {
+            *frame = Arc::new(Self {
+                children: Vec::new(),
+                ..**frame
+            });
+        }
+        let this = Arc::get_mut(frame).expect("the fragment was just made unique");
+        this.revision += 1;
+        build(&mut this.children);
+        debug_assert!(
+            this.children.iter().all(Actor::retained_static),
+            "retained actor frames cannot contain frame-clock animation"
+        );
+    }
+
+    /// The wrapper that draws a fragment in its parent's own space.
+    #[inline(always)]
+    #[must_use]
+    pub fn actor(frame: &Arc<Self>) -> Actor {
+        Actor::RetainedFrame {
+            align: [0.0, 0.0],
+            offset: [0.0, 0.0],
+            size: [SizeSpec::Fill, SizeSpec::Fill],
+            frame: Arc::clone(frame),
+            z: 0,
+            tint: [1.0; 4],
+            blend: None,
+            visible: true,
         }
     }
 
     #[inline(always)]
     pub(crate) const fn id(&self) -> u64 {
         self.id
+    }
+
+    #[inline(always)]
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Whether the owner may refill this fragment.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        self.live
     }
 
     #[inline(always)]

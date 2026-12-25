@@ -10432,7 +10432,7 @@ return Def.ActorFrame {
                 );
 
                 assert_eq!(
-                    screen_gameplay::gameplay_score_leader_alphas(&state.gameplay),
+                    screen_gameplay::gameplay_score_leader_alphas(&state),
                     [1.0, 1.0]
                 );
 
@@ -10442,13 +10442,13 @@ return Def.ActorFrame {
                 state.players_runtime.players[1].scoring_counts[excellent] = 1;
                 assert!(state.display_itg_score_percent(0) > state.display_itg_score_percent(1));
                 assert_eq!(
-                    screen_gameplay::gameplay_score_leader_alphas(&state.gameplay),
+                    screen_gameplay::gameplay_score_leader_alphas(&state),
                     [1.0, 0.65]
                 );
 
                 state.update_profile(1, |profile| profile.show_ex_score = true);
                 assert_eq!(
-                    screen_gameplay::gameplay_score_leader_alphas(&state.gameplay),
+                    screen_gameplay::gameplay_score_leader_alphas(&state),
                     [1.0, 1.0]
                 );
             },

@@ -8,13 +8,17 @@ use crate::screens::components::gameplay::score_counter::{
 use crate::screens::components::gameplay::step_stats_gifs;
 use crate::screens::components::shared::heart_rate;
 use crate::screens::gameplay::GameplayCoreState;
-use crate::screens::gameplay::{self as gameplay_screen, DensityGraphRenderState, GameplayScreenView};
+use crate::screens::gameplay::{
+    self as gameplay_screen, DensityGraphRenderState, GameplayPresentation, GameplayScreenView,
+};
 use crate::step_stats as step_stats_theme;
 use crate::step_stats::{
-    STEP_STATS_BANNER_H, STEP_STATS_BANNER_W, StepStatsGraphRect, StepStatsPaneLayout,
-    StepStatsPaneParams, StepStatsSongInfoSlide,
+    STEP_STATS_BANNER_H, STEP_STATS_BANNER_W, StepStatsFramePlacement, StepStatsGraphRect,
+    StepStatsPaneLayout, StepStatsPaneParams, StepStatsPaneRect, StepStatsSongInfoSlide,
+    StepStatsSpritePlacement,
 };
 use deadlib_assets::AssetView;
+use deadlib_math::Mat4;
 use deadlib_present::actors::{Actor, InlineText, SizeSpec, TextAlign, TextContent};
 use deadlib_present::compose::{
     ComposeScratch, TextLayoutCache, prewarm_prepared_inline_text_slot,
@@ -27,13 +31,14 @@ use deadlib_render_core::BlendMode;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_profile as profile_data;
 use deadsync_profile_gameplay::score_display_mode_from_profile;
-use deadsync_rules::judgment::{self, JudgeGrade};
+use deadsync_rules::judgment::JudgeGrade;
 use deadsync_rules::timing::LiveTimingSnapshot;
 use deadsync_theme::FontRole;
 use deadsync_theme::color::{JudgmentColorRole, JudgmentPalette};
 use std::cell::RefCell;
 use std::sync::{Arc, LazyLock};
 
+use super::fragment::{CameraScope, Derived, Fragment};
 use super::{
     FRAME_TEXT_LIVE_TIMING_BASE, FRAME_TEXT_STATS_COUNT_LEFT_BASE,
     FRAME_TEXT_STATS_COUNT_RIGHT_BASE, FRAME_TEXT_STATS_COUNT_ROWS, FRAME_TEXT_TIME_BASE,
@@ -42,6 +47,7 @@ use super::{
 
 const PEAK_NPS_GRAPH_PAD: f32 = 4.0;
 const PEAK_NPS_ALPHA: f32 = 0.75;
+const VERSUS_Z: i16 = 110;
 const DISABLED_WINDOW_RGBA: [f32; 4] = color::JUDGMENT_FA_PLUS_WHITE_EVAL_DIM_RGBA;
 const GAME_TIME_WIDTH_BASELINE_SLOT: usize = 4;
 const PADDED_NUM_SLOT_COUNT: usize = FRAME_TEXT_STATS_COUNT_ROWS as usize * 3;
@@ -178,26 +184,6 @@ const JUDGMENT_LABELS: [LookupKey; 6] = [
     lookup_key("Gameplay", "JudgmentMiss"),
 ];
 
-const STANDARD_JUDGMENT_ROLES: [JudgmentColorRole; 6] = [
-    JudgmentColorRole::FantasticBlue,
-    JudgmentColorRole::Excellent,
-    JudgmentColorRole::Great,
-    JudgmentColorRole::Decent,
-    JudgmentColorRole::WayOff,
-    JudgmentColorRole::Miss,
-];
-
-#[inline(always)]
-fn standard_judgment_color(palette: JudgmentPalette, index: usize) -> [f32; 4] {
-    palette.color(STANDARD_JUDGMENT_ROLES[index.min(STANDARD_JUDGMENT_ROLES.len() - 1)])
-}
-
-#[inline(always)]
-fn standard_judgment_dim_color(palette: JudgmentPalette, index: usize) -> [f32; 4] {
-    palette
-        .gameplay_dim_color(STANDARD_JUDGMENT_ROLES[index.min(STANDARD_JUDGMENT_ROLES.len() - 1)])
-}
-
 const STEP_INFO_LABELS: [LookupKey; 4] = [
     lookup_key("Gameplay", "SongInfoSong"),
     lookup_key("Gameplay", "SongInfoArtist"),
@@ -243,6 +229,8 @@ pub(crate) struct GameplayStatsTextPlan {
     descriptions: [[Arc<str>; 2]; MAX_PLAYERS],
     description_counts: [u8; MAX_PLAYERS],
     peak_nps: [Arc<str>; MAX_PLAYERS],
+    /// Counts the changes of `peak_nps`; everything else is fixed for the song.
+    peak_nps_revision: u32,
     blue_window: [Arc<str>; MAX_PLAYERS],
     blue_window_ms: [f32; MAX_PLAYERS],
 }
@@ -307,6 +295,7 @@ impl GameplayStatsTextPlan {
             descriptions,
             description_counts,
             peak_nps,
+            peak_nps_revision: 0,
             blue_window,
             blue_window_ms,
         }
@@ -333,17 +322,20 @@ impl GameplayStatsTextPlan {
             .map_or_else(|| Arc::clone(&EMPTY_STATS_TEXT), Arc::clone)
     }
 
+    /// Which of the player's descriptions is shown. They take turns every two seconds.
     #[inline(always)]
-    fn description(&self, player: usize, elapsed: f32) -> Arc<str> {
-        let Some(values) = self.descriptions.get(player) else {
-            return Arc::from("");
-        };
-        let count = usize::from(self.description_counts[player]);
-        if count == 0 {
-            return Arc::clone(&values[0]);
+    fn description_index(&self, player: usize, elapsed: f32) -> usize {
+        match self.description_counts.get(player) {
+            Some(&count) if count > 1 => (elapsed / 2.0) as usize % usize::from(count),
+            _ => 0,
         }
-        let index = ((elapsed / 2.0).floor() as usize) % count;
-        Arc::clone(&values[index])
+    }
+
+    fn description(&self, player: usize, index: usize) -> Arc<str> {
+        self.descriptions
+            .get(player)
+            .and_then(|values| values.get(index))
+            .map_or_else(|| Arc::clone(&EMPTY_STATS_TEXT), Arc::clone)
     }
 
     #[inline(always)]
@@ -367,6 +359,7 @@ impl GameplayStatsTextPlan {
 
     pub(crate) fn sync_music_rate(&mut self, max_nps: [f32; MAX_PLAYERS], rate: f32) {
         self.peak_nps = max_nps.map(|peak| peak_nps_text((peak * rate).max(0.0)));
+        self.peak_nps_revision += 1;
     }
 }
 
@@ -399,10 +392,16 @@ mod gameplay_stats_text_plan_tests {
             tr("Gameplay", "TimeCourse").as_ref()
         );
         assert_eq!(plan.song_artist.as_ref(), "Artist");
-        assert_eq!(plan.description(0, 0.0).as_ref(), "Description");
-        assert_eq!(plan.description(0, 2.0).as_ref(), "Credit");
-        assert_eq!(plan.description(0, 4.0).as_ref(), "Description");
-        assert_eq!(plan.description(1, 2.0).as_ref(), "Same");
+        let shown = |player, elapsed| {
+            let index = plan.description_index(player, elapsed);
+            plan.description(player, index)
+        };
+        assert_eq!(shown(0, 0.0).as_ref(), "Description");
+        assert_eq!(shown(0, 1.99).as_ref(), "Description");
+        assert_eq!(shown(0, 2.0).as_ref(), "Credit");
+        assert_eq!(shown(0, 4.0).as_ref(), "Description");
+        assert_eq!(shown(0, -1.0).as_ref(), "Description");
+        assert_eq!(shown(1, 2.0).as_ref(), "Same");
         assert_eq!(plan.step_info(usize::MAX).as_ref(), "");
         assert_eq!(plan.peak_nps(0).as_ref(), peak_nps_text(14.25).as_ref());
         assert_eq!(plan.blue_window(0).as_ref(), blue_window_label(12).as_ref());
@@ -487,26 +486,24 @@ fn step_stats_time_display(state: &impl GameplayScreenView, player_idx: usize) -
     }
 }
 
-fn step_stats_hmr_categories(state: &impl GameplayScreenView, player_idx: usize) -> [(usize, u32, u32); 3] {
+/// Achieved and possible holds, mines, and rolls.
+fn step_stats_hmr_counts(state: &impl GameplayScreenView, player_idx: usize) -> [(u32, u32); 3] {
     if player_idx >= state.num_players() || player_idx >= MAX_PLAYERS {
-        return [(0, 0, 0), (1, 0, 0), (2, 0, 0)];
+        return [(0, 0); 3];
     }
     let p = &state.players()[player_idx];
     let carry = state.display_carry_for_player(player_idx);
     let totals = state.display_totals_for_player(player_idx);
     [
         (
-            0usize,
             p.holds_held.saturating_add(carry.holds_held),
             totals.holds_total,
         ),
         (
-            1usize,
             p.mines_avoided.saturating_add(carry.mines_avoided),
             totals.mines_total,
         ),
         (
-            2usize,
             p.rolls_held.saturating_add(carry.rolls_held),
             totals.rolls_total,
         ),
@@ -947,23 +944,6 @@ fn blue_window_label(ms: i32) -> Arc<str> {
 }
 
 #[inline(always)]
-const fn standard_row_disabled(disabled_windows: [bool; 5], row: usize) -> bool {
-    row < 5 && disabled_windows[row]
-}
-
-#[inline(always)]
-const fn split_row_disabled(disabled_windows: [bool; 5], row: usize) -> bool {
-    match row {
-        0 | 1 => disabled_windows[0],
-        2 => disabled_windows[1],
-        3 => disabled_windows[2],
-        4 => disabled_windows[3],
-        5 => disabled_windows[4],
-        _ => false,
-    }
-}
-
-#[inline(always)]
 fn padded_runs_for_window(
     count: u32,
     digits: usize,
@@ -1076,16 +1056,6 @@ fn live_timing_enabled_count(mask: profile_data::LiveTimingStatsMask) -> usize {
     usize::from(mask.contains(profile_data::LiveTimingStatsMask::MEAN))
         + usize::from(mask.contains(profile_data::LiveTimingStatsMask::MEAN_ABS))
         + usize::from(mask.contains(profile_data::LiveTimingStatsMask::MAX))
-}
-
-#[inline(always)]
-fn live_timing_value(stats: LiveTimingSnapshot, player_idx: usize, index: usize) -> TextContent {
-    let slot = player_idx * LIVE_TIMING_LABELS.len() + index;
-    match index {
-        0 => live_timing_pair_text_in_slot(stats.recent.mean_ms, stats.all.mean_ms, slot),
-        1 => live_timing_pair_text_in_slot(stats.recent.mean_abs_ms, stats.all.mean_abs_ms, slot),
-        _ => live_timing_pair_text_in_slot(stats.recent.max_abs_ms, stats.all.max_abs_ms, slot),
-    }
 }
 
 #[inline(always)]
@@ -1263,7 +1233,7 @@ fn glyph_width_scaled(
 #[inline(always)]
 fn push_versus_count_texts(
     actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
+    font: &'static str,
     is_p1: bool,
     anchor_x: f32,
     y: f32,
@@ -1281,7 +1251,7 @@ fn push_versus_count_texts(
     if is_p1 {
         if !dim_text.is_empty() {
             let mut a = act!(text:
-                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
+                font(font): settext(dim_text):
                 align(0.0, 0.5): xy(anchor_x, y):
                 zoom(numbers_zoom_y):
                 diffuse(dim[0], dim[1], dim[2], dim[3]):
@@ -1296,7 +1266,7 @@ fn push_versus_count_texts(
         }
         if !bright_text.is_empty() {
             let mut a = act!(text:
-                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
+                font(font): settext(bright_text):
                 align(0.0, 0.5): xy(dim_len.mul_add(digit_w, anchor_x), y):
                 zoom(numbers_zoom_y):
                 diffuse(bright[0], bright[1], bright[2], bright[3]):
@@ -1312,7 +1282,7 @@ fn push_versus_count_texts(
     } else {
         if !bright_text.is_empty() {
             let mut a = act!(text:
-                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
+                font(font): settext(bright_text):
                 align(1.0, 0.5): xy(anchor_x, y):
                 zoom(numbers_zoom_y):
                 diffuse(bright[0], bright[1], bright[2], bright[3]):
@@ -1327,7 +1297,7 @@ fn push_versus_count_texts(
         }
         if !dim_text.is_empty() {
             let mut a = act!(text:
-                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
+                font(font): settext(dim_text):
                 align(1.0, 0.5): xy(bright_len.mul_add(-digit_w, anchor_x), y):
                 zoom(numbers_zoom_y):
                 diffuse(dim[0], dim[1], dim[2], dim[3]):
@@ -1372,16 +1342,6 @@ fn digit_text(digit: u8) -> Arc<str> {
     }
 }
 
-#[inline(always)]
-fn step_info_label_text(state: &impl GameplayScreenView, index: usize) -> Arc<str> {
-    state.presentation().gameplay_stats_text.step_info(index)
-}
-
-#[inline(always)]
-fn holds_mines_rolls_label_text(state: &impl GameplayScreenView, index: usize) -> Arc<str> {
-    state.presentation().gameplay_stats_text.holds_mines_rolls(index)
-}
-
 fn prewarm_count_static_text(
     cache: &mut TextLayoutCache,
     fonts: &font::FontMap,
@@ -1411,7 +1371,7 @@ pub fn prewarm_text_layout(
             .max(totals.holds_total)
             .max(totals.rolls_total)
             .max(totals.mines_total);
-        for (_, achieved, total) in step_stats_hmr_categories(state, player) {
+        for (achieved, total) in step_stats_hmr_counts(state, player) {
             max_count = max_count.max(achieved).max(total);
         }
     }
@@ -1607,119 +1567,519 @@ pub fn prewarm_frame_text_scratch(
     }
 }
 
+/// Step Statistics parts kept between frames.
+///
+/// The game thread owns them for one song. Each part names its complete input,
+/// so a frame costs one comparison per part, and only a part whose input changed
+/// is laid out and composed again. Parts reuse their storage and hold no history;
+/// destruction occurs with the gameplay screen.
+#[derive(Default)]
+pub struct StepStatsParts {
+    side_place: Derived<SidePlaceInput, SidePlace>,
+    split_place: Derived<SplitPlaceInput, Option<SplitPlace>>,
+    pane: CameraScope,
+    art: Fragment<PaneArt>,
+    side_rows: Fragment<SideRows>,
+    split_rows: Fragment<SplitRows>,
+    split_clock: Fragment<SplitClock>,
+    versus_rows: [Fragment<VersusRows>; MAX_PLAYERS],
+    totals: Fragment<TotalsPane>,
+    scorebox: Fragment<SteadyScorebox>,
+    peak_nps: Fragment<PeakNps>,
+    heart_rates: [CameraScope; MAX_PLAYERS],
+}
+
+/// One player's judgment counts as a pane lists them.
+#[derive(Clone, Copy, PartialEq)]
+struct JudgmentCounts {
+    player: usize,
+    /// Both Fantastic windows and the other grades when `split`, else six grades.
+    counts: [u32; 7],
+    split: bool,
+    disabled_windows: [bool; 5],
+}
+
+struct JudgmentRow {
+    count: u32,
+    label: usize,
+    disabled: bool,
+    dim: [f32; 4],
+    bright: [f32; 4],
+}
+
+impl JudgmentCounts {
+    fn read(state: &impl GameplayScreenView, player: usize, split: bool) -> Self {
+        let counts = if split {
+            let blue_window_ms = state
+                .presentation()
+                .gameplay_stats_text
+                .blue_window_ms(player);
+            let wc = state.display_window_counts(player, Some(blue_window_ms), blue_window_ms);
+            [wc.w0, wc.w1, wc.w2, wc.w3, wc.w4, wc.w5, wc.miss]
+        } else {
+            let mut counts = [0; 7];
+            for (count, grade) in counts.iter_mut().zip(JUDGMENT_ORDER) {
+                *count = state.display_judgment_count(player, grade);
+            }
+            counts
+        };
+        Self {
+            player,
+            counts,
+            split,
+            disabled_windows: state.profiles()[player].timing_windows.disabled_windows(),
+        }
+    }
+
+    const fn rows(&self) -> usize {
+        if self.split { 7 } else { 6 }
+    }
+
+    fn row(&self, palette: &JudgmentPalette, row: usize) -> JudgmentRow {
+        // Both Fantastic windows share a label. Without the split, the white
+        // window has no row, but its color still has a place in the palette.
+        let (label, color) = if self.split {
+            (row.saturating_sub(1), row)
+        } else {
+            (row, if row == 0 { 0 } else { row + 1 })
+        };
+        let disabled = self
+            .disabled_windows
+            .get(label)
+            .is_some_and(|&disabled| disabled);
+        let [dim, bright] = if disabled {
+            [DISABLED_WINDOW_RGBA; 2]
+        } else {
+            [palette.gameplay_dim[color], palette.colors[color]]
+        };
+        JudgmentRow {
+            count: self.counts[row],
+            label,
+            disabled,
+            dim,
+            bright,
+        }
+    }
+}
+
+/// Whether the player sees the two Fantastic windows apart.
+fn shows_fa_split(profile: &profile_data::Profile) -> bool {
+    profile.show_fa_plus_window || profile.custom_fantastic_window
+}
+
+fn shows_blue_window_label(profile: &profile_data::Profile) -> bool {
+    profile.custom_fantastic_window
+        || (profile.show_fa_plus_window && profile.fa_plus_10ms_blue_window)
+}
+
+fn count_digits(total_steps: u32) -> usize {
+    let total = total_steps as f32;
+    if total > 0.0 {
+        (total.log10().floor() as usize + 1).max(4)
+    } else {
+        4
+    }
+}
+
+/// The song clock as shown, in whole seconds with its display mode.
+#[derive(Clone, Copy, PartialEq)]
+struct SongClock {
+    total: (u32, u8),
+    remaining: (u32, u8),
+}
+
+impl SongClock {
+    fn read(state: &impl GameplayScreenView, player: usize) -> Self {
+        let time = step_stats_time_display(state, player);
+        let remaining_seconds = (time.total_seconds - time.elapsed_seconds).max(0.0);
+        Self {
+            total: game_time_key(time.total_seconds, time.total_seconds),
+            remaining: game_time_key(remaining_seconds, time.total_seconds),
+        }
+    }
+}
+
+/// The live timing rows a player enabled. Bits make every value equal to itself.
+#[derive(Clone, Copy, PartialEq)]
+struct LiveTiming {
+    player: usize,
+    mask: profile_data::LiveTimingStatsMask,
+    /// Recent and overall milliseconds per row.
+    values: [[u32; 2]; 3],
+}
+
+impl LiveTiming {
+    fn read(state: &impl GameplayScreenView, player: usize) -> Option<Self> {
+        if player >= state.num_players() {
+            return None;
+        }
+        let profile = &state.profiles()[player];
+        let mask = profile.live_timing_stats_mask;
+        if !profile.live_timing_stats || live_timing_enabled_count(mask) == 0 {
+            return None;
+        }
+        let LiveTimingSnapshot { recent, all } = state.display_live_timing_stats(player);
+        Some(Self {
+            player,
+            mask,
+            values: [
+                [recent.mean_ms, all.mean_ms],
+                [recent.mean_abs_ms, all.mean_abs_ms],
+                [recent.max_abs_ms, all.max_abs_ms],
+            ]
+            .map(|pair| pair.map(f32::to_bits)),
+        })
+    }
+}
+
+/// The part of the pane that only a new description or layout changes.
+#[derive(Clone, Copy, PartialEq)]
+struct PaneArt {
+    panels: Option<SplitPanels>,
+    song_banner: Option<StepStatsSpritePlacement>,
+    pack_banner: Option<StepStatsSpritePlacement>,
+    info: Option<SongInfo>,
+}
+
+/// Dark panels on both sides of a centered notefield.
+#[derive(Clone, Copy, PartialEq)]
+struct SplitPanels {
+    inner_x: [f32; 2],
+    center_y: f32,
+    size: [f32; 2],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SongInfo {
+    player: usize,
+    description: usize,
+    show_labels: bool,
+    zoom: f32,
+    slide: StepStatsSongInfoSlide,
+}
+
+fn build_pane_art(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    art: &PaneArt,
+) {
+    if let Some(panels) = art.panels {
+        for (align_x, x) in [1.0, 0.0].into_iter().zip(panels.inner_x) {
+            actors.push(act!(quad:
+                align(align_x, 0.5):
+                xy(x, panels.center_y):
+                zoomto(panels.size[0], panels.size[1]):
+                diffuse(0.0, 0.0, 0.0, 0.95):
+                z(-80)
+            ));
+        }
+    }
+    let banners = [
+        (art.song_banner, &song.song_banner_key, -50),
+        (art.pack_banner, &song.pack_banner_key, -49),
+    ];
+    for (placement, key, z) in banners {
+        if let Some(placement) = placement
+            && let Some(key) = key
+        {
+            actors.push(act!(sprite(key):
+                align(0.5, 0.5): xy(placement.x, placement.y):
+                setsize(STEP_STATS_BANNER_W, STEP_STATS_BANNER_H):
+                zoom(placement.zoom):
+                z(z)
+            ));
+        }
+    }
+    if let Some(info) = &art.info {
+        build_song_info(actors, song, asset_manager, info);
+    }
+}
+
+fn build_song_info(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    info: &SongInfo,
+) {
+    let text = &song.gameplay_stats_text;
+    let zoom = info.zoom;
+    let placement = step_stats_theme::song_info_text_placement(info.slide, info.show_labels, zoom);
+    let values = fit_song_info_values(
+        asset_manager,
+        [
+            song.song_full_title.as_ref(),
+            text.song_artist.as_ref(),
+            song.pack_label.as_ref(),
+            text.description(info.player, info.description).as_ref(),
+        ],
+        zoom,
+        placement.values_max_width,
+    );
+    let row_h = 16.0;
+    let first_row_y = info.slide.center_y - row_h * 1.5 * zoom;
+    let mut push_row = |text: Arc<str>, x: f32, row: usize| {
+        let y = (row_h * row as f32).mul_add(zoom, first_row_y);
+        actors.push(act!(text:
+            font("miso"): settext(text):
+            align(0.0, 0.5): xy(x, y):
+            zoom(zoom): z(72):
+            horizalign(left)
+        ));
+    };
+    if info.show_labels {
+        for row in 0..4 {
+            push_row(text.step_info(row), placement.labels_x, row);
+        }
+    }
+    for (row, value) in values.into_iter().enumerate() {
+        push_row(value, placement.values_x, row);
+    }
+}
+
+/// What the side pane's layout depends on.
+#[derive(Clone, Copy, PartialEq)]
+struct SidePlaceInput {
+    screen: [f32; 2],
+    playfield_center_x: f32,
+    player_side: profile_data::PlayerSide,
+    num_players: usize,
+    notefield_width: Option<f32>,
+    graph_w: f32,
+    show_duration: bool,
+    live_timing_rows: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SidePlace {
+    view_proj: Mat4,
+    wide: bool,
+    layout: StepStatsPaneLayout,
+    background: StepStatsPaneRect,
+    graph: StepStatsGraphRect,
+    info_zoom: f32,
+    info_slide: StepStatsSongInfoSlide,
+    song_banner: StepStatsSpritePlacement,
+    pack_banner: StepStatsSpritePlacement,
+    counts_x: f32,
+    totals: StepStatsFramePlacement,
+    scorebox: StepStatsFramePlacement,
+}
+
+impl SidePlace {
+    /// Reads the screen size that `input` carries through the current metrics.
+    fn new(input: SidePlaceInput) -> Self {
+        let SidePlaceInput {
+            screen: [screen_w, screen_h],
+            player_side,
+            num_players,
+            ..
+        } = input;
+        let wide = is_wide();
+        let layout = step_stats_pane_layout(
+            input.playfield_center_x,
+            player_side,
+            num_players,
+            input.notefield_width,
+        );
+        let graph = step_stats_theme::density_graph_rect(input.graph_w, layout);
+        let info_slide = step_stats_theme::song_info_slide(
+            layout,
+            player_side,
+            wide,
+            num_players,
+            input.show_duration,
+            input.live_timing_rows,
+            graph.y,
+        );
+        Self {
+            view_proj: step_stats_theme::pane_view_proj(screen_w, screen_h),
+            wide,
+            layout,
+            background: step_stats_theme::pane_rect(layout, screen_h),
+            graph,
+            info_zoom: step_stats_theme::song_info_text_zoom(layout),
+            info_slide,
+            song_banner: step_stats_theme::song_banner_placement(
+                layout,
+                wide,
+                player_side,
+                num_players,
+            ),
+            pack_banner: step_stats_theme::pack_banner_placement(info_slide),
+            counts_x: step_stats_theme::judgment_count_center_x(
+                layout,
+                player_side,
+                wide,
+                num_players,
+            ),
+            totals: step_stats_theme::holds_mines_rolls_frame(layout, player_side),
+            scorebox: step_stats_theme::scorebox_frame(layout, wide, player_side, num_players),
+        }
+    }
+}
+
 pub fn push_step_stats(
     actors: &mut Vec<Actor>,
+    parts: &mut StepStatsParts,
     state: &impl GameplayScreenView,
     asset_manager: &dyn AssetView,
     playfield_center_x: f32,
     player_side: profile_data::PlayerSide,
 ) {
-    if !step_stats_theme::step_stats_aspect_enabled(screen_width(), screen_height()) {
+    let screen = [screen_width(), screen_height()];
+    if !step_stats_theme::step_stats_aspect_enabled(screen[0], screen[1]) {
         return;
     }
-    let wide = is_wide();
     let mask = step_stats_mask(state, player_side);
     if mask.is_empty() {
         return;
     }
-    let layout = step_stats_pane_layout(state, playfield_center_x, player_side);
+    let song = state.presentation();
+    let num_players = state.num_players();
     let player_idx = step_stats_player_idx(state, player_side);
     let profile = &state.profiles()[player_idx];
     let show_duration = mask.contains(profile_data::StepStatisticsMask::SONG_DURATION);
-    let show_timing_rows =
-        mask.contains(profile_data::StepStatisticsMask::JUDGMENT_COUNTER) || show_duration;
-    let live_timing_rows = if show_timing_rows && profile.live_timing_stats {
+    let show_judgments = mask.contains(profile_data::StepStatisticsMask::JUDGMENT_COUNTER);
+    let live_timing_rows = if (show_judgments || show_duration) && profile.live_timing_stats {
         live_timing_enabled_count(profile.live_timing_stats_mask)
     } else {
         0
     };
-    let graph = step_stats_density_graph_rect(state, layout);
-    let song_info_slide = step_stats_theme::song_info_slide(
-        layout,
-        player_side,
-        wide,
-        state.num_players(),
-        show_duration,
-        live_timing_rows,
-        graph.y,
-    );
-    let extra_actor_count = state.presentation().step_stats_extra_resolved[player_idx].actor_count();
-    let mut pane_actors = Vec::with_capacity(48 + extra_actor_count);
-    if mask.contains(profile_data::StepStatisticsMask::SONG_BANNER) {
-        build_banner(&mut pane_actors, state, layout, wide, player_side);
-    }
-    let show_pack_info = mask.pack_info_enabled();
-    if show_pack_info {
-        build_pack_banner(&mut pane_actors, state, song_info_slide);
-    }
-    build_steps_info(
-        &mut pane_actors,
-        state,
-        asset_manager,
-        layout,
-        player_side,
-        show_pack_info,
-        song_info_slide,
-    );
-    step_stats_gifs::push_step_stats_extra(
-        &mut pane_actors,
-        state,
-        player_idx,
-        crate::step_stats_gifs::GifRenderParams {
+    let graph_view = state.gameplay.density_graph_view();
+    let place = parts.side_place.get(
+        SidePlaceInput {
+            screen,
+            playfield_center_x,
             player_side,
-            wide,
-            aspect_ratio: screen_width() / screen_height().max(1.0),
-            pane_x: layout.sidepane_center_x,
-            pane_y: layout.sidepane_center_y,
-            banner_data_zoom: layout.banner_data_zoom,
-            note_field_is_centered: layout.note_field_is_centered,
+            num_players,
+            notefield_width: notefield_width(state),
+            graph_w: graph_view.graph_w,
+            show_duration,
+            live_timing_rows,
         },
+        SidePlace::new,
     );
-    build_side_pane(
-        &mut pane_actors,
-        state,
-        asset_manager,
-        layout,
-        wide,
-        player_side,
-        mask,
-    );
-    if mask.contains(profile_data::StepStatisticsMask::STEP_COUNTS) {
-        let player_idx = step_stats_player_idx(state, player_side);
-        build_holds_mines_rolls_pane(&mut pane_actors, state, asset_manager, layout, player_side);
-        if state.profiles()[player_idx].display_scorebox {
-            build_scorebox_pane(&mut pane_actors, state, layout, wide, player_side);
+    let layout = place.layout;
+    let font = gameplay_font_key(state, FontRole::ScreenEval);
+
+    let background = place.background;
+    actors.push(act!(quad:
+        align(0.5, 0.5):
+        xy((background.left + background.right) * 0.5, (background.top + background.bottom) * 0.5):
+        zoomto(background.right - background.left, background.bottom - background.top):
+        diffuse(0.0, 0.0, 0.0, 0.95):
+        z(-80)
+    ));
+    parts.pane.push(actors, place.view_proj, |pane| {
+        let show_pack_info = mask.pack_info_enabled();
+        let art = PaneArt {
+            panels: None,
+            song_banner: mask
+                .contains(profile_data::StepStatisticsMask::SONG_BANNER)
+                .then_some(place.song_banner),
+            pack_banner: show_pack_info.then_some(place.pack_banner),
+            info: show_pack_info.then(|| SongInfo {
+                player: player_idx,
+                description: song
+                    .gameplay_stats_text
+                    .description_index(player_idx, state.gameplay.total_elapsed_in_screen()),
+                show_labels: !layout.note_field_is_centered,
+                zoom: place.info_zoom,
+                slide: place.info_slide,
+            }),
+        };
+        parts.art.push(pane, art, |actors, art| {
+            build_pane_art(actors, song, asset_manager, art);
+        });
+        step_stats_gifs::push_step_stats_extra(
+            pane,
+            state,
+            player_idx,
+            crate::step_stats_gifs::GifRenderParams {
+                player_side,
+                wide: place.wide,
+                aspect_ratio: screen[0] / screen[1].max(1.0),
+                pane_x: layout.sidepane_center_x,
+                pane_y: layout.sidepane_center_y,
+                banner_data_zoom: layout.banner_data_zoom,
+                note_field_is_centered: layout.note_field_is_centered,
+            },
+        );
+        if show_judgments || show_duration {
+            let rows = SideRows {
+                layout,
+                center_x: place.counts_x,
+                player_side,
+                font,
+                total_steps: state.display_totals_for_player(player_idx).total_steps,
+                judgments: show_judgments
+                    .then(|| JudgmentCounts::read(state, player_idx, shows_fa_split(profile))),
+                blue_window_label: shows_blue_window_label(profile),
+                clock: show_duration.then(|| SideClock {
+                    time: SongClock::read(state, player_idx),
+                    is_failing: state.players()[player_idx].is_failing,
+                    timing: LiveTiming::read(state, player_idx),
+                    timing_frame: place.scorebox,
+                }),
+            };
+            parts.side_rows.push(pane, rows, |actors, rows| {
+                build_side_rows(actors, song, asset_manager, rows);
+            });
         }
-    }
-    push_step_stats_pane_background(actors, layout);
-    actors.push(Actor::Camera {
-        view_proj: step_stats_theme::pane_view_proj(screen_width(), screen_height()),
-        children: pane_actors,
+        if mask.contains(profile_data::StepStatisticsMask::STEP_COUNTS) {
+            let right_x = match player_side {
+                profile_data::PlayerSide::P1 => place.totals.center_x,
+                profile_data::PlayerSide::P2 => {
+                    100.0f32.mul_add(place.totals.zoom, place.totals.center_x)
+                }
+            };
+            let totals = TotalsPane {
+                right_x,
+                center_y: place.totals.center_y,
+                zoom: place.totals.zoom,
+                font,
+                counts: step_stats_hmr_counts(state, player_idx),
+            };
+            parts.totals.push(pane, totals, |actors, totals| {
+                build_totals_pane(actors, song, asset_manager, totals);
+            });
+            if profile.display_scorebox {
+                push_scorebox(
+                    pane,
+                    &mut parts.scorebox,
+                    state,
+                    player_side,
+                    place.scorebox,
+                );
+            }
+        }
     });
 
-    let graph = step_stats_density_graph_rect(state, layout);
-    if mask.contains(profile_data::StepStatisticsMask::DENSITY_GRAPH) {
-        let graph_view = state.gameplay.density_graph_view();
-        if graph_view.graph_w > 0.0_f32 && graph_view.graph_h > 0.0_f32 {
-            push_density_graph_at(actors, state, player_idx, graph.x, graph.y);
-        }
+    if mask.contains(profile_data::StepStatisticsMask::DENSITY_GRAPH)
+        && graph_view.graph_w > 0.0_f32
+        && graph_view.graph_h > 0.0_f32
+    {
+        push_density_graph_at(actors, state, player_idx, place.graph.x, place.graph.y);
     }
     if mask.contains(profile_data::StepStatisticsMask::PEAK_NPS) {
         push_peak_nps_on_graph(
             actors,
+            &mut parts.peak_nps,
             state,
             player_idx,
             player_side,
-            graph,
-            song_info_text_zoom(layout),
+            place.graph,
+            place.info_zoom,
         );
     }
 }
 
 fn step_stats_pane_layout(
-    state: &impl GameplayScreenView,
     playfield_center_x: f32,
     player_side: profile_data::PlayerSide,
+    num_players: usize,
+    notefield_width: Option<f32>,
 ) -> StepStatsPaneLayout {
     step_stats_theme::pane_layout(StepStatsPaneParams {
         screen_w: screen_width(),
@@ -1728,24 +2088,18 @@ fn step_stats_pane_layout(
         screen_center_y: screen_center_y(),
         playfield_center_x,
         player_side,
-        num_players: state.num_players(),
-        notefield_width: notefield_width(state),
+        num_players,
+        notefield_width,
         wide: is_wide(),
     })
 }
 
-fn push_step_stats_pane_background(actors: &mut Vec<Actor>, layout: StepStatsPaneLayout) {
-    let pane_rect = step_stats_theme::pane_rect(layout, screen_height());
-    actors.push(act!(quad:
-        align(0.5, 0.5):
-        xy((pane_rect.left + pane_rect.right) * 0.5, (pane_rect.top + pane_rect.bottom) * 0.5):
-        zoomto(pane_rect.right - pane_rect.left, pane_rect.bottom - pane_rect.top):
-        diffuse(0.0, 0.0, 0.0, 0.95):
-        z(-80)
-    ));
-}
-
-pub fn push_heart_rates(actors: &mut Vec<Actor>, state: &impl GameplayScreenView, playfield_center_x: f32) {
+pub fn push_heart_rates(
+    actors: &mut Vec<Actor>,
+    parts: &mut StepStatsParts,
+    state: &impl GameplayScreenView,
+    playfield_center_x: f32,
+) {
     let elapsed = state.gameplay.total_elapsed_in_screen();
     for player_idx in 0..state.num_players() {
         let side = gameplay_screen::runtime_profile_side(state, player_idx);
@@ -1754,7 +2108,12 @@ pub fn push_heart_rates(actors: &mut Vec<Actor>, state: &impl GameplayScreenView
         if !reading.configured {
             continue;
         }
-        let layout = step_stats_pane_layout(state, playfield_center_x, side);
+        let layout = step_stats_pane_layout(
+            playfield_center_x,
+            side,
+            state.num_players(),
+            notefield_width(state),
+        );
         let x_sign: f32 = if side == profile_data::PlayerSide::P1 {
             1.0
         } else {
@@ -1767,20 +2126,18 @@ pub fn push_heart_rates(actors: &mut Vec<Actor>, state: &impl GameplayScreenView
             |split| split.right_panel_center_x,
         );
         let y = 37.0f32.mul_add(-layout.banner_data_zoom, layout.sidepane_center_y);
-        let mut heart_rate_actors = Vec::with_capacity(2);
-        heart_rate::push(
-            &mut heart_rate_actors,
-            reading,
-            state.presentation().heart_rate_text.get(side_idx),
-            elapsed,
-            x,
-            y,
-            layout.banner_data_zoom,
-            72,
-        );
-        actors.push(Actor::Camera {
-            view_proj: step_stats_theme::pane_view_proj(screen_width(), screen_height()),
-            children: heart_rate_actors,
+        let view_proj = step_stats_theme::pane_view_proj(screen_width(), screen_height());
+        parts.heart_rates[player_idx].push(actors, view_proj, |actors| {
+            heart_rate::push(
+                actors,
+                reading,
+                state.presentation().heart_rate_text.get(side_idx),
+                elapsed,
+                x,
+                y,
+                layout.banner_data_zoom,
+                72,
+            );
         });
     }
 }
@@ -1804,16 +2161,19 @@ fn centered_single_split_geometry(
     )
 }
 
-fn song_info_text_zoom(layout: StepStatsPaneLayout) -> f32 {
-    step_stats_theme::song_info_text_zoom(layout)
-}
-
-fn step_stats_density_graph_rect(state: &impl GameplayScreenView, layout: StepStatsPaneLayout) -> StepStatsGraphRect {
-    step_stats_theme::density_graph_rect(state.gameplay.density_graph_view().graph_w, layout)
+#[derive(Clone, Copy, PartialEq)]
+struct PeakNps {
+    player: usize,
+    /// Changes with the text.
+    revision: u32,
+    align_left: bool,
+    graph: StepStatsGraphRect,
+    zoom: f32,
 }
 
 fn push_peak_nps_on_graph(
     actors: &mut Vec<Actor>,
+    fragment: &mut Fragment<PeakNps>,
     state: &impl GameplayScreenView,
     player_idx: usize,
     player_side: profile_data::PlayerSide,
@@ -1824,45 +2184,136 @@ fn push_peak_nps_on_graph(
         return;
     }
 
-    let peak_nps_text = state.presentation().gameplay_stats_text.peak_nps(player_idx);
-    let align_left = player_side == profile_data::PlayerSide::P2;
-    let x = if align_left {
-        graph.x + PEAK_NPS_GRAPH_PAD
-    } else {
-        graph.x + graph.w - PEAK_NPS_GRAPH_PAD
+    let text = &state.presentation().gameplay_stats_text;
+    let input = PeakNps {
+        player: player_idx,
+        revision: text.peak_nps_revision,
+        align_left: player_side == profile_data::PlayerSide::P2,
+        graph,
+        zoom,
     };
-    let y = graph.y + PEAK_NPS_GRAPH_PAD;
-    let max_w = PEAK_NPS_GRAPH_PAD.mul_add(-2.0, graph.w).max(1.0);
+    fragment.push(actors, input, |actors, &PeakNps { align_left, .. }| {
+        let peak_nps_text = text.peak_nps(player_idx);
+        let x = if align_left {
+            graph.x + PEAK_NPS_GRAPH_PAD
+        } else {
+            graph.x + graph.w - PEAK_NPS_GRAPH_PAD
+        };
+        let y = graph.y + PEAK_NPS_GRAPH_PAD;
+        let max_w = PEAK_NPS_GRAPH_PAD.mul_add(-2.0, graph.w).max(1.0);
 
-    if align_left {
-        actors.push(act!(text:
-            font("miso"):
-            settext(peak_nps_text):
-            align(0.0, 0.0):
-            xy(x, y):
-            zoom(zoom):
-            maxwidth(max_w):
-            diffuse(1.0, 1.0, 1.0, PEAK_NPS_ALPHA):
-            horizalign(left):
-            z(200)
-        ));
+        if align_left {
+            actors.push(act!(text:
+                font("miso"):
+                settext(peak_nps_text):
+                align(0.0, 0.0):
+                xy(x, y):
+                zoom(zoom):
+                maxwidth(max_w):
+                diffuse(1.0, 1.0, 1.0, PEAK_NPS_ALPHA):
+                horizalign(left):
+                z(200)
+            ));
+        } else {
+            actors.push(act!(text:
+                font("miso"):
+                settext(peak_nps_text):
+                align(1.0, 0.0):
+                xy(x, y):
+                zoom(zoom):
+                maxwidth(max_w):
+                diffuse(1.0, 1.0, 1.0, PEAK_NPS_ALPHA):
+                horizalign(right):
+                z(200)
+            ));
+        }
+    });
+}
+
+/// One player's judgment counts in the column between two notefields.
+#[derive(Clone, Copy, PartialEq)]
+struct VersusRows {
+    center: [f32; 2],
+    font: &'static str,
+    /// The larger of both players' totals sets the number width.
+    total_steps: u32,
+    row_height: f32,
+    counts: JudgmentCounts,
+}
+
+fn build_versus_rows(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    rows: &VersusRows,
+) {
+    let digits = count_digits(rows.total_steps);
+    let group_zoom_y = 0.8_f32;
+    let group_zoom_x = if digits > 4 {
+        0.12f32
+            .mul_add(-(digits.saturating_sub(4) as f32), group_zoom_y)
+            .max(0.1)
     } else {
-        actors.push(act!(text:
-            font("miso"):
-            settext(peak_nps_text):
-            align(1.0, 0.0):
-            xy(x, y):
-            zoom(zoom):
-            maxwidth(max_w):
-            diffuse(1.0, 1.0, 1.0, PEAK_NPS_ALPHA):
-            horizalign(right):
-            z(200)
-        ));
+        group_zoom_y
+    };
+    let numbers_zoom = [group_zoom_x * 0.5, group_zoom_y * 0.5];
+    let digit_w = asset_manager
+        .with_fonts(|all_fonts| {
+            asset_manager.with_font(rows.font, |font| {
+                glyph_width_scaled(font, all_fonts, '0', numbers_zoom[0])
+            })
+        })
+        .unwrap_or(0.0);
+    if digit_w <= 0.0 {
+        return;
+    }
+
+    // Simply Love (VersusStepStatistics.lua) positions the two TapNoteJudgments actorframes at:
+    // P1: x=-64, P2: x=+66 (relative to center). TapNoteJudgments internally uses
+    // `PlayerNumber:Reverse()[player]` for halign, which is P1=0 (left), P2=1 (right),
+    // so both number blocks extend inward and sit inside the 150px black column.
+    let [center_x, center_y] = rows.center;
+    let player = rows.counts.player;
+    let is_p1 = player == 0;
+    let block_w = (digits as f32) * digit_w;
+    let bar_left = center_x - 75.0;
+    let bar_right = center_x + 75.0;
+    let margin = 4.0;
+    let anchor_x = if is_p1 {
+        (center_x - 64.0).clamp(bar_left + margin, bar_right - margin - block_w)
+    } else {
+        (center_x + 66.0).clamp(bar_left + margin + block_w, bar_right - margin)
+    };
+    let group_origin_y = center_y + 100.0;
+    let palette = song.judgment_palette(player);
+    for index in 0..rows.counts.rows() {
+        let row = rows.counts.row(&palette, index);
+        let y = (index as f32)
+            .mul_add(rows.row_height, -280.0)
+            .mul_add(group_zoom_y, group_origin_y);
+        let slot = count_text_slot(player, index, !is_p1);
+        let (dim_text, bright_text) = padded_runs_for_window(row.count, digits, row.disabled, slot);
+        push_versus_count_texts(
+            actors,
+            rows.font,
+            is_p1,
+            anchor_x,
+            y,
+            digit_w,
+            numbers_zoom[0],
+            numbers_zoom[1],
+            dim_text,
+            bright_text,
+            row.dim,
+            row.bright,
+            VERSUS_Z,
+        );
     }
 }
 
 pub(crate) fn push_versus_step_stats(
     actors: &mut Vec<Actor>,
+    parts: &mut StepStatsParts,
     state: &impl GameplayScreenView,
     asset_manager: &dyn AssetView,
     score_counters: &mut [[ScoreCounterCache; 2]; MAX_PLAYERS],
@@ -1906,34 +2357,11 @@ pub(crate) fn push_versus_step_stats(
 
     let center_x = screen_center_x();
 
-    let total_tapnotes = (0..state.num_players())
-        .map(|player| state.display_totals_for_player(player).total_steps)
-        .max()
-        .unwrap_or(0) as f32;
-    let digits = if total_tapnotes > 0.0 {
-        (total_tapnotes.log10().floor() as usize + 1).max(4)
-    } else {
-        4
-    };
-
-    let group_zoom_y = 0.8_f32;
-    let group_zoom_x = if digits > 4 {
-        0.12f32
-            .mul_add(-(digits.saturating_sub(4) as f32), group_zoom_y)
-            .max(0.1)
-    } else {
-        group_zoom_y
-    };
-    let numbers_zoom_y = group_zoom_y * 0.5;
-    let numbers_zoom_x = group_zoom_x * 0.5;
-    let y_base = -280.0;
-
     // Keep the background bar below the top HUD (song title/BPM), but let the
     // digits sit above playfield elements if needed.
     let z_bg = 80i16;
-    let z_fg = 110i16;
+    let z_fg = VERSUS_Z;
 
-    actors.reserve(128);
     if show_judgments_for[0] || show_judgments_for[1] {
         // Center black column behind the counters (SL: VersusStepStatistics.lua).
         actors.push(act!(quad:
@@ -1946,140 +2374,33 @@ pub(crate) fn push_versus_step_stats(
     }
 
     if show_judgments_for[0] || show_judgments_for[1] {
-        asset_manager.with_fonts(|all_fonts| {
-            asset_manager.with_font(gameplay_font_key(state, FontRole::ScreenEval), |f| {
-                let digit_w = glyph_width_scaled(f, all_fonts, '0', numbers_zoom_x);
-                if digit_w <= 0.0 {
-                    return;
-                }
-
-                // Simply Love (VersusStepStatistics.lua) positions the two TapNoteJudgments actorframes at:
-                // P1: x=-64, P2: x=+66 (relative to center). TapNoteJudgments internally uses
-                // `PlayerNumber:Reverse()[player]` for halign, which is P1=0 (left), P2=1 (right),
-                // so both number blocks extend inward and sit inside the 150px black column.
-                let base_anchor_p1 = center_x - 64.0; // left edge for P1 block
-                let base_anchor_p2 = center_x + 66.0; // right edge for P2 block
-                let block_w = (digits as f32) * digit_w;
-                let bar_left = center_x - 75.0;
-                let bar_right = center_x + 75.0;
-                let margin = 4.0;
-                let anchor_p1 =
-                    base_anchor_p1.clamp(bar_left + margin, bar_right - margin - block_w);
-                let anchor_p2 =
-                    base_anchor_p2.clamp(bar_left + margin + block_w, bar_right - margin);
-
-                for (player_idx, show) in show_judgments_for.iter().copied().enumerate() {
-                    if !show {
-                        continue;
-                    }
-                    let is_p1 = player_idx == 0;
-                    let group_y = 100.0;
-                    let anchor_x = if is_p1 { anchor_p1 } else { anchor_p2 };
-                    let group_origin_y = screen_center_y() + group_y;
-
-                    let player_profile = &state.profiles()[player_idx];
-                    let show_fa_plus_window = player_profile.show_fa_plus_window;
-                    let show_fa_split =
-                        show_fa_plus_window || player_profile.custom_fantastic_window;
-                    let row_height = if show_fa_split { 29.0 } else { 35.0 };
-                    let disabled_windows = player_profile.timing_windows.disabled_windows();
-
-                    let (start, end) = state.note_range_for_player(player_idx);
-                    if show_fa_split && end > start {
-                        let blue_window_ms = state.presentation().gameplay_stats_text.blue_window_ms(player_idx);
-                        let wc = state.display_window_counts(
-                            player_idx,
-                            Some(blue_window_ms),
-                            blue_window_ms,
-                        );
-                        let counts = [wc.w0, wc.w1, wc.w2, wc.w3, wc.w4, wc.w5, wc.miss];
-                        let palette = state.presentation().judgment_palette(player_idx);
-                        let bright_colors = palette.colors;
-                        let dim_colors = palette.gameplay_dim;
-                        for (row_i, count) in counts.iter().copied().enumerate() {
-                            let disabled = split_row_disabled(disabled_windows, row_i);
-                            let y = (row_i as f32)
-                                .mul_add(row_height, y_base)
-                                .mul_add(group_zoom_y, group_origin_y);
-                            let slot = count_text_slot(player_idx, row_i, !is_p1);
-                            let (dim_text, bright_text) =
-                                padded_runs_for_window(count, digits, disabled, slot);
-                            let dim_color = if disabled {
-                                DISABLED_WINDOW_RGBA
-                            } else {
-                                dim_colors[row_i]
-                            };
-                            let bright_color = if disabled {
-                                DISABLED_WINDOW_RGBA
-                            } else {
-                                bright_colors[row_i]
-                            };
-                            push_versus_count_texts(
-                                actors,
-                                state,
-                                is_p1,
-                                anchor_x,
-                                y,
-                                digit_w,
-                                numbers_zoom_x,
-                                numbers_zoom_y,
-                                dim_text,
-                                bright_text,
-                                dim_color,
-                                bright_color,
-                                z_fg,
-                            );
-                        }
-                    } else {
-                        let counts = [
-                            state.display_judgment_count(player_idx, JudgeGrade::Fantastic),
-                            state.display_judgment_count(player_idx, JudgeGrade::Excellent),
-                            state.display_judgment_count(player_idx, JudgeGrade::Great),
-                            state.display_judgment_count(player_idx, JudgeGrade::Decent),
-                            state.display_judgment_count(player_idx, JudgeGrade::WayOff),
-                            state.display_judgment_count(player_idx, JudgeGrade::Miss),
-                        ];
-                        for (row_i, count) in counts.iter().copied().enumerate() {
-                            let disabled = standard_row_disabled(disabled_windows, row_i);
-                            let y = (row_i as f32)
-                                .mul_add(row_height, y_base)
-                                .mul_add(group_zoom_y, group_origin_y);
-                            let slot = count_text_slot(player_idx, row_i, !is_p1);
-                            let (dim_text, bright_text) =
-                                padded_runs_for_window(count, digits, disabled, slot);
-                            let dim_color = if disabled {
-                                DISABLED_WINDOW_RGBA
-                            } else {
-                                standard_judgment_dim_color(
-                                    state.presentation().judgment_palette(player_idx),
-                                    row_i,
-                                )
-                            };
-                            let bright_color = if disabled {
-                                DISABLED_WINDOW_RGBA
-                            } else {
-                                standard_judgment_color(state.presentation().judgment_palette(player_idx), row_i)
-                            };
-                            push_versus_count_texts(
-                                actors,
-                                state,
-                                is_p1,
-                                anchor_x,
-                                y,
-                                digit_w,
-                                numbers_zoom_x,
-                                numbers_zoom_y,
-                                dim_text,
-                                bright_text,
-                                dim_color,
-                                bright_color,
-                                z_fg,
-                            );
-                        }
-                    }
-                }
+        let song = state.presentation();
+        let total_steps = (0..state.num_players())
+            .map(|player| state.display_totals_for_player(player).total_steps)
+            .max()
+            .unwrap_or(0);
+        let shown = parts
+            .versus_rows
+            .iter_mut()
+            .zip(show_judgments_for)
+            .enumerate();
+        for (player_idx, (fragment, show)) in shown {
+            if !show {
+                continue;
+            }
+            let fa_split = shows_fa_split(&state.profiles()[player_idx]);
+            let (start, end) = state.note_range_for_player(player_idx);
+            let rows = VersusRows {
+                center: [center_x, screen_center_y()],
+                font: gameplay_font_key(state, FontRole::ScreenEval),
+                total_steps,
+                row_height: if fa_split { 29.0 } else { 35.0 },
+                counts: JudgmentCounts::read(state, player_idx, fa_split && end > start),
+            };
+            fragment.push(actors, rows, |actors, rows| {
+                build_versus_rows(actors, song, asset_manager, rows);
             });
-        });
+        }
     }
 
     let score_alphas = gameplay_screen::gameplay_score_leader_alphas(state);
@@ -2188,539 +2509,519 @@ pub(crate) fn push_versus_step_stats(
 
 pub fn push_double_step_stats(
     actors: &mut Vec<Actor>,
+    parts: &mut StepStatsParts,
     state: &impl GameplayScreenView,
     asset_manager: &dyn AssetView,
     playfield_center_x: f32,
 ) {
-    push_split_step_stats(actors, state, asset_manager, playfield_center_x, false);
+    push_split_step_stats(
+        actors,
+        parts,
+        state,
+        asset_manager,
+        playfield_center_x,
+        false,
+    );
 }
 
 pub fn push_centered_single_split_step_stats(
     actors: &mut Vec<Actor>,
+    parts: &mut StepStatsParts,
     state: &impl GameplayScreenView,
     asset_manager: &dyn AssetView,
     playfield_center_x: f32,
 ) {
-    push_split_step_stats(actors, state, asset_manager, playfield_center_x, true);
+    push_split_step_stats(
+        actors,
+        parts,
+        state,
+        asset_manager,
+        playfield_center_x,
+        true,
+    );
+}
+
+/// What the layout of a pane split around the notefield depends on.
+#[derive(Clone, Copy, PartialEq)]
+struct SplitPlaceInput {
+    screen: [f32; 2],
+    playfield_center_x: f32,
+    centered_single: bool,
+    notefield_width: f32,
+    graph_w: f32,
+}
+
+#[derive(Clone, Copy)]
+struct SplitPlace {
+    aspect_ratio: f32,
+    /// Set for one centered player instead of a double pane.
+    single: Option<step_stats_theme::CenteredSingleSplitLayout>,
+    zoom: f32,
+    note_field_is_centered: bool,
+    panels: SplitPanels,
+    song_banner: StepStatsSpritePlacement,
+    pack_banner: StepStatsSpritePlacement,
+    info_slide: Option<StepStatsSongInfoSlide>,
+    info_zoom: f32,
+    gif: [f32; 2],
+    counts: [f32; 2],
+    totals: StepStatsFramePlacement,
+    scorebox: StepStatsFramePlacement,
+    clock: [f32; 2],
+    graph: StepStatsGraphRect,
+    peak_nps_zoom: f32,
+}
+
+impl SplitPlace {
+    /// Reads the screen size that `input` carries through the current metrics.
+    fn new(input: SplitPlaceInput) -> Option<Self> {
+        let SplitPlaceInput {
+            screen: [screen_w, screen_h],
+            playfield_center_x,
+            centered_single,
+            notefield_width,
+            graph_w,
+        } = input;
+        let single = if centered_single {
+            Some(step_stats_theme::centered_single_split_layout(
+                screen_center_x(),
+                screen_center_y(),
+                screen_w,
+                screen_h,
+                playfield_center_x,
+                notefield_width,
+                graph_w,
+            )?)
+        } else {
+            None
+        };
+        let layout = single.map_or_else(
+            || {
+                step_stats_theme::double_pane_layout(
+                    screen_center_x(),
+                    screen_center_y(),
+                    screen_w,
+                    screen_h,
+                    playfield_center_x,
+                )
+            },
+            |split| split.pane,
+        );
+        let pane_cx = layout.pane_center_x;
+        let pane_cy = layout.pane_center_y;
+        let zoom = layout.banner_data_zoom;
+        let half_notefield = notefield_width * 0.5;
+        let sidepane_width = single.map_or_else(
+            || step_stats_theme::double_sidepane_width(screen_w, notefield_width),
+            |split| split.sidepane_width,
+        );
+        Some(Self {
+            aspect_ratio: screen_w / screen_h.max(1.0),
+            single,
+            zoom,
+            note_field_is_centered: layout.note_field_is_centered,
+            // DarkBackground.lua (double): two 200px-wide panels flanking the notefield.
+            panels: SplitPanels {
+                inner_x: [pane_cx - half_notefield, pane_cx + half_notefield],
+                center_y: screen_center_y(),
+                size: [single.map_or(200.0, |split| split.sidepane_width), screen_h],
+            },
+            // Banner.lua (double): xy(GetNotefieldWidth() - 140, -200)
+            song_banner: single.map_or_else(
+                || step_stats_theme::double_song_banner_placement(layout, notefield_width),
+                |split| split.song_banner(),
+            ),
+            // Banner2.lua (zmod pack banner): static (no animation) at the final position.
+            pack_banner: step_stats_theme::double_pack_banner_placement(layout, notefield_width),
+            info_slide: single.map(|split| StepStatsSongInfoSlide {
+                left: split.graph.x,
+                center_y: split.graph.y - 34.0 * zoom,
+                width: split.graph.w,
+                height: 120.0 * zoom,
+                banner_width: 0.0,
+            }),
+            info_zoom: step_stats_theme::song_info_text_zoom(StepStatsPaneLayout {
+                sidepane_center_x: single.map_or(pane_cx, |split| split.right_panel_center_x),
+                sidepane_center_y: pane_cy,
+                sidepane_width,
+                note_field_is_centered: true,
+                is_ultrawide: false,
+                banner_data_zoom: zoom,
+            }),
+            gif: [
+                single.map_or(pane_cx, |split| split.right_panel_center_x),
+                pane_cy,
+            ],
+            // TapNoteJudgments.lua (double): x(-GetNotefieldWidth() + 75), y(40), zoom(0.8)
+            counts: single.map_or_else(
+                || {
+                    [
+                        (-notefield_width + 75.0).mul_add(zoom, pane_cx),
+                        40.0f32.mul_add(zoom, pane_cy),
+                    ]
+                },
+                |split| [split.judgment_origin_x(), pane_cy],
+            ),
+            // HoldsMinesRolls.lua (double): x(-GetNotefieldWidth() + 212), y(-10), zoom(0.8)
+            totals: single.map_or_else(
+                || step_stats_theme::double_holds_mines_rolls_frame(layout, notefield_width),
+                |split| split.holds_mines_rolls_frame(),
+            ),
+            // Scorebox.lua (double): x(GetNotefieldWidth() - 140), y(-115)
+            scorebox: single.map_or_else(
+                || step_stats_theme::double_scorebox_frame(layout, notefield_width),
+                |split| split.scorebox_frame(),
+            ),
+            // Time.lua (double): x(-GetNotefieldWidth() + 150), y(75)
+            clock: single.map_or_else(
+                || {
+                    [
+                        (-notefield_width + 150.0).mul_add(zoom, pane_cx),
+                        75.0f32.mul_add(zoom, pane_cy),
+                    ]
+                },
+                |split| [split.time_base_x(), split.time_base_y()],
+            ),
+            // DensityGraph.lua (double): graph ActorFrame xy(260, 40), with width
+            // calculated as 95% of the side pane in gameplay init.
+            graph: single.map_or_else(
+                || {
+                    step_stats_theme::double_density_graph_rect(
+                        layout,
+                        screen_w,
+                        notefield_width,
+                        graph_w,
+                    )
+                },
+                |split| split.graph,
+            ),
+            peak_nps_zoom: step_stats_theme::song_info_text_zoom(StepStatsPaneLayout {
+                sidepane_center_x: pane_cx,
+                sidepane_center_y: pane_cy,
+                sidepane_width,
+                note_field_is_centered: layout.note_field_is_centered,
+                is_ultrawide: false,
+                banner_data_zoom: zoom,
+            }),
+        })
+    }
 }
 
 fn push_split_step_stats(
     actors: &mut Vec<Actor>,
+    parts: &mut StepStatsParts,
     state: &impl GameplayScreenView,
     asset_manager: &dyn AssetView,
     playfield_center_x: f32,
-    centered_single_split: bool,
+    centered_single: bool,
 ) {
-    let aspect_ratio = screen_width() / screen_height().max(1.0);
-    let is_ultrawide = aspect_ratio > (21.0 / 9.0);
+    let screen = [screen_width(), screen_height()];
+    let is_ultrawide = screen[0] / screen[1].max(1.0) > (21.0 / 9.0);
     if is_ultrawide {
         return;
     }
-    if centered_single_split {
+    if centered_single {
         if is_wide() || state.cols_per_player() > 4 {
             return;
         }
     } else if !is_wide() || state.cols_per_player() <= 4 {
         return;
     }
-    let mask = state
-        .profiles()
-        .first()
-        .map_or(profile_data::StepStatisticsMask::empty(), |p| {
-            p.step_statistics
-        });
+    let Some(profile) = state.profiles().first() else {
+        return;
+    };
+    let mask = profile.step_statistics;
     if mask.is_empty() {
         return;
     }
-    let display_scorebox = state.profiles().first().is_some_and(|p| p.display_scorebox);
-
     let Some(notefield_width) = notefield_width(state) else {
         return;
     };
-
-    let split_layout = if centered_single_split {
-        centered_single_split_geometry(state, playfield_center_x, Some(notefield_width))
-    } else {
-        None
-    };
-    if centered_single_split && split_layout.is_none() {
+    if centered_single && state.num_players() != 1 {
         return;
     }
-    let layout = split_layout.map_or_else(
-        || {
-            step_stats_theme::double_pane_layout(
-                screen_center_x(),
-                screen_center_y(),
-                screen_width(),
-                screen_height(),
-                playfield_center_x,
-            )
-        },
-        |split| split.pane,
-    );
-    let pane_cx = layout.pane_center_x;
-    let pane_cy = layout.pane_center_y;
-    let note_field_is_centered = layout.note_field_is_centered;
-    let banner_data_zoom = layout.banner_data_zoom;
-    let background_width = split_layout.map_or(200.0, |split| split.sidepane_width);
+    let input = SplitPlaceInput {
+        screen,
+        playfield_center_x,
+        centered_single,
+        notefield_width,
+        graph_w: state.gameplay.density_graph_view().graph_w,
+    };
+    let Some(place) = parts.split_place.get(input, SplitPlace::new) else {
+        return;
+    };
+    let song = state.presentation();
+    let font = gameplay_font_key(state, FontRole::ScreenEval);
+    let player_side = gameplay_screen::runtime_profile_side(state, 0);
 
-    actors.reserve(256);
-
-    // DarkBackground.lua (double): two 200px-wide panels flanking the notefield.
-    let nf_half_w = notefield_width * 0.5;
-    let bg_y = screen_center_y();
-    let z_bg = -80i16;
-    actors.push(act!(quad:
-        align(1.0, 0.5):
-        xy(pane_cx - nf_half_w, bg_y):
-        zoomto(background_width, screen_height()):
-        diffuse(0.0, 0.0, 0.0, 0.95):
-        z(z_bg)
-    ));
-    actors.push(act!(quad:
-        align(0.0, 0.5):
-        xy(pane_cx + nf_half_w, bg_y):
-        zoomto(background_width, screen_height()):
-        diffuse(0.0, 0.0, 0.0, 0.95):
-        z(z_bg)
-    ));
-
-    // Banner.lua (double): xy(GetNotefieldWidth() - 140, -200)
-    let song_banner = split_layout.map_or_else(
-        || step_stats_theme::double_song_banner_placement(layout, notefield_width),
-        |split| split.song_banner(),
-    );
-    if mask.contains(profile_data::StepStatisticsMask::SONG_BANNER)
-        && let Some(banner_key) = &state.presentation().song_banner_key
-    {
-        actors.push(act!(sprite(banner_key):
-            align(0.5, 0.5): xy(song_banner.x, song_banner.y):
-            setsize(STEP_STATS_BANNER_W, STEP_STATS_BANNER_H):
-            zoom(song_banner.zoom):
-            z(-50)
-        ));
-    }
-
-    // Banner2.lua (zmod pack banner): static (no animation) at the final position.
-    if !centered_single_split
-        && mask.pack_info_enabled()
-        && let Some(pack_key) = state.presentation().pack_banner_key.as_ref()
-    {
-        let pack_banner = split_layout.map_or_else(
-            || step_stats_theme::double_pack_banner_placement(layout, notefield_width),
-            |split| split.pack_banner(),
-        );
-        actors.push(act!(sprite(pack_key):
-            align(0.5, 0.5): xy(pack_banner.x, pack_banner.y):
-            setsize(STEP_STATS_BANNER_W, STEP_STATS_BANNER_H):
-            zoom(pack_banner.zoom):
-            z(-49)
-        ));
-    }
-
-    if let Some(split) = split_layout
-        && mask.pack_info_enabled()
-    {
-        let text_layout = StepStatsPaneLayout {
-            sidepane_center_x: split.right_panel_center_x,
-            sidepane_center_y: pane_cy,
-            sidepane_width: split.sidepane_width,
-            note_field_is_centered: true,
-            is_ultrawide: false,
-            banner_data_zoom,
-        };
-        let slide = StepStatsSongInfoSlide {
-            left: split.graph.x,
-            center_y: split.graph.y - 34.0 * banner_data_zoom,
-            width: split.graph.w,
-            height: 120.0 * banner_data_zoom,
-            banner_width: 0.0,
-        };
-        build_steps_info(
-            actors,
-            state,
-            asset_manager,
-            text_layout,
-            profile_data::PlayerSide::P1,
-            true,
-            slide,
-        );
-    }
+    let show_pack_info = mask.pack_info_enabled();
+    let art = PaneArt {
+        panels: Some(place.panels),
+        song_banner: mask
+            .contains(profile_data::StepStatisticsMask::SONG_BANNER)
+            .then_some(place.song_banner),
+        pack_banner: (!centered_single && show_pack_info).then_some(place.pack_banner),
+        info: place
+            .info_slide
+            .filter(|_| show_pack_info)
+            .map(|slide| SongInfo {
+                player: 0,
+                description: song
+                    .gameplay_stats_text
+                    .description_index(0, state.gameplay.total_elapsed_in_screen()),
+                show_labels: false,
+                zoom: place.info_zoom,
+                slide,
+            }),
+    };
+    parts.art.push(actors, art, |actors, art| {
+        build_pane_art(actors, song, asset_manager, art);
+    });
 
     step_stats_gifs::push_step_stats_extra(
         actors,
         state,
         0,
         crate::step_stats_gifs::GifRenderParams {
-            player_side: gameplay_screen::runtime_profile_side(state, 0),
-            wide: !centered_single_split,
-            aspect_ratio,
-            pane_x: split_layout.map_or(pane_cx, |split| split.right_panel_center_x),
-            pane_y: pane_cy,
-            banner_data_zoom,
-            note_field_is_centered,
+            player_side,
+            wide: !centered_single,
+            aspect_ratio: place.aspect_ratio,
+            pane_x: place.gif[0],
+            pane_y: place.gif[1],
+            banner_data_zoom: place.zoom,
+            note_field_is_centered: place.note_field_is_centered,
         },
     );
 
-    // TapNoteJudgments.lua (double): x(-GetNotefieldWidth() + 75), y(40), zoom(0.8)
     if mask.contains(profile_data::StepStatisticsMask::JUDGMENT_COUNTER) {
-        let origin_x = split_layout.map_or_else(
-            || (-notefield_width + 75.0).mul_add(banner_data_zoom, pane_cx),
-            |split| split.judgment_origin_x(),
-        );
-        let origin_y = if centered_single_split {
-            pane_cy
-        } else {
-            40.0f32.mul_add(banner_data_zoom, pane_cy)
+        let rows = SplitRows {
+            origin: place.counts,
+            zoom: 0.8 * place.zoom,
+            font,
+            total_steps: state.display_totals_for_player(0).total_steps,
+            counts: JudgmentCounts::read(state, 0, shows_fa_split(profile)),
+            blue_window_label: shows_blue_window_label(profile),
         };
-        let base_zoom = 0.8 * banner_data_zoom;
-
-        let total_tapnotes = state.display_totals_for_player(0).total_steps as f32;
-        let digits = if total_tapnotes > 0.0 {
-            (total_tapnotes.log10().floor() as usize + 1).max(4)
-        } else {
-            4
-        };
-        let show_fa_plus_window = state.profiles()[0].show_fa_plus_window;
-        let player_profile = &state.profiles()[0];
-        let show_fa_split = show_fa_plus_window || player_profile.custom_fantastic_window;
-        let show_blue_ms_label = player_profile.custom_fantastic_window
-            || (show_fa_plus_window && player_profile.fa_plus_10ms_blue_window);
-        let disabled_windows = player_profile.timing_windows.disabled_windows();
-        let blue_window_ms = state.presentation().gameplay_stats_text.blue_window_ms(0);
-        let blue_window_label = state.presentation().gameplay_stats_text.blue_window(0);
-        let row_height = if show_fa_split { 29.0 } else { 35.0 };
-        let y_base = -280.0;
-
-        asset_manager.with_fonts(|all_fonts| {
-            asset_manager.with_font(gameplay_font_key(state, FontRole::ScreenEval), |f| {
-                let numbers_zoom = base_zoom * 0.5;
-                let digit_w = glyph_width_scaled(f, all_fonts, '0', numbers_zoom);
-                if digit_w <= 0.0 {
-                    return;
-                }
-                let block_w = digit_w * digits as f32;
-                let numbers_left_x = 1.4f32.mul_add(block_w, origin_x);
-                let label_x =
-                    (digits.saturating_sub(4) as f32).mul_add(16.0, 80.0).mul_add(base_zoom, origin_x);
-                let label_zoom = base_zoom * 0.833;
-                let show_standard_judgments = !show_fa_split;
-
-                if show_standard_judgments {
-                    let counts = [
-                        state.display_judgment_count(0, JudgeGrade::Fantastic),
-                        state.display_judgment_count(0, JudgeGrade::Excellent),
-                        state.display_judgment_count(0, JudgeGrade::Great),
-                        state.display_judgment_count(0, JudgeGrade::Decent),
-                        state.display_judgment_count(0, JudgeGrade::WayOff),
-                        state.display_judgment_count(0, JudgeGrade::Miss),
-                    ];
-                    for (row_i, count) in counts.into_iter().enumerate() {
-                        let label = state.presentation().gameplay_stats_text.judgment(row_i);
-                        let disabled = standard_row_disabled(disabled_windows, row_i);
-                        let local_y = (row_i as f32).mul_add(row_height, y_base);
-                        let y_numbers = origin_y + (local_y * base_zoom);
-                        let y_label = (local_y + 1.0).mul_add(base_zoom, origin_y);
-                        let bright = if disabled {
-                            DISABLED_WINDOW_RGBA
-                        } else {
-                            standard_judgment_color(state.presentation().judgment_palette(0), row_i)
-                        };
-                        let dim = if disabled {
-                            DISABLED_WINDOW_RGBA
-                        } else {
-                            standard_judgment_dim_color(state.presentation().judgment_palette(0), row_i)
-                        };
-                        let slot = count_text_slot(0, row_i, false);
-                        let (dim_text, bright_text) =
-                            padded_runs_for_window(count, digits, disabled, slot);
-                        let dim_len = dim_text.len() as f32;
-
-                        if !dim_text.is_empty() {
-                            actors.push(act!(text:
-                                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
-                                align(0.0, 0.5): xy(numbers_left_x, y_numbers):
-                                zoom(numbers_zoom):
-                                diffuse(dim[0], dim[1], dim[2], dim[3]):
-                                z(71):
-                                horizalign(left)
-                            ));
-                        }
-                        if !bright_text.is_empty() {
-                            actors.push(act!(text:
-                                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
-                                align(0.0, 0.5): xy(dim_len.mul_add(digit_w, numbers_left_x), y_numbers):
-                                zoom(numbers_zoom):
-                                diffuse(bright[0], bright[1], bright[2], bright[3]):
-                                z(71):
-                                horizalign(left)
-                            ));
-                        }
-
-                        actors.push(act!(text:
-                            font("miso"): settext(label):
-                            align(1.0, 0.5): horizalign(right):
-                            xy(label_x, y_label):
-                            zoom(label_zoom):
-                            maxwidth(72.0 * base_zoom):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]):
-                            z(71)
-                        ));
-
-                        if show_blue_ms_label && row_i == 0 {
-                            let y = 12.0f32.mul_add(base_zoom, y_label);
-                            actors.push(act!(text:
-                                font("miso"): settext(blue_window_label.clone()):
-                                align(1.0, 0.5): horizalign(right):
-                                xy(label_x, y):
-                                zoom(0.6 * base_zoom):
-                                maxwidth(72.0 * base_zoom):
-                                diffuse(bright[0], bright[1], bright[2], bright[3]):
-                                z(71)
-                            ));
-                        }
-                    }
-                } else {
-                    let wc = state.display_window_counts(0, Some(blue_window_ms), blue_window_ms);
-                    let counts = [wc.w0, wc.w1, wc.w2, wc.w3, wc.w4, wc.w5, wc.miss];
-                    let palette = state.presentation().judgment_palette(0);
-                    let bright_colors = palette.colors;
-                    let dim_colors = palette.gameplay_dim;
-
-                    let fa_label = state.presentation().gameplay_stats_text.judgment(0);
-                    let labels = [
-                        fa_label.clone(),
-                        fa_label,
-                        state.presentation().gameplay_stats_text.judgment(1),
-                        state.presentation().gameplay_stats_text.judgment(2),
-                        state.presentation().gameplay_stats_text.judgment(3),
-                        state.presentation().gameplay_stats_text.judgment(4),
-                        state.presentation().gameplay_stats_text.judgment(5),
-                    ];
-                    for row_i in 0..labels.len() {
-                        let disabled = split_row_disabled(disabled_windows, row_i);
-                        let local_y = (row_i as f32).mul_add(row_height, y_base);
-                        let y_numbers = origin_y + (local_y * base_zoom);
-                        let y_label = (local_y + 1.0).mul_add(base_zoom, origin_y);
-                        let bright = if disabled {
-                            DISABLED_WINDOW_RGBA
-                        } else {
-                            bright_colors[row_i]
-                        };
-                        let dim = if disabled {
-                            DISABLED_WINDOW_RGBA
-                        } else {
-                            dim_colors[row_i]
-                        };
-                        let count = counts[row_i];
-                        let slot = count_text_slot(0, row_i, false);
-                        let (dim_text, bright_text) =
-                            padded_runs_for_window(count, digits, disabled, slot);
-                        let dim_len = dim_text.len() as f32;
-
-                        if !dim_text.is_empty() {
-                            actors.push(act!(text:
-                                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
-                                align(0.0, 0.5): xy(numbers_left_x, y_numbers):
-                                zoom(numbers_zoom):
-                                diffuse(dim[0], dim[1], dim[2], dim[3]):
-                                z(71):
-                                horizalign(left)
-                            ));
-                        }
-                        if !bright_text.is_empty() {
-                            actors.push(act!(text:
-                                font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
-                                align(0.0, 0.5): xy(dim_len.mul_add(digit_w, numbers_left_x), y_numbers):
-                                zoom(numbers_zoom):
-                                diffuse(bright[0], bright[1], bright[2], bright[3]):
-                                z(71):
-                                horizalign(left)
-                            ));
-                        }
-
-                        actors.push(act!(text:
-                            font("miso"): settext(labels[row_i].clone()):
-                            align(1.0, 0.5): horizalign(right):
-                            xy(label_x, y_label):
-                            zoom(label_zoom):
-                            maxwidth(72.0 * base_zoom):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]):
-                            z(71)
-                        ));
-
-                        if show_blue_ms_label && row_i == 0 {
-                            let y = 12.0f32.mul_add(base_zoom, y_label);
-                            actors.push(act!(text:
-                                font("miso"): settext(blue_window_label.clone()):
-                                align(1.0, 0.5): horizalign(right):
-                                xy(label_x, y):
-                                zoom(0.6 * base_zoom):
-                                maxwidth(72.0 * base_zoom):
-                                diffuse(bright[0], bright[1], bright[2], bright[3]):
-                                z(71)
-                            ));
-                        }
-                    }
-                }
-            });
+        parts.split_rows.push(actors, rows, |actors, rows| {
+            build_split_rows(actors, song, asset_manager, rows);
         });
     }
 
-    // HoldsMinesRolls.lua (double): x(-GetNotefieldWidth() + 212), y(-10), zoom(0.8)
-    if mask.contains(profile_data::StepStatisticsMask::STEP_COUNTS) && !display_scorebox {
-        let frame = split_layout.map_or_else(
-            || step_stats_theme::double_holds_mines_rolls_frame(layout, notefield_width),
-            |split| split.holds_mines_rolls_frame(),
-        );
-
-        push_holds_mines_rolls_pane_at(
-            actors,
-            state,
-            asset_manager,
-            frame.center_x,
-            frame.center_y,
-            frame.zoom,
-        );
+    if mask.contains(profile_data::StepStatisticsMask::STEP_COUNTS) {
+        if profile.display_scorebox {
+            push_scorebox(
+                actors,
+                &mut parts.scorebox,
+                state,
+                player_side,
+                place.scorebox,
+            );
+        } else {
+            let totals = TotalsPane {
+                right_x: place.totals.center_x,
+                center_y: place.totals.center_y,
+                zoom: place.totals.zoom,
+                font,
+                counts: step_stats_hmr_counts(state, 0),
+            };
+            parts.totals.push(actors, totals, |actors, totals| {
+                build_totals_pane(actors, song, asset_manager, totals);
+            });
+        }
     }
 
-    // Scorebox.lua (double): x(GetNotefieldWidth() - 140), y(-115)
-    if mask.contains(profile_data::StepStatisticsMask::STEP_COUNTS) && display_scorebox {
-        let frame = split_layout.map_or_else(
-            || step_stats_theme::double_scorebox_frame(layout, notefield_width),
-            |split| split.scorebox_frame(),
-        );
-        let side = gameplay_screen::runtime_profile_side(state, 0);
-        gameplay_screen::push_scorebox_actors_for_side(
-            actors,
-            state,
-            side,
-            frame.center_x,
-            frame.center_y,
-            frame.zoom,
-        );
-    }
-
-    // Time.lua (double): x(-GetNotefieldWidth() + 150), y(75)
     if mask.contains(profile_data::StepStatisticsMask::SONG_DURATION) {
-        let base_x = split_layout.map_or_else(
-            || (-notefield_width + 150.0).mul_add(banner_data_zoom, pane_cx),
-            |split| split.time_base_x(),
-        );
-        let base_y = split_layout.map_or_else(
-            || 75.0f32.mul_add(banner_data_zoom, pane_cy),
-            |split| split.time_base_y(),
-        );
-
-        let time_display = step_stats_time_display(state, 0);
-        let total_display_seconds = time_display.total_seconds;
-        let elapsed_display_seconds = time_display.elapsed_seconds;
-
-        let total_time_key = game_time_key(total_display_seconds, total_display_seconds);
-        let total_time_str = game_time_text(total_time_key.0, total_time_key.1, 0);
-        let remaining_display_seconds = (total_display_seconds - elapsed_display_seconds).max(0.0);
-        let remaining_time_key = game_time_key(remaining_display_seconds, total_display_seconds);
-        let remaining_time_str = game_time_text(remaining_time_key.0, remaining_time_key.1, 1);
-
-        let number_zoom = banner_data_zoom;
-        let label_zoom = 0.833 * number_zoom;
-        let total_w = cached_game_time_width_for_key(total_time_key, 0, asset_manager);
-
-        // Simply Love (Time.lua):
-        // label x = 32 + (total_width - 28) == total_width + 4
-        let label_x = (total_w + 4.0).mul_add(number_zoom, base_x);
-
-        // Remaining row (y=0)
-        actors.push(act!(text:
-            font("miso"):
-            settext(remaining_time_str):
-            align(-1.2, 0.5):
-            xy(base_x, base_y):
-            zoom(number_zoom):
-            diffuse(1.0, 1.0, 1.0, 1.0):
-            z(71)
-        ));
-        actors.push(act!(text:
-            font("miso"):
-            settext(time_remaining_text(state)):
-            align(1.0, 0.5):
-            horizalign(right):
-            xy(label_x, 1.0f32.mul_add(number_zoom, base_y)):
-            zoom(label_zoom):
-            diffuse(1.0, 1.0, 1.0, 1.0):
-            z(71)
-        ));
-
-        // Total row (y=20)
-        actors.push(act!(text:
-            font("miso"):
-            settext(total_time_str):
-            align(-1.2, 0.5):
-            xy(base_x, 20.0f32.mul_add(number_zoom, base_y)):
-            zoom(number_zoom):
-            diffuse(1.0, 1.0, 1.0, 1.0):
-            z(71)
-        ));
-        actors.push(act!(text:
-            font("miso"):
-            settext(time_total_text(state)):
-            align(1.0, 0.5):
-            horizalign(right):
-            xy(label_x, 1.0f32.mul_add(number_zoom, 20.0f32.mul_add(number_zoom, base_y))):
-            zoom(label_zoom):
-            diffuse(1.0, 1.0, 1.0, 1.0):
-            z(71)
-        ));
-
-        let timing =
-            step_stats_theme::live_timing_placement(split_layout, label_x, base_y, number_zoom);
-        push_live_timing_stats_at(actors, state, 0, timing, label_zoom, 71);
+        let clock = SplitClock {
+            origin: place.clock,
+            zoom: place.zoom,
+            time: SongClock::read(state, 0),
+            timing: LiveTiming::read(state, 0),
+            single: place.single,
+        };
+        parts.split_clock.push(actors, clock, |actors, clock| {
+            build_split_clock(actors, song, asset_manager, clock);
+        });
     }
 
-    // DensityGraph.lua (double): graph ActorFrame xy(260, 40), with width
-    // calculated as 95% of the side pane in gameplay init.
-    let sidepane_width = split_layout.map_or_else(
-        || step_stats_theme::double_sidepane_width(screen_width(), notefield_width),
-        |split| split.sidepane_width,
-    );
-    let double_graph = split_layout.map_or_else(
-        || {
-            step_stats_theme::double_density_graph_rect(
-                layout,
-                screen_width(),
-                notefield_width,
-                state.gameplay.density_graph_view().graph_w,
-            )
-        },
-        |split| split.graph,
-    );
     if mask.contains(profile_data::StepStatisticsMask::DENSITY_GRAPH) {
-        push_density_graph_at(actors, state, 0, double_graph.x, double_graph.y);
+        push_density_graph_at(actors, state, 0, place.graph.x, place.graph.y);
     }
 
     // Peak NPS text (DensityGraph.lua drives this in SL).
     if mask.contains(profile_data::StepStatisticsMask::PEAK_NPS) {
         push_peak_nps_on_graph(
             actors,
+            &mut parts.peak_nps,
             state,
             0,
-            gameplay_screen::runtime_profile_side(state, 0),
-            double_graph,
-            song_info_text_zoom(StepStatsPaneLayout {
-                sidepane_center_x: pane_cx,
-                sidepane_center_y: pane_cy,
-                sidepane_width,
-                note_field_is_centered,
-                is_ultrawide,
-                banner_data_zoom,
-            }),
+            player_side,
+            place.graph,
+            place.peak_nps_zoom,
         );
+    }
+}
+
+/// Judgment counts left of a centered notefield.
+#[derive(Clone, Copy, PartialEq)]
+struct SplitRows {
+    origin: [f32; 2],
+    zoom: f32,
+    font: &'static str,
+    total_steps: u32,
+    counts: JudgmentCounts,
+    blue_window_label: bool,
+}
+
+fn build_split_rows(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    rows: &SplitRows,
+) {
+    let SplitRows {
+        origin: [origin_x, origin_y],
+        zoom,
+        font,
+        ..
+    } = *rows;
+    let numbers_zoom = zoom * 0.5;
+    let digit_w = asset_manager
+        .with_fonts(|all_fonts| {
+            asset_manager.with_font(font, |metrics| {
+                glyph_width_scaled(metrics, all_fonts, '0', numbers_zoom)
+            })
+        })
+        .unwrap_or(0.0);
+    if digit_w <= 0.0 {
+        return;
+    }
+    let digits = count_digits(rows.total_steps);
+    let block_w = digit_w * digits as f32;
+    let numbers_x = 1.4f32.mul_add(block_w, origin_x);
+    let label_x = (digits.saturating_sub(4) as f32)
+        .mul_add(16.0, 80.0)
+        .mul_add(zoom, origin_x);
+    let row_height = if rows.counts.split { 29.0 } else { 35.0 };
+    let palette = song.judgment_palette(rows.counts.player);
+    for index in 0..rows.counts.rows() {
+        let row = rows.counts.row(&palette, index);
+        let JudgmentRow { dim, bright, .. } = row;
+        let local_y = (index as f32).mul_add(row_height, -280.0);
+        let y = origin_y + (local_y * zoom);
+        let label_y = (local_y + 1.0).mul_add(zoom, origin_y);
+        let slot = count_text_slot(rows.counts.player, index, false);
+        let (dim_text, bright_text) = padded_runs_for_window(row.count, digits, row.disabled, slot);
+        let bright_x = (dim_text.len() as f32).mul_add(digit_w, numbers_x);
+
+        if !dim_text.is_empty() {
+            actors.push(act!(text:
+                font(font): settext(dim_text):
+                align(0.0, 0.5): xy(numbers_x, y):
+                zoom(numbers_zoom):
+                diffuse(dim[0], dim[1], dim[2], dim[3]):
+                z(71):
+                horizalign(left)
+            ));
+        }
+        if !bright_text.is_empty() {
+            actors.push(act!(text:
+                font(font): settext(bright_text):
+                align(0.0, 0.5): xy(bright_x, y):
+                zoom(numbers_zoom):
+                diffuse(bright[0], bright[1], bright[2], bright[3]):
+                z(71):
+                horizalign(left)
+            ));
+        }
+
+        actors.push(act!(text:
+            font("miso"): settext(song.gameplay_stats_text.judgment(row.label)):
+            align(1.0, 0.5): horizalign(right):
+            xy(label_x, label_y):
+            zoom(zoom * 0.833):
+            maxwidth(72.0 * zoom):
+            diffuse(bright[0], bright[1], bright[2], bright[3]):
+            z(71)
+        ));
+
+        if rows.blue_window_label && index == 0 {
+            let y = 12.0f32.mul_add(zoom, label_y);
+            actors.push(act!(text:
+                font("miso"): settext(song.gameplay_stats_text.blue_window(rows.counts.player)):
+                align(1.0, 0.5): horizalign(right):
+                xy(label_x, y):
+                zoom(0.6 * zoom):
+                maxwidth(72.0 * zoom):
+                diffuse(bright[0], bright[1], bright[2], bright[3]):
+                z(71)
+            ));
+        }
+    }
+}
+
+/// Clock and live timing left of a centered notefield.
+#[derive(Clone, Copy, PartialEq)]
+struct SplitClock {
+    origin: [f32; 2],
+    zoom: f32,
+    time: SongClock,
+    timing: Option<LiveTiming>,
+    single: Option<step_stats_theme::CenteredSingleSplitLayout>,
+}
+
+fn build_split_clock(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    clock: &SplitClock,
+) {
+    let [base_x, base_y] = clock.origin;
+    let zoom = clock.zoom;
+    let label_zoom = 0.833 * zoom;
+    let SongClock { total, remaining } = clock.time;
+    let total_w = cached_game_time_width_for_key(total, 0, asset_manager);
+
+    // Simply Love (Time.lua):
+    // label x = 32 + (total_width - 28) == total_width + 4
+    let label_x = (total_w + 4.0).mul_add(zoom, base_x);
+
+    let text = &song.gameplay_stats_text;
+    let lines = [
+        (remaining, 1, &text.time_remaining, base_y),
+        (total, 0, &text.time_total, 20.0f32.mul_add(zoom, base_y)),
+    ];
+    for (time, slot, label, y) in lines {
+        actors.push(act!(text:
+            font("miso"):
+            settext(game_time_text(time.0, time.1, slot)):
+            align(-1.2, 0.5):
+            xy(base_x, y):
+            zoom(zoom):
+            diffuse(1.0, 1.0, 1.0, 1.0):
+            z(71)
+        ));
+        actors.push(act!(text:
+            font("miso"):
+            settext(Arc::clone(label)):
+            align(1.0, 0.5):
+            horizalign(right):
+            xy(label_x, 1.0f32.mul_add(zoom, y)):
+            zoom(label_zoom):
+            diffuse(1.0, 1.0, 1.0, 1.0):
+            z(71)
+        ));
+    }
+
+    if let Some(timing) = &clock.timing {
+        let placement =
+            step_stats_theme::live_timing_placement(clock.single, label_x, base_y, zoom);
+        build_live_timing(actors, timing, placement, label_zoom);
     }
 }
 
 // --- Statics for Judgment Counter Display ---
 
-static JUDGMENT_ORDER: [JudgeGrade; 6] = [
+const JUDGMENT_ORDER: [JudgeGrade; 6] = [
     JudgeGrade::Fantastic,
     JudgeGrade::Excellent,
     JudgeGrade::Great,
@@ -2728,134 +3029,6 @@ static JUDGMENT_ORDER: [JudgeGrade; 6] = [
     JudgeGrade::WayOff,
     JudgeGrade::Miss,
 ];
-
-fn judgment_color(state: &impl GameplayScreenView, player: usize, grade: JudgeGrade) -> [f32; 4] {
-    standard_judgment_color(
-        state.presentation().judgment_palette(player),
-        judgment::judge_grade_ix(grade),
-    )
-}
-
-fn build_banner(
-    actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    layout: StepStatsPaneLayout,
-    wide: bool,
-    player_side: profile_data::PlayerSide,
-) {
-    if let Some(banner_key) = &state.presentation().song_banner_key {
-        let placement =
-            step_stats_theme::song_banner_placement(layout, wide, player_side, state.num_players());
-        actors.push(act!(sprite(banner_key):
-            align(0.5, 0.5): xy(placement.x, placement.y):
-            setsize(STEP_STATS_BANNER_W, STEP_STATS_BANNER_H): zoom(placement.zoom):
-            z(-50)
-        ));
-    }
-}
-
-fn build_pack_banner(
-    actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    slide: step_stats_theme::StepStatsSongInfoSlide,
-) {
-    let Some(pack_key) = state.presentation().pack_banner_key.as_ref() else {
-        return;
-    };
-
-    let placement = step_stats_theme::pack_banner_placement(slide);
-
-    actors.push(act!(sprite(pack_key):
-        align(0.5, 0.5):
-        xy(placement.x, placement.y):
-        setsize(STEP_STATS_BANNER_W, STEP_STATS_BANNER_H):
-        zoom(placement.zoom):
-        z(-49)
-    ));
-}
-
-fn build_steps_info(
-    actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    asset_manager: &dyn AssetView,
-    layout: StepStatsPaneLayout,
-    player_side: profile_data::PlayerSide,
-    show_song_info: bool,
-    slide: step_stats_theme::StepStatsSongInfoSlide,
-) {
-    actors.reserve(if layout.note_field_is_centered { 5 } else { 9 });
-    if !show_song_info {
-        return;
-    }
-    let note_field_is_centered = layout.note_field_is_centered;
-
-    let player_idx = match (state.num_players(), player_side) {
-        (2, profile_data::PlayerSide::P2) => 1,
-        _ => 0,
-    };
-    let desc_text = state
-        .presentation().gameplay_stats_text
-        .description(player_idx, state.gameplay.total_elapsed_in_screen());
-
-    let group_zoom = song_info_text_zoom(layout);
-    let show_labels = !note_field_is_centered;
-    let text_placement = step_stats_theme::song_info_text_placement(slide, show_labels, group_zoom);
-    let fitted_values = fit_song_info_values(
-        asset_manager,
-        [
-            state.presentation().song_full_title.as_ref(),
-            state.presentation().gameplay_stats_text.song_artist.as_ref(),
-            state.presentation().pack_label.as_ref(),
-            desc_text.as_ref(),
-        ],
-        group_zoom,
-        text_placement.values_max_width,
-    );
-    let row_h = 16.0;
-    let first_row_y = slide.center_y - row_h * 1.5 * group_zoom;
-    let z = 72i16;
-    if show_labels {
-        for i in 0..4 {
-            let y = (row_h * i as f32).mul_add(group_zoom, first_row_y);
-            actors.push(act!(text:
-                font("miso"): settext(step_info_label_text(state, i)):
-                align(0.0, 0.5): xy(text_placement.labels_x, y):
-                zoom(group_zoom): z(z):
-                horizalign(left)
-            ));
-        }
-    }
-
-    let values_x = text_placement.values_x;
-    let y_song = first_row_y;
-    actors.push(act!(text:
-        font("miso"): settext(Arc::clone(&fitted_values[0])):
-        align(0.0, 0.5): xy(values_x, y_song):
-        zoom(group_zoom): z(z):
-        horizalign(left)
-    ));
-    let y_artist = (row_h * 1.0).mul_add(group_zoom, first_row_y);
-    actors.push(act!(text:
-        font("miso"): settext(Arc::clone(&fitted_values[1])):
-        align(0.0, 0.5): xy(values_x, y_artist):
-        zoom(group_zoom): z(z):
-        horizalign(left)
-    ));
-    let y_pack = (row_h * 2.0).mul_add(group_zoom, first_row_y);
-    actors.push(act!(text:
-        font("miso"): settext(Arc::clone(&fitted_values[2])):
-        align(0.0, 0.5): xy(values_x, y_pack):
-        zoom(group_zoom): z(z):
-        horizalign(left)
-    ));
-    let y_desc = (row_h * 3.0).mul_add(group_zoom, first_row_y);
-    actors.push(act!(text:
-        font("miso"): settext(Arc::clone(&fitted_values[3])):
-        align(0.0, 0.5): xy(values_x, y_desc):
-        zoom(group_zoom): z(z):
-        horizalign(left)
-    ));
-}
 
 fn fit_song_info_values(
     asset_manager: &dyn AssetView,
@@ -2921,19 +3094,38 @@ mod song_info_text_fit_tests {
     }
 }
 
-fn push_holds_mines_rolls_pane_at(
-    actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    asset_manager: &dyn AssetView,
-    frame_cx: f32,
-    frame_cy: f32,
-    frame_zoom: f32,
-) {
-    let categories = step_stats_hmr_categories(state, 0);
+/// Achieved and possible holds, mines, and rolls.
+#[derive(Clone, Copy, PartialEq)]
+struct TotalsPane {
+    /// Right edge of the numbers.
+    right_x: f32,
+    center_y: f32,
+    zoom: f32,
+    font: &'static str,
+    counts: [(u32, u32); 3],
+}
 
-    let largest_count = categories
+fn build_totals_pane(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    pane: &TotalsPane,
+) {
+    const GRAY: [f32; 4] = deadlib_present::color::rgba_hex("#5A6166");
+    const WHITE: [f32; 4] = [1.0; 4];
+    // Labels are placed by a fixed character width, as Simply Love does.
+    const LABEL_CHAR_WIDTH: f32 = 36.0;
+
+    let TotalsPane {
+        right_x,
+        center_y,
+        zoom,
+        font,
+        counts,
+    } = *pane;
+    let largest_count = counts
         .iter()
-        .map(|(_, achieved, total)| (*achieved).max(*total))
+        .map(|&(achieved, total)| achieved.max(total))
         .max()
         .unwrap_or(0);
     let digits_needed = if largest_count == 0 {
@@ -2941,85 +3133,64 @@ fn push_holds_mines_rolls_pane_at(
     } else {
         (largest_count as f32).log10().floor() as usize + 1
     };
-    let digits_to_fmt = digits_needed.clamp(3, 4);
-    let row_height = 28.0 * frame_zoom;
-    actors.reserve(categories.len() * (digits_to_fmt * 2 + 2));
-
-    asset_manager.with_fonts(|all_fonts| {
-        asset_manager.with_font(gameplay_font_key(state, FontRole::ScreenEval), |metrics_font| {
-            let value_zoom = 0.4 * frame_zoom;
-            let label_zoom = 0.833 * frame_zoom;
-            const GRAY: [f32; 4] = deadlib_present::color::rgba_hex("#5A6166");
-            let white = [1.0, 1.0, 1.0, 1.0];
-
-            let digit_width = glyph_width_scaled(metrics_font, all_fonts, '0', value_zoom);
-            if digit_width <= 0.0 {
-                return;
+    let digits = digits_needed.clamp(3, 4);
+    let row_height = 28.0 * zoom;
+    let value_zoom = 0.4 * zoom;
+    let [digit_w, slash_w] = asset_manager
+        .with_fonts(|all_fonts| {
+            asset_manager.with_font(font, |metrics| {
+                ['0', '/'].map(|ch| glyph_width_scaled(metrics, all_fonts, ch, value_zoom))
+            })
+        })
+        .unwrap_or_default();
+    if digit_w <= 0.0 {
+        return;
+    }
+    let value_char = |text: Arc<str>, x: f32, y: f32, color: [f32; 4]| {
+        act!(text:
+            font(font): settext(text):
+            align(1.0, 0.5): xy(x, y):
+            zoom(value_zoom): diffuse(color[0], color[1], color[2], color[3]): z(70)
+        )
+    };
+    actors.reserve(counts.len() * (digits * 2 + 2));
+    for (row, (achieved, total)) in counts.into_iter().enumerate() {
+        let y = (row as f32 - 1.0).mul_add(row_height, center_y);
+        let mut cursor_x = right_x;
+        let mut chars = 1;
+        // From the right: the total, a slash, then the achieved count.
+        for (count, before_slash) in [(total, true), (achieved, false)] {
+            let value = padded_num_text(count, digits);
+            let value = value.as_str();
+            let dim_len = padded_dim_len(value, count, digits);
+            for (place, digit) in value.bytes().rev().enumerate() {
+                let color = if value.len() - 1 - place < dim_len {
+                    GRAY
+                } else {
+                    WHITE
+                };
+                let x = (place as f32).mul_add(-digit_w, cursor_x);
+                actors.push(value_char(digit_text(digit), x, y, color));
             }
-            let slash_width = glyph_width_scaled(metrics_font, all_fonts, '/', value_zoom);
-
-            const LOGICAL_CHAR_WIDTH_FOR_LABEL: f32 = 36.0;
-            let fixed_char_width_scaled_for_label = LOGICAL_CHAR_WIDTH_FOR_LABEL * value_zoom;
-
-            for (i, (label_index, achieved, total)) in categories.iter().enumerate() {
-                let item_y = (i as f32 - 1.0).mul_add(row_height, frame_cy);
-                let right_anchor_x = frame_cx;
-                let mut cursor_x = right_anchor_x;
-
-                let possible_str = padded_num_text(*total, digits_to_fmt);
-                let achieved_str = padded_num_text(*achieved, digits_to_fmt);
-                let possible_bytes = possible_str.as_str().as_bytes();
-                let achieved_bytes = achieved_str.as_str().as_bytes();
-                let possible_split = padded_dim_len(possible_str.as_str(), *total, digits_to_fmt);
-                let achieved_split =
-                    padded_dim_len(achieved_str.as_str(), *achieved, digits_to_fmt);
-
-                for char_idx in 0..possible_bytes.len() {
-                    let original_index = possible_bytes.len() - 1 - char_idx;
-                    let color = if original_index < possible_split { GRAY } else { white };
-                    let x_pos = (char_idx as f32).mul_add(-digit_width, cursor_x);
-                    actors.push(act!(text:
-                        font(gameplay_font_key(state, FontRole::ScreenEval)): settext(digit_text(possible_bytes[original_index])):
-                        align(1.0, 0.5): xy(x_pos, item_y):
-                        zoom(value_zoom): diffuse(color[0], color[1], color[2], color[3]): z(70)
-                    ));
-                }
-                cursor_x = (possible_bytes.len() as f32).mul_add(-digit_width, cursor_x);
-
-                actors.push(act!(text:
-                    font(gameplay_font_key(state, FontRole::ScreenEval)): settext(SLASH_TEXT.clone()):
-                    align(1.0, 0.5): xy(cursor_x, item_y):
-                    zoom(value_zoom): diffuse(GRAY[0], GRAY[1], GRAY[2], GRAY[3]): z(70)
-                ));
-                cursor_x -= slash_width;
-
-                for char_idx in 0..achieved_bytes.len() {
-                    let original_index = achieved_bytes.len() - 1 - char_idx;
-                    let color = if original_index < achieved_split { GRAY } else { white };
-                    let x_pos = (char_idx as f32).mul_add(-digit_width, cursor_x);
-                    actors.push(act!(text:
-                        font(gameplay_font_key(state, FontRole::ScreenEval)): settext(digit_text(achieved_bytes[original_index])):
-                        align(1.0, 0.5): xy(x_pos, item_y):
-                        zoom(value_zoom): diffuse(color[0], color[1], color[2], color[3]): z(70)
-                    ));
-                }
-
-                let total_value_width_for_label = (achieved_str.len() + 1 + possible_str.len())
-                    as f32
-                    * fixed_char_width_scaled_for_label;
-                let label_x = 10.0f32.mul_add(-frame_zoom, right_anchor_x - total_value_width_for_label);
-
-                actors.push(act!(text:
-                    font("miso"): settext(holds_mines_rolls_label_text(state, *label_index)):
-                    align(1.0, 0.5): xy(label_x, item_y):
-                    zoom(label_zoom):
-                    horizalign(right):
-                    diffuse(white[0], white[1], white[2], white[3]):
-                    z(70)
-                ));
+            cursor_x = (value.len() as f32).mul_add(-digit_w, cursor_x);
+            if before_slash {
+                actors.push(value_char(SLASH_TEXT.clone(), cursor_x, y, GRAY));
+                cursor_x -= slash_w;
             }
-        });
-    });
+            chars += value.len();
+        }
+
+        let label_width = chars as f32 * (LABEL_CHAR_WIDTH * value_zoom);
+        let label_x = 10.0f32.mul_add(-zoom, right_x - label_width);
+        actors.push(act!(text:
+            font("miso"): settext(song.gameplay_stats_text.holds_mines_rolls(row)):
+            align(1.0, 0.5): xy(label_x, y):
+            zoom(0.833 * zoom):
+            horizalign(right):
+            diffuse(WHITE[0], WHITE[1], WHITE[2], WHITE[3]):
+            z(70)
+        ));
+    }
 }
 
 fn notefield_width(state: &impl GameplayScreenView) -> Option<f32> {
@@ -3032,652 +3203,383 @@ fn notefield_width(state: &impl GameplayScreenView) -> Option<f32> {
     Some(state.cols_per_player() as f32 * 64.0)
 }
 
-fn build_holds_mines_rolls_pane(
+/// A score box between two crossfades.
+#[derive(Clone, Copy, PartialEq)]
+struct SteadyScorebox {
+    side: usize,
+    revision: u64,
+    pane: usize,
+    frame: StepStatsFramePlacement,
+    /// Logos are sized from texture dimensions.
+    texture_generation: u64,
+}
+
+fn push_scorebox(
     actors: &mut Vec<Actor>,
+    fragment: &mut Fragment<SteadyScorebox>,
     state: &impl GameplayScreenView,
-    asset_manager: &dyn AssetView,
-    layout: StepStatsPaneLayout,
     player_side: profile_data::PlayerSide,
+    frame: StepStatsFramePlacement,
 ) {
-    let player_idx = step_stats_player_idx(state, player_side);
-    let frame = step_stats_theme::holds_mines_rolls_frame(layout, player_side);
-
-    let categories = step_stats_hmr_categories(state, player_idx);
-
-    let largest_count = categories
-        .iter()
-        .map(|(_, achieved, total)| (*achieved).max(*total))
-        .max()
-        .unwrap_or(0);
-    let digits_needed = if largest_count == 0 {
-        1
-    } else {
-        (largest_count as f32).log10().floor() as usize + 1
+    let side = profile_data::player_side_index(player_side);
+    let plan = state.presentation().scorebox_plan(side);
+    let elapsed = state.current_music_time_display();
+    let StepStatsFramePlacement {
+        center_x,
+        center_y,
+        zoom,
+    } = frame;
+    let Some(pane) = plan.steady_pane(elapsed) else {
+        plan.push_actors(actors, center_x, center_y, zoom, elapsed);
+        return;
     };
-    let digits_to_fmt = digits_needed.clamp(3, 4);
-    let row_height = 28.0 * frame.zoom;
-    actors.reserve(categories.len() * (digits_to_fmt * 2 + 2));
+    let input = SteadyScorebox {
+        side,
+        revision: plan.revision(),
+        pane,
+        frame,
+        texture_generation: deadlib_assets::texture_registry_generation(),
+    };
+    fragment.push(actors, input, |actors, _| {
+        plan.push_actors(actors, center_x, center_y, zoom, elapsed);
+    });
+}
 
-    asset_manager.with_fonts(|all_fonts| asset_manager.with_font(gameplay_font_key(state, FontRole::ScreenEval), |metrics_font| {
-        let value_zoom = 0.4 * frame.zoom;
-        let label_zoom = 0.833 * frame.zoom;
-        let gray = deadlib_present::color::rgba_hex("#5A6166");
-        let white = [1.0, 1.0, 1.0, 1.0];
+/// Judgment counts, clock, and live timing of the side pane.
+#[derive(Clone, Copy, PartialEq)]
+struct SideRows {
+    layout: StepStatsPaneLayout,
+    center_x: f32,
+    player_side: profile_data::PlayerSide,
+    font: &'static str,
+    total_steps: u32,
+    judgments: Option<JudgmentCounts>,
+    blue_window_label: bool,
+    clock: Option<SideClock>,
+}
 
-        // --- HYBRID LAYOUT LOGIC ---
-        // 1. Measure real character widths for number layout.
-        let digit_width = glyph_width_scaled(metrics_font, all_fonts, '0', value_zoom);
-        if digit_width <= 0.0 { return; }
-        let slash_width = glyph_width_scaled(metrics_font, all_fonts, '/', value_zoom);
+#[derive(Clone, Copy, PartialEq)]
+struct SideClock {
+    time: SongClock,
+    is_failing: bool,
+    timing: Option<LiveTiming>,
+    /// Live timing lines up with the edges of the score box.
+    timing_frame: StepStatsFramePlacement,
+}
 
-        // 2. Use a hardcoded width for calculating the label's position (for theme parity).
-        const LOGICAL_CHAR_WIDTH_FOR_LABEL: f32 = 36.0;
-        let fixed_char_width_scaled_for_label = LOGICAL_CHAR_WIDTH_FOR_LABEL * value_zoom;
+/// Where the side pane's number column sits.
+#[derive(Clone, Copy)]
+struct SideNumbers {
+    x: f32,
+    digit_w: f32,
+    digits: usize,
+}
 
-        for (i, (label_index, achieved, total)) in categories.iter().enumerate() {
-            let item_y = (i as f32 - 1.0).mul_add(row_height, frame.center_y);
-            let right_anchor_x = match player_side {
-                profile_data::PlayerSide::P1 => frame.center_x,
-                profile_data::PlayerSide::P2 => 100.0f32.mul_add(frame.zoom, frame.center_x),
-            };
-            let mut cursor_x = right_anchor_x;
+fn build_side_rows(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    rows: &SideRows,
+) {
+    let text_base_zoom = rows.layout.banner_data_zoom * 0.8;
+    let digit_w = asset_manager
+        .with_fonts(|all_fonts| {
+            asset_manager.with_font(rows.font, |font| {
+                glyph_width_scaled(font, all_fonts, '0', text_base_zoom * 0.5)
+            })
+        })
+        .unwrap_or(0.0);
+    if digit_w <= 0.0 {
+        return;
+    }
 
-            let possible_str = padded_num_text(*total, digits_to_fmt);
-            let achieved_str = padded_num_text(*achieved, digits_to_fmt);
-            let possible_bytes = possible_str.as_str().as_bytes();
-            let achieved_bytes = achieved_str.as_str().as_bytes();
-            let possible_split = padded_dim_len(possible_str.as_str(), *total, digits_to_fmt);
-            let achieved_split = padded_dim_len(achieved_str.as_str(), *achieved, digits_to_fmt);
+    const LABEL_X_OFFSET: f32 = 80.0;
+    const LABEL_DIGIT_STEP: f32 = 16.0;
+    const NUMBER_TO_LABEL_GAP: f32 = 8.0;
+    let x_sign = match rows.player_side {
+        profile_data::PlayerSide::P1 => 1.0,
+        profile_data::PlayerSide::P2 => -1.0,
+    };
+    let digits = count_digits(rows.total_steps);
+    let extra_digits = digits.saturating_sub(4) as f32;
+    let digit_local_width = digit_w / text_base_zoom;
+    let label_local_x = LABEL_X_OFFSET + (extra_digits * LABEL_DIGIT_STEP);
+    let label_x = (x_sign * label_local_x).mul_add(text_base_zoom, rows.center_x);
+    let numbers_local_x = LABEL_X_OFFSET - NUMBER_TO_LABEL_GAP + (extra_digits * digit_local_width);
+    let numbers = SideNumbers {
+        x: (x_sign * numbers_local_x).mul_add(text_base_zoom, rows.center_x),
+        digit_w,
+        digits,
+    };
+    if let Some(counts) = &rows.judgments {
+        build_side_judgments(actors, song, rows, counts, numbers, label_x, text_base_zoom);
+    }
+    if let Some(clock) = &rows.clock {
+        build_side_clock(actors, song, asset_manager, rows, clock, numbers);
+    }
+}
 
-            // --- Layout Numbers using MEASURED widths ---
-            // 1. Draw "possible" number (right-most part)
-            for char_idx in 0..possible_bytes.len() {
-                let original_index = possible_bytes.len() - 1 - char_idx;
-                let color = if original_index < possible_split {
-                    gray
-                } else {
-                    white
-                };
-                let x_pos = (char_idx as f32).mul_add(-digit_width, cursor_x);
+fn build_side_judgments(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    rows: &SideRows,
+    counts: &JudgmentCounts,
+    SideNumbers {
+        x: numbers_x,
+        digit_w,
+        digits,
+    }: SideNumbers,
+    label_x: f32,
+    text_base_zoom: f32,
+) {
+    let font = rows.font;
+    let numbers_zoom = text_base_zoom * 0.5;
+    let label_zoom = text_base_zoom * 0.833;
+    let row_height = if counts.split { 29.0 } else { 35.0 };
+    let palette = song.judgment_palette(counts.player);
+    for index in 0..counts.rows() {
+        let row = counts.row(&palette, index);
+        let JudgmentRow { dim, bright, .. } = row;
+        let local_y = (index as f32).mul_add(row_height, -280.0);
+        let y = rows.layout.sidepane_center_y + (local_y * text_base_zoom);
+        let slot = count_text_slot(counts.player, index, false);
+        let (dim_text, bright_text) = padded_runs_for_window(row.count, digits, row.disabled, slot);
+        let label_y = 1.0f32.mul_add(text_base_zoom, y);
+        let sublabel = (rows.blue_window_label && index == 0).then(|| {
+            (
+                song.gameplay_stats_text.blue_window(counts.player),
+                12.0f32.mul_add(text_base_zoom, label_y),
+            )
+        });
+        let label = song.gameplay_stats_text.judgment(row.label);
+
+        if rows.player_side == profile_data::PlayerSide::P1 {
+            let dim_x = (bright_text.len() as f32).mul_add(-digit_w, numbers_x);
+            if !bright_text.is_empty() {
                 actors.push(act!(text:
-                    font(gameplay_font_key(state, FontRole::ScreenEval)): settext(digit_text(possible_bytes[original_index])):
-                    align(1.0, 0.5): xy(x_pos, item_y):
-                    zoom(value_zoom): diffuse(color[0], color[1], color[2], color[3]): z(70)
+                    font(font): settext(bright_text):
+                    align(1.0, 0.5): xy(numbers_x, y): zoom(numbers_zoom):
+                    diffuse(bright[0], bright[1], bright[2], bright[3]): z(71)
                 ));
             }
-            cursor_x = (possible_bytes.len() as f32).mul_add(-digit_width, cursor_x);
-
-            // 2. Draw slash
-            actors.push(act!(text: font(gameplay_font_key(state, FontRole::ScreenEval)): settext(SLASH_TEXT.clone()): align(1.0, 0.5): xy(cursor_x, item_y): zoom(value_zoom): diffuse(gray[0], gray[1], gray[2], gray[3]): z(70)));
-            cursor_x -= slash_width;
-
-            // 3. Draw "achieved" number
-            for char_idx in 0..achieved_bytes.len() {
-                let original_index = achieved_bytes.len() - 1 - char_idx;
-                let color = if original_index < achieved_split {
-                    gray
-                } else {
-                    white
-                };
-                let x_pos = (char_idx as f32).mul_add(-digit_width, cursor_x);
+            if !dim_text.is_empty() {
                 actors.push(act!(text:
-                    font(gameplay_font_key(state, FontRole::ScreenEval)): settext(digit_text(achieved_bytes[original_index])):
-                    align(1.0, 0.5): xy(x_pos, item_y):
-                    zoom(value_zoom): diffuse(color[0], color[1], color[2], color[3]): z(70)
+                    font(font): settext(dim_text):
+                    align(1.0, 0.5): xy(dim_x, y):
+                    zoom(numbers_zoom):
+                    diffuse(dim[0], dim[1], dim[2], dim[3]): z(71)
                 ));
             }
-
-            // --- Position Label using HARDCODED width assumption ---
-            let total_value_width_for_label = (achieved_str.len() + 1 + possible_str.len()) as f32 * fixed_char_width_scaled_for_label;
-            let label_x = 10.0f32.mul_add(-frame.zoom, right_anchor_x - total_value_width_for_label);
-
             actors.push(act!(text:
-                font("miso"): settext(holds_mines_rolls_label_text(state, *label_index)): align(1.0, 0.5): xy(label_x, item_y):
-                zoom(label_zoom): horizalign(right): diffuse(white[0], white[1], white[2], white[3]): z(70)
+                font("miso"): settext(label): align(0.0, 0.5):
+                xy(label_x, label_y): zoom(label_zoom):
+                maxwidth(72.0 * text_base_zoom): horizalign(left):
+                diffuse(bright[0], bright[1], bright[2], bright[3]):
+                z(71)
+            ));
+            if let Some((text, y)) = sublabel {
+                actors.push(act!(text:
+                    font("miso"): settext(text): align(0.0, 0.5):
+                    xy(label_x, y): zoom(text_base_zoom * 0.6):
+                    maxwidth(72.0 * text_base_zoom): horizalign(left):
+                    diffuse(bright[0], bright[1], bright[2], bright[3]):
+                    z(71)
+                ));
+            }
+        } else {
+            let bright_x = (dim_text.len() as f32).mul_add(digit_w, numbers_x);
+            if !dim_text.is_empty() {
+                actors.push(act!(text:
+                    font(font): settext(dim_text):
+                    align(0.0, 0.5): xy(numbers_x, y): zoom(numbers_zoom):
+                    diffuse(dim[0], dim[1], dim[2], dim[3]): z(71):
+                    horizalign(left)
+                ));
+            }
+            if !bright_text.is_empty() {
+                actors.push(act!(text:
+                    font(font): settext(bright_text):
+                    align(0.0, 0.5): xy(bright_x, y):
+                    zoom(numbers_zoom):
+                    diffuse(bright[0], bright[1], bright[2], bright[3]): z(71):
+                    horizalign(left)
+                ));
+            }
+            actors.push(act!(text:
+                font("miso"): settext(label): align(1.0, 0.5):
+                xy(label_x, label_y): zoom(label_zoom):
+                maxwidth(72.0 * text_base_zoom): horizalign(right):
+                diffuse(bright[0], bright[1], bright[2], bright[3]):
+                z(71)
+            ));
+            if let Some((text, y)) = sublabel {
+                actors.push(act!(text:
+                    font("miso"): settext(text): align(1.0, 0.5):
+                    xy(label_x, y): zoom(text_base_zoom * 0.6):
+                    maxwidth(72.0 * text_base_zoom): horizalign(right):
+                    diffuse(bright[0], bright[1], bright[2], bright[3]):
+                    z(71)
+                ));
+            }
+        }
+    }
+}
+
+fn build_side_clock(
+    actors: &mut Vec<Actor>,
+    song: &GameplayPresentation,
+    asset_manager: &dyn AssetView,
+    rows: &SideRows,
+    clock: &SideClock,
+    numbers: SideNumbers,
+) {
+    let layout = rows.layout;
+    let is_p1 = rows.player_side == profile_data::PlayerSide::P1;
+    let time_slot = if is_p1 { 0 } else { 2 };
+    let text_zoom = layout.banner_data_zoom * 0.833;
+    let local_y = -40.0 * layout.banner_data_zoom;
+    let numbers_block_width = (numbers.digits as f32) * numbers.digit_w;
+    let (time_x, label_dir) = if is_p1 {
+        (numbers.x - numbers_block_width + 2.0, 1.0_f32)
+    } else {
+        (numbers.x + numbers_block_width - 2.0, -1.0_f32)
+    };
+
+    // The layout was tuned for "9:59". A wider time pushes its label along.
+    let baseline_width = cached_game_time_width_for_key(
+        (9 * 60 + 59, 2),
+        GAME_TIME_WIDTH_BASELINE_SLOT,
+        asset_manager,
+    );
+    const LABEL_OFFSET: f32 = 29.0;
+    let label_gap = (LABEL_OFFSET - baseline_width).max(4.0_f32);
+
+    let y_total = layout.sidepane_center_y + local_y + 13.0;
+    let y_remaining = layout.sidepane_center_y + local_y - 7.0;
+    let white = [1.0, 1.0, 1.0, 1.0];
+    let remaining_color = if clock.is_failing {
+        deadlib_present::color::rgba_hex("#ff3030")
+    } else {
+        white
+    };
+    let text = &song.gameplay_stats_text;
+    let lines = [
+        (
+            clock.time.total,
+            time_slot,
+            &text.time_total,
+            y_total,
+            white,
+        ),
+        (
+            clock.time.remaining,
+            time_slot + 1,
+            &text.time_remaining,
+            y_remaining,
+            remaining_color,
+        ),
+    ];
+    for (time, slot, label, y, color) in lines {
+        let value = game_time_text(time.0, time.1, slot);
+        let label = Arc::clone(label);
+        let width = cached_game_time_width_for_key(time, slot, asset_manager);
+        let label_offset = if width > baseline_width {
+            width + label_gap
+        } else {
+            LABEL_OFFSET
+        };
+        let label_x = label_dir.mul_add(label_offset, time_x);
+        if is_p1 {
+            actors.push(act!(text: font("miso"): settext(value):
+                align(0.0, 0.5): horizalign(left):
+                xy(time_x, y):
+                z(71):
+                diffuse(color[0], color[1], color[2], color[3])
+            ));
+            actors.push(act!(text: font("miso"): settext(label):
+                align(0.0, 0.5): horizalign(left):
+                xy(label_x, y + 1.0):
+                zoom(text_zoom): z(71):
+                diffuse(color[0], color[1], color[2], color[3])
+            ));
+        } else {
+            actors.push(act!(text: font("miso"): settext(value):
+                align(1.0, 0.5): horizalign(right):
+                xy(time_x, y):
+                z(71):
+                diffuse(color[0], color[1], color[2], color[3])
+            ));
+            actors.push(act!(text: font("miso"): settext(label):
+                align(1.0, 0.5): horizalign(right):
+                xy(label_x, y + 1.0):
+                zoom(text_zoom): z(71):
+                diffuse(color[0], color[1], color[2], color[3])
             ));
         }
-    }));
+    }
+
+    if let Some(timing) = &clock.timing {
+        let frame = clock.timing_frame;
+        let half_width = crate::scorebox::SCOREBOX_W * frame.zoom * 0.5;
+        let placement = step_stats_theme::StepStatsLiveTimingPlacement::unconstrained(
+            frame.center_x - half_width,
+            frame.center_x + half_width,
+            y_remaining,
+            20.0,
+        );
+        build_live_timing(actors, timing, placement, text_zoom);
+    }
 }
 
-fn build_scorebox_pane(
+fn build_live_timing(
     actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    layout: StepStatsPaneLayout,
-    wide: bool,
-    player_side: profile_data::PlayerSide,
-) {
-    let frame = step_stats_theme::scorebox_frame(layout, wide, player_side, state.num_players());
-
-    gameplay_screen::push_scorebox_actors_for_side(
-        actors,
-        state,
-        player_side,
-        frame.center_x,
-        frame.center_y,
-        frame.zoom,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_live_timing_stats_at(
-    actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    player_idx: usize,
-    timing: step_stats_theme::StepStatsLiveTimingPlacement,
+    timing: &LiveTiming,
+    placement: step_stats_theme::StepStatsLiveTimingPlacement,
     zoom: f32,
-    z: i16,
 ) {
-    if player_idx >= state.num_players() {
-        return;
-    }
-
-    let profile = &state.profiles()[player_idx];
-    if !profile.live_timing_stats {
-        return;
-    }
-
-    let mask = profile.live_timing_stats_mask;
-    let enabled_count = live_timing_enabled_count(mask);
-    if enabled_count == 0 {
-        return;
-    }
-
-    let stats = state.display_live_timing_stats(player_idx);
-    let compact = enabled_count >= 3;
-    let row_h = timing.row_height;
+    let compact = live_timing_enabled_count(timing.mask) >= 3;
+    let row_h = placement.row_height;
     let row_h = if compact { row_h * 0.68 } else { row_h };
     let zoom = if compact { zoom * 0.82 } else { zoom };
     let first_y = if compact {
-        timing.first_y - row_h * 0.12
+        placement.first_y - row_h * 0.12
     } else {
-        timing.first_y
+        placement.first_y
     };
     let label_max_w = if compact { 150.0 } else { 170.0 } * zoom;
-    let label_max_w = timing
+    let label_max_w = placement
         .max_column_width
         .map_or(label_max_w, |width| label_max_w.min(width));
     let mut row = 0usize;
 
-    for index in 0..LIVE_TIMING_LABELS.len() {
-        if !mask.contains(live_timing_stat_mask(index)) {
+    for (index, label) in LIVE_TIMING_LABELS.iter().enumerate() {
+        if !timing.mask.contains(live_timing_stat_mask(index)) {
             continue;
         }
 
         let y = first_y + row_h * row as f32;
-        let label = LIVE_TIMING_LABELS[index].clone();
-        let value = live_timing_value(stats, player_idx, index);
+        let slot = timing.player * LIVE_TIMING_LABELS.len() + index;
+        let [recent, all] = timing.values[index].map(f32::from_bits);
+        let value = live_timing_pair_text_in_slot(recent, all, slot);
         row += 1;
 
-        actors.push(act!(text: font("miso"): settext(label):
-            align(0.0, 0.5): xy(timing.label_x, y):
+        actors.push(act!(text: font("miso"): settext(label.clone()):
+            align(0.0, 0.5): xy(placement.label_x, y):
             zoom(zoom): maxwidth(label_max_w): horizalign(left):
-            diffuse(1.0, 1.0, 1.0, 1.0): z(z)
+            diffuse(1.0, 1.0, 1.0, 1.0): z(71)
         ));
-        if let Some(max_width) = timing.max_column_width {
+        if let Some(max_width) = placement.max_column_width {
             actors.push(act!(text: font("miso"): settext(value):
-                align(1.0, 0.5): xy(timing.value_x, y):
+                align(1.0, 0.5): xy(placement.value_x, y):
                 zoom(zoom): maxwidth(max_width): horizalign(right):
-                diffuse(1.0, 1.0, 1.0, 1.0): z(z)
+                diffuse(1.0, 1.0, 1.0, 1.0): z(71)
             ));
         } else {
             actors.push(act!(text: font("miso"): settext(value):
-                align(1.0, 0.5): xy(timing.value_x, y):
+                align(1.0, 0.5): xy(placement.value_x, y):
                 zoom(zoom): horizalign(right):
-                diffuse(1.0, 1.0, 1.0, 1.0): z(z)
+                diffuse(1.0, 1.0, 1.0, 1.0): z(71)
             ));
         }
-    }
-}
-
-fn build_side_pane(
-    actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    asset_manager: &dyn AssetView,
-    layout: StepStatsPaneLayout,
-    wide: bool,
-    player_side: profile_data::PlayerSide,
-    mask: profile_data::StepStatisticsMask,
-) {
-    let player_idx = step_stats_player_idx(state, player_side);
-    let x_sign = if player_side == profile_data::PlayerSide::P1 {
-        1.0
-    } else {
-        -1.0
-    };
-    let final_judgments_center_x =
-        step_stats_theme::judgment_count_center_x(layout, player_side, wide, state.num_players());
-    let final_judgments_center_y = layout.sidepane_center_y;
-    let parent_local_zoom = 0.8;
-    let final_text_base_zoom = layout.banner_data_zoom * parent_local_zoom;
-
-    let total_tapnotes = state.display_totals_for_player(player_idx).total_steps as f32;
-    let digits = if total_tapnotes > 0.0 {
-        (total_tapnotes.log10().floor() as usize + 1).max(4)
-    } else {
-        4
-    };
-    let extra_digits = digits.saturating_sub(4) as f32;
-    let base_label_local_x_offset = 80.0;
-    const LABEL_DIGIT_STEP: f32 = 16.0;
-    const NUMBER_TO_LABEL_GAP: f32 = 8.0;
-    let base_numbers_local_x_offset = base_label_local_x_offset - NUMBER_TO_LABEL_GAP;
-    let show_fa_plus_window = state.profiles()[player_idx].show_fa_plus_window;
-    let player_profile = &state.profiles()[player_idx];
-    let show_fa_split = show_fa_plus_window || player_profile.custom_fantastic_window;
-    let show_blue_ms_label = player_profile.custom_fantastic_window
-        || (show_fa_plus_window && player_profile.fa_plus_10ms_blue_window);
-    let disabled_windows = player_profile.timing_windows.disabled_windows();
-    let blue_window_ms = state.presentation().gameplay_stats_text.blue_window_ms(player_idx);
-    let blue_window_label = state.presentation().gameplay_stats_text.blue_window(player_idx);
-    actors.reserve(if show_fa_split {
-        22 + usize::from(show_blue_ms_label)
-    } else {
-        16
-    });
-    let row_height = if show_fa_split { 29.0 } else { 35.0 };
-    let y_base = -280.0;
-    let show_judgments = mask.contains(profile_data::StepStatisticsMask::JUDGMENT_COUNTER);
-    let show_duration = mask.contains(profile_data::StepStatisticsMask::SONG_DURATION);
-
-    if show_judgments || show_duration {
-        asset_manager.with_fonts(|all_fonts| {
-            asset_manager.with_font(gameplay_font_key(state, FontRole::ScreenEval), |f| {
-        let numbers_zoom = final_text_base_zoom * 0.5;
-        let max_digit_w = glyph_width_scaled(f, all_fonts, '0', numbers_zoom);
-        if max_digit_w <= 0.0 { return; }
-
-        let digit_local_width = max_digit_w / final_text_base_zoom;
-        let label_local_x_offset = base_label_local_x_offset + (extra_digits * LABEL_DIGIT_STEP);
-        let label_world_x =
-            (x_sign * label_local_x_offset).mul_add(final_text_base_zoom, final_judgments_center_x);
-        let numbers_local_x_offset = base_numbers_local_x_offset + (extra_digits * digit_local_width);
-        let numbers_cx =
-            (x_sign * numbers_local_x_offset).mul_add(final_text_base_zoom, final_judgments_center_x);
-        let show_standard_judgments = !show_fa_split;
-
-        if show_judgments && show_standard_judgments {
-            // Standard ITG-style rows: Fantastic..Miss using aggregate grade counts.
-            for (index, grade) in JUDGMENT_ORDER.iter().enumerate() {
-                let color = judgment_color(state, player_idx, *grade);
-                let count = state.display_judgment_count(player_idx, *grade);
-                let disabled = standard_row_disabled(disabled_windows, index);
-
-                let local_y = (index as f32).mul_add(row_height, y_base);
-                let world_y = final_judgments_center_y + (local_y * final_text_base_zoom);
-
-                let bright = if disabled {
-                    DISABLED_WINDOW_RGBA
-                } else {
-                    color
-                };
-                let dim = if disabled {
-                    DISABLED_WINDOW_RGBA
-                } else {
-                    standard_judgment_dim_color(state.presentation().judgment_palette(player_idx), index)
-                };
-                let slot = count_text_slot(player_idx, index, false);
-                let (dim_text, bright_text) =
-                    padded_runs_for_window(count, digits, disabled, slot);
-                let dim_len = dim_text.len() as f32;
-                let bright_len = bright_text.len() as f32;
-
-                if player_side == profile_data::PlayerSide::P1 {
-                    if !bright_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
-                            align(1.0, 0.5): xy(numbers_cx, world_y): zoom(numbers_zoom):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]): z(71)
-                        ));
-                    }
-                    if !dim_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
-                            align(1.0, 0.5): xy(bright_len.mul_add(-max_digit_w, numbers_cx), world_y):
-                            zoom(numbers_zoom):
-                            diffuse(dim[0], dim[1], dim[2], dim[3]): z(71)
-                        ));
-                    }
-                } else {
-                    if !dim_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
-                            align(0.0, 0.5): xy(numbers_cx, world_y): zoom(numbers_zoom):
-                            diffuse(dim[0], dim[1], dim[2], dim[3]): z(71):
-                            horizalign(left)
-                        ));
-                    }
-                    if !bright_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
-                            align(0.0, 0.5): xy(dim_len.mul_add(max_digit_w, numbers_cx), world_y):
-                            zoom(numbers_zoom):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]): z(71):
-                            horizalign(left)
-                        ));
-                    }
-                }
-
-                let label_world_y = 1.0f32.mul_add(final_text_base_zoom, world_y);
-                let label_zoom = final_text_base_zoom * 0.833;
-                let label = state.presentation().gameplay_stats_text.judgment(index);
-
-                if player_side == profile_data::PlayerSide::P1 {
-                    actors.push(act!(text:
-                        font("miso"): settext(label): align(0.0, 0.5):
-                        xy(label_world_x, label_world_y): zoom(label_zoom):
-                        maxwidth(72.0 * final_text_base_zoom): horizalign(left):
-                        diffuse(bright[0], bright[1], bright[2], bright[3]):
-                        z(71)
-                    ));
-                } else {
-                    actors.push(act!(text:
-                        font("miso"): settext(label): align(1.0, 0.5):
-                        xy(label_world_x, label_world_y): zoom(label_zoom):
-                        maxwidth(72.0 * final_text_base_zoom): horizalign(right):
-                        diffuse(bright[0], bright[1], bright[2], bright[3]):
-                        z(71)
-                    ));
-                }
-            }
-        } else if show_judgments {
-            // FA+ mode: split Fantastic into W0 (blue) and W1 (white) using per-note windows,
-            // matching Simply Love's FA+ Step Statistics semantics.
-            let wc = state.display_window_counts(player_idx, Some(blue_window_ms), blue_window_ms);
-            let fantastic_color = judgment_color(state, player_idx, JudgeGrade::Fantastic);
-            let excellent_color = judgment_color(state, player_idx, JudgeGrade::Excellent);
-            let great_color = judgment_color(state, player_idx, JudgeGrade::Great);
-            let decent_color = judgment_color(state, player_idx, JudgeGrade::Decent);
-            let wayoff_color = judgment_color(state, player_idx, JudgeGrade::WayOff);
-            let miss_color = judgment_color(state, player_idx, JudgeGrade::Miss);
-
-            // Dim palette for FA+ side pane: reuse gameplay dim colors for Fantastic..Miss,
-            // and a dedicated dim color for the white FA+ row.
-            let palette = state.presentation().judgment_palette(player_idx);
-            let dim_fantastic = palette.gameplay_dim_color(JudgmentColorRole::FantasticBlue);
-            let dim_excellent = palette.gameplay_dim_color(JudgmentColorRole::Excellent);
-            let dim_great = palette.gameplay_dim_color(JudgmentColorRole::Great);
-            let dim_decent = palette.gameplay_dim_color(JudgmentColorRole::Decent);
-            let dim_wayoff = palette.gameplay_dim_color(JudgmentColorRole::WayOff);
-            let dim_miss = palette.gameplay_dim_color(JudgmentColorRole::Miss);
-            let dim_white_fa = palette.gameplay_dim_color(JudgmentColorRole::FantasticWhite);
-
-            let white_fa_color = palette.color(JudgmentColorRole::FantasticWhite);
-
-            let rows: [(usize, [f32; 4], [f32; 4], u32); 7] = [
-                (0, fantastic_color, dim_fantastic, wc.w0),
-                (0, white_fa_color, dim_white_fa, wc.w1),
-                (1, excellent_color, dim_excellent, wc.w2),
-                (2, great_color, dim_great, wc.w3),
-                (3, decent_color, dim_decent, wc.w4),
-                (4, wayoff_color, dim_wayoff, wc.w5),
-                (5, miss_color, dim_miss, wc.miss),
-            ];
-
-            for (index, (label_index, bright, dim, count)) in rows.iter().enumerate() {
-                let disabled = split_row_disabled(disabled_windows, index);
-                let local_y = (index as f32).mul_add(row_height, y_base);
-                let world_y = final_judgments_center_y + (local_y * final_text_base_zoom);
-
-                let bright = if disabled {
-                    DISABLED_WINDOW_RGBA
-                } else {
-                    *bright
-                };
-                let dim = if disabled {
-                    DISABLED_WINDOW_RGBA
-                } else {
-                    *dim
-                };
-                let slot = count_text_slot(player_idx, index, false);
-                let (dim_text, bright_text) =
-                    padded_runs_for_window(*count, digits, disabled, slot);
-                let dim_len = dim_text.len() as f32;
-                let bright_len = bright_text.len() as f32;
-
-                if player_side == profile_data::PlayerSide::P1 {
-                    if !bright_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
-                            align(1.0, 0.5): xy(numbers_cx, world_y): zoom(numbers_zoom):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]): z(71)
-                        ));
-                    }
-                    if !dim_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
-                            align(1.0, 0.5): xy(bright_len.mul_add(-max_digit_w, numbers_cx), world_y):
-                            zoom(numbers_zoom):
-                            diffuse(dim[0], dim[1], dim[2], dim[3]): z(71)
-                        ));
-                    }
-                } else {
-                    if !dim_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(dim_text):
-                            align(0.0, 0.5): xy(numbers_cx, world_y): zoom(numbers_zoom):
-                            diffuse(dim[0], dim[1], dim[2], dim[3]): z(71):
-                            horizalign(left)
-                        ));
-                    }
-                    if !bright_text.is_empty() {
-                        actors.push(act!(text:
-                            font(gameplay_font_key(state, FontRole::ScreenEval)): settext(bright_text):
-                            align(0.0, 0.5): xy(dim_len.mul_add(max_digit_w, numbers_cx), world_y):
-                            zoom(numbers_zoom):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]): z(71):
-                            horizalign(left)
-                        ));
-                    }
-                }
-
-                let label_world_y = 1.0f32.mul_add(final_text_base_zoom, world_y);
-                let label_zoom = final_text_base_zoom * 0.833;
-                let sublabel_y = 12.0f32.mul_add(final_text_base_zoom, label_world_y);
-                let sublabel_zoom = final_text_base_zoom * 0.6;
-                let label = state.presentation().gameplay_stats_text.judgment(*label_index);
-
-                if player_side == profile_data::PlayerSide::P1 {
-                    actors.push(act!(text:
-                        font("miso"): settext(label): align(0.0, 0.5):
-                        xy(label_world_x, label_world_y): zoom(label_zoom):
-                        maxwidth(72.0 * final_text_base_zoom): horizalign(left):
-                        diffuse(bright[0], bright[1], bright[2], bright[3]):
-                        z(71)
-                    ));
-                    if show_blue_ms_label && index == 0 {
-                        actors.push(act!(text:
-                            font("miso"): settext(blue_window_label.clone()): align(0.0, 0.5):
-                            xy(label_world_x, sublabel_y): zoom(sublabel_zoom):
-                            maxwidth(72.0 * final_text_base_zoom): horizalign(left):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]):
-                            z(71)
-                        ));
-                    }
-                } else {
-                    actors.push(act!(text:
-                        font("miso"): settext(label): align(1.0, 0.5):
-                        xy(label_world_x, label_world_y): zoom(label_zoom):
-                        maxwidth(72.0 * final_text_base_zoom): horizalign(right):
-                        diffuse(bright[0], bright[1], bright[2], bright[3]):
-                        z(71)
-                    ));
-                    if show_blue_ms_label && index == 0 {
-                        actors.push(act!(text:
-                            font("miso"): settext(blue_window_label.clone()): align(1.0, 0.5):
-                            xy(label_world_x, sublabel_y): zoom(sublabel_zoom):
-                            maxwidth(72.0 * final_text_base_zoom): horizalign(right):
-                            diffuse(bright[0], bright[1], bright[2], bright[3]):
-                            z(71)
-                        ));
-                    }
-                }
-            }
-        }
-
-        // --- Time Display (Remaining / Total) ---
-        if show_duration {
-            let local_y = -40.0 * layout.banner_data_zoom;
-
-            let time_display = step_stats_time_display(state, player_idx);
-            let total_display_seconds = time_display.total_seconds;
-            let elapsed_display_seconds = time_display.elapsed_seconds;
-
-            let total_time_key = game_time_key(total_display_seconds, total_display_seconds);
-            let time_slot = if player_side == profile_data::PlayerSide::P1 {
-                0
-            } else {
-                2
-            };
-            let total_time_str = game_time_text(total_time_key.0, total_time_key.1, time_slot);
-
-            let remaining_display_seconds =
-                (total_display_seconds - elapsed_display_seconds).max(0.0);
-            let remaining_time_key = game_time_key(remaining_display_seconds, total_display_seconds);
-            let remaining_time_str =
-                game_time_text(remaining_time_key.0, remaining_time_key.1, time_slot + 1);
-
-            let font_name = "miso";
-            let text_zoom = layout.banner_data_zoom * 0.833;
-            // Time values currently render without explicit zoom, so treat as 1.0
-            let time_value_zoom = 1.0_f32;
-
-            let numbers_block_width = (digits as f32) * max_digit_w;
-            let numbers_left_x = numbers_cx - numbers_block_width + 2.0;
-
-            let total_width_px = cached_game_time_width_for_key(
-                total_time_key,
-                time_slot,
-                asset_manager,
-            ) * time_value_zoom;
-            let remaining_width_px = cached_game_time_width_for_key(
-                remaining_time_key,
-                time_slot + 1,
-                asset_manager,
-            ) * time_value_zoom;
-            // Use "9:59" as the baseline look the layout was tuned for.
-            let baseline_width_px = cached_game_time_width_for_key(
-                (9 * 60 + 59, 2),
-                GAME_TIME_WIDTH_BASELINE_SLOT,
-                asset_manager,
-            ) * time_value_zoom;
-
-            let red_color = deadlib_present::color::rgba_hex("#ff3030");
-            let white_color = [1.0, 1.0, 1.0, 1.0];
-            let remaining_color = if state.players()[player_idx].is_failing {
-                red_color
-            } else {
-                white_color
-            };
-
-            // --- Total Time Row ---
-            let y_pos_total = layout.sidepane_center_y + local_y + 13.0;
-            let label_offset: f32 = 29.0;
-            // Keep original spacing for <= 9:59, otherwise push label after the time width
-            let desired_gap_px = (label_offset - baseline_width_px).max(4.0_f32);
-            let label_offset_total = if total_width_px > baseline_width_px {
-                total_width_px + desired_gap_px
-            } else {
-                label_offset
-            };
-
-            let (time_x, label_dir) = if player_side == profile_data::PlayerSide::P1 {
-                (numbers_left_x, 1.0_f32)
-            } else {
-                let numbers_right_x = numbers_cx + numbers_block_width - 2.0;
-                (numbers_right_x, -1.0_f32)
-            };
-
-            if player_side == profile_data::PlayerSide::P1 {
-                actors.push(act!(text: font(font_name): settext(total_time_str):
-                    align(0.0, 0.5): horizalign(left):
-                    xy(time_x, y_pos_total):
-                    z(71):
-                    diffuse(white_color[0], white_color[1], white_color[2], white_color[3])
-                ));
-                actors.push(act!(text: font(font_name): settext(time_total_text(state)):
-                    align(0.0, 0.5): horizalign(left):
-                    xy(label_dir.mul_add(label_offset_total, time_x), y_pos_total + 1.0):
-                    zoom(text_zoom): z(71):
-                    diffuse(white_color[0], white_color[1], white_color[2], white_color[3])
-                ));
-            } else {
-                actors.push(act!(text: font(font_name): settext(total_time_str):
-                    align(1.0, 0.5): horizalign(right):
-                    xy(time_x, y_pos_total):
-                    z(71):
-                    diffuse(white_color[0], white_color[1], white_color[2], white_color[3])
-                ));
-                actors.push(act!(text: font(font_name): settext(time_total_text(state)):
-                    align(1.0, 0.5): horizalign(right):
-                    xy(label_dir.mul_add(label_offset_total, time_x), y_pos_total + 1.0):
-                    zoom(text_zoom): z(71):
-                    diffuse(white_color[0], white_color[1], white_color[2], white_color[3])
-                ));
-            }
-
-            // --- Remaining Time Row ---
-            let y_pos_remaining = layout.sidepane_center_y + local_y - 7.0;
-
-            // Keep original spacing for <= 9:59, otherwise push label after the time width
-            let label_offset_remaining = if remaining_width_px > baseline_width_px {
-                remaining_width_px + desired_gap_px
-            } else {
-                label_offset
-            };
-
-            if player_side == profile_data::PlayerSide::P1 {
-                actors.push(act!(text: font(font_name): settext(remaining_time_str):
-                    align(0.0, 0.5): horizalign(left):
-                    xy(time_x, y_pos_remaining):
-                    z(71):
-                    diffuse(remaining_color[0], remaining_color[1], remaining_color[2], remaining_color[3])
-                ));
-                actors.push(act!(text: font(font_name): settext(time_remaining_text(state)):
-                    align(0.0, 0.5): horizalign(left):
-                    xy(label_dir.mul_add(label_offset_remaining, time_x), y_pos_remaining + 1.0):
-                    zoom(text_zoom): z(71):
-                    diffuse(remaining_color[0], remaining_color[1], remaining_color[2], remaining_color[3])
-                ));
-            } else {
-                actors.push(act!(text: font(font_name): settext(remaining_time_str):
-                    align(1.0, 0.5): horizalign(right):
-                    xy(time_x, y_pos_remaining):
-                    z(71):
-                    diffuse(remaining_color[0], remaining_color[1], remaining_color[2], remaining_color[3])
-                ));
-                actors.push(act!(text: font(font_name): settext(time_remaining_text(state)):
-                    align(1.0, 0.5): horizalign(right):
-                    xy(label_dir.mul_add(label_offset_remaining, time_x), y_pos_remaining + 1.0):
-                    zoom(text_zoom): z(71):
-                    diffuse(remaining_color[0], remaining_color[1], remaining_color[2], remaining_color[3])
-                ));
-            }
-
-            let scorebox_frame = step_stats_theme::scorebox_frame(
-                layout,
-                wide,
-                player_side,
-                state.num_players(),
-            );
-            let half_scorebox_width = crate::scorebox::SCOREBOX_W * scorebox_frame.zoom * 0.5;
-            let timing_label_anchor = scorebox_frame.center_x - half_scorebox_width;
-            let timing_value_anchor = scorebox_frame.center_x + half_scorebox_width;
-            let timing = step_stats_theme::StepStatsLiveTimingPlacement::unconstrained(
-                timing_label_anchor,
-                timing_value_anchor,
-                y_pos_remaining,
-                20.0,
-            );
-            push_live_timing_stats_at(
-                actors,
-                state,
-                player_idx,
-                timing,
-                text_zoom,
-                71,
-            );
-        }
-            });
-        });
     }
 }

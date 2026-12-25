@@ -5803,6 +5803,76 @@ fn song_lua_actor_proxy_flattens_retained_fragment_z() {
 }
 
 #[test]
+fn song_lua_layer_tint_reaches_live_fragment_actors_like_plain_ones() {
+    let sprite = |tint: [f32; 4], shadow: [f32; 4]| {
+        deadlib_present::__act_from_builder!((
+            xy(1.0, 2.0): zoomto(3.0, 4.0):
+            diffuse(tint[0], tint[1], tint[2], tint[3]):
+            shadowlengthx(2.0): shadowlengthy(2.0):
+            shadowcolor(shadow[0], shadow[1], shadow[2], shadow[3])
+        ) deadlib_assets::SpriteBuilder::solid())
+    };
+    let plain = || {
+        vec![
+            sprite([1.0, 0.5, 0.25, 0.5], [0.0, 0.0, 0.0, 0.5]),
+            Actor::Camera {
+                view_proj: Matrix4::IDENTITY,
+                children: vec![sprite([0.5; 4], [1.0; 4]), sprite([1.0; 4], [0.0; 4])],
+            },
+            sprite([0.25; 4], [0.5; 4]),
+        ]
+    };
+    let live = |children: Vec<Actor>| {
+        let mut frame = RetainedActorFrame::live();
+        RetainedActorFrame::refill(&mut frame, |kept| kept.extend(children));
+        RetainedActorFrame::actor(&frame)
+    };
+    // A fragment inside the camera of another fragment, and one with nothing.
+    let mut nested = plain();
+    if let Actor::Camera { children, .. } = &mut nested[1] {
+        let inner = std::mem::take(children);
+        children.push(live(inner));
+        children.push(live(Vec::new()));
+    }
+
+    let before = sprite([0.75; 4], [0.25; 4]);
+    let mut expected = vec![before.clone()];
+    expected.extend(plain());
+    let mut actual = vec![live(vec![before.clone()]), live(nested)];
+    song_lua_expand_live_frames(&mut actual, 0);
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+
+    let style = |actors: &mut Vec<Actor>| {
+        for actor in actors {
+            song_lua_style_capture_actor_in_place(actor, [0.5, 1.0, 0.25, 0.5], None, 0);
+        }
+    };
+    style(&mut actual);
+    style(&mut expected);
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+}
+
+#[test]
+fn song_lua_live_fragment_expansion_keeps_static_fragments_and_earlier_actors() {
+    let live = || {
+        let mut frame = RetainedActorFrame::live();
+        RetainedActorFrame::refill(&mut frame, |kept| kept.push(test_source_actor()));
+        RetainedActorFrame::actor(&frame)
+    };
+    let fixed = Arc::new(RetainedActorFrame::new(vec![test_source_actor()]));
+    let mut actors = vec![live(), RetainedActorFrame::actor(&fixed), live()];
+    song_lua_expand_live_frames(&mut actors, 1);
+    assert!(matches!(
+        actors.as_slice(),
+        [
+            Actor::RetainedFrame { frame: earlier, .. },
+            Actor::RetainedFrame { frame: fixed, .. },
+            Actor::Frame { .. },
+        ] if earlier.is_live() && !fixed.is_live()
+    ));
+}
+
+#[test]
 fn song_lua_actor_proxy_keeps_camera_scope_around_sorted_source() {
     let mut low = test_source_actor();
     let mut high = test_source_actor();

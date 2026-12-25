@@ -11,7 +11,7 @@ use crate::screens::components::gameplay::score_counter::{
 };
 use crate::screens::components::gameplay::{
     FRAME_TEXT_BPM, FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_EDIT_MEASURE_BASE, FRAME_TEXT_LIFE_BASE,
-    FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, notefield, step_stats_gifs,
+    FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, golf, notefield, step_stats_gifs,
 };
 use crate::screens::components::shared::density::{self, ScrollingDensityHist};
 use crate::screens::components::shared::heart_rate;
@@ -174,7 +174,7 @@ fn player_blue_window_ms(state: &GameplayCoreState, player_idx: usize) -> f32 {
 /// Score opacity for Simply Love's two-player "currently winning" treatment.
 /// Compare the precise normal score values rather than their formatted or
 /// predictive display values, matching the upstream theme's behavior.
-pub fn gameplay_score_leader_alphas(state: &GameplayCoreState) -> [f32; MAX_PLAYERS] {
+pub fn gameplay_score_leader_alphas(state: &impl GameplayScreenView) -> [f32; MAX_PLAYERS] {
     // Routine participants play for one shared score, so neither trails.
     if state.setup.session.play_style.is_routine() {
         return [1.0; MAX_PLAYERS];
@@ -182,12 +182,7 @@ pub fn gameplay_score_leader_alphas(state: &GameplayCoreState) -> [f32; MAX_PLAY
     let golf: [bool; MAX_PLAYERS] = std::array::from_fn(|i| {
         let p = &state.profiles()[i];
         p.show_golf_score
-            && (p.golf_all_charts
-                || deadsync_chart::golf::par(
-                    &state.song().simfile_path,
-                    &state.charts()[i].difficulty,
-                )
-                .is_some())
+            && (p.golf_all_charts || state.presentation().golf_pars().get(state, i).is_some())
     });
     if golf.iter().any(|&enabled| enabled) {
         return if state.num_players() == 2 && golf == [true, true] {
@@ -372,6 +367,7 @@ pub struct GameplayFrameScratch {
     bpm_text: GameplayBpmTextPlan,
     score_counters: [[ScoreCounterCache; 2]; MAX_PLAYERS],
     presentation_skeleton: GameplayPresentationSkeleton,
+    step_stats: gameplay_stats::StepStatsParts,
 }
 
 use deadsync_assets::gameplay_presentation::life::{LifeMeterVisual, finite_nonnegative, visible_life};
@@ -417,6 +413,7 @@ pub struct GameplayPresentation {
     /// geometry and profile spacing. The gameplay/render thread only reads this
     /// two-slot array; it has no misses, growth, synchronization, or eviction.
     notefield_widths: [f32; MAX_PLAYERS],
+    golf_pars: golf::ChartPars,
     /// Preferred modifier text is immutable for one song. Screen entry resolves
     /// the bounded global text cache once per player; gameplay only clones the
     /// stored `Arc` while the opening banner can still be visible.
@@ -552,16 +549,7 @@ impl GameplayPresentationSkeleton {
             build(&mut children);
             Arc::new(RetainedActorFrame::new(children))
         });
-        out.push(Actor::RetainedFrame {
-            align: [0.0, 0.0],
-            offset: [0.0, 0.0],
-            size: [SizeSpec::Fill, SizeSpec::Fill],
-            frame: Arc::clone(frame),
-            z: 0,
-            tint: [1.0; 4],
-            blend: None,
-            visible: true,
-        });
+        out.push(RetainedActorFrame::actor(frame));
     }
 }
 
@@ -776,6 +764,7 @@ impl GameplayPresentation {
             bpm_text,
             score_counters: Default::default(),
             presentation_skeleton: GameplayPresentationSkeleton::default(),
+            step_stats: gameplay_stats::StepStatsParts::default(),
         };
         let step_stats_mode = gameplay_step_stats_mode(
             hud_snapshot.play_style,
@@ -811,6 +800,7 @@ impl GameplayPresentation {
             notefield_broken_run_lookup,
             notefield_stream_progress_lookup,
             notefield_widths,
+            golf_pars: golf::ChartPars::default(),
             display_mods_text,
             rate_text,
             life_percent_text,
@@ -902,6 +892,14 @@ impl GameplayPresentation {
 
     pub fn prewarm_combo_milestones(&self, visual_policy: crate::views::SimplyLoveVisualPolicyView) {
         self.notefield_combo_assets.prewarm(&visual_policy.assets.effects);
+    }
+
+    pub(crate) const fn scorebox_plan(&self, side: usize) -> &gs_scorebox::GameplayScoreboxPlan {
+        &self.scorebox_plans[side]
+    }
+
+    pub(crate) const fn golf_pars(&self) -> &golf::ChartPars {
+        &self.golf_pars
     }
 
     pub fn judgment_palette(&self, player: usize) -> deadsync_theme::color::JudgmentPalette {
@@ -1789,23 +1787,6 @@ fn write_gameplay_lobby_hud_status(state: &impl GameplayScreenView, text: &mut S
         text.push_str(&tr("Lobby", "DisconnectBasicPrompt"));
     }
     true
-}
-
-pub fn push_scorebox_actors_for_side(
-    actors: &mut Vec<Actor>,
-    state: &impl GameplayScreenView,
-    side: profile_data::PlayerSide,
-    center_x: f32,
-    center_y: f32,
-    zoom: f32,
-) {
-    state.presentation().scorebox_plans[profile_data::player_side_index(side)].push_actors(
-        actors,
-        center_x,
-        center_y,
-        zoom,
-        state.current_music_time_display(),
-    );
 }
 
 pub fn on_enter(state: &mut State) {
@@ -2953,6 +2934,7 @@ pub fn frame_layers<'a>(
         bpm_text,
         score_counters,
         presentation_skeleton,
+        step_stats,
     } = scratch;
     presentation_skeleton.prepare();
     let presentation = state.presentation();
@@ -4094,6 +4076,7 @@ pub fn frame_layers<'a>(
                 {
                     gameplay_stats::push_centered_single_split_step_stats(
                         actors,
+                        step_stats,
                         state,
                         asset_manager,
                         playfield_center_x,
@@ -4101,6 +4084,7 @@ pub fn frame_layers<'a>(
                 }
                 GameplayStepStatsMode::Side => gameplay_stats::push_step_stats(
                     actors,
+                    step_stats,
                     state,
                     asset_manager,
                     playfield_center_x,
@@ -4109,6 +4093,7 @@ pub fn frame_layers<'a>(
                 GameplayStepStatsMode::Versus => {
                     gameplay_stats::push_versus_step_stats(
                         actors,
+                        step_stats,
                         state,
                         asset_manager,
                         score_counters,
@@ -4117,13 +4102,14 @@ pub fn frame_layers<'a>(
                 GameplayStepStatsMode::Double => {
                     gameplay_stats::push_double_step_stats(
                         actors,
+                        step_stats,
                         state,
                         asset_manager,
                         playfield_center_x,
                     );
                 }
             }
-            gameplay_stats::push_heart_rates(actors, state, playfield_center_x);
+            gameplay_stats::push_heart_rates(actors, step_stats, state, playfield_center_x);
         }
         ScreenLayer::Score(player) => {
             if player >= state.num_players() {

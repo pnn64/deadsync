@@ -1,6 +1,7 @@
 //! Pack-authored golf pars, loaded by the library scan, never by a renderer.
 use deadlib_hash::FxHashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, RwLock};
 
 #[derive(Debug, Default)]
@@ -83,12 +84,21 @@ impl GolfPars {
 
 static PARS: LazyLock<RwLock<FxHashMap<PathBuf, GolfPars>>> =
     LazyLock::new(|| RwLock::new(FxHashMap::default()));
+static REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// Replace metadata on every scan/reload, including when Golf.ini was removed.
 pub fn replace_pack(pack_dir: &Path, data: GolfPars) {
-    PARS.write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(pack_dir.to_path_buf(), data);
+    let mut pars = PARS.write().unwrap_or_else(|e| e.into_inner());
+    pars.insert(pack_dir.to_path_buf(), data);
+    REVISION.fetch_add(1, Ordering::Release);
+}
+
+/// Changes whenever a pack's pars are replaced, and is never zero. Read it before
+/// [`par`] to keep that result for as long as the revision stays the same.
+#[inline]
+#[must_use]
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Acquire)
 }
 
 #[must_use]

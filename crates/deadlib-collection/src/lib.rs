@@ -12,12 +12,14 @@ mod array_vec;
 pub mod bit_mask;
 pub mod hash_map;
 mod hash_set;
+mod move_front;
 mod raw;
 mod small_vec;
 
 pub use array_vec::{ArrayVec, CapacityError};
 pub use hash_map::{Equivalent, HashMap};
 pub use hash_set::HashSet;
+pub use move_front::move_front;
 pub use small_vec::{Array, SmallVec};
 
 /// Construct an inline vector with the same capacity and repetition semantics

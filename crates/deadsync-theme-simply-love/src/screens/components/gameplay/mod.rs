@@ -1,3 +1,4 @@
+pub(crate) mod fragment;
 pub mod gameplay_stats;
 pub(crate) mod golf;
 pub mod notefield;

@@ -73,7 +73,7 @@ pub use prepare::{
     reload_song_lua, song_lua_sound_paths,
 };
 use prepare::{SongLuaOverlayEaseWindowRuntime, SongLuaSoundEvent};
-use deadlib_collection::SmallVec;
+use deadlib_collection::{SmallVec, move_front};
 static NEXT_SONG_LUA_AFT_ID: AtomicU64 = AtomicU64::new(1);
 const SONG_LUA_CHILD_ORDER_STATIC: u8 = 0;
 const SONG_LUA_CHILD_ORDER_DRAW: u8 = 1;
@@ -6175,6 +6175,26 @@ fn song_lua_proxy_expand_retained(children: &mut Vec<Actor>) {
         children.splice(index..index + 1, frame.children().iter().cloned());
         // Inspect the inserted actors too in case a retained static fragment
         // contains another identity retained frame.
+    }
+}
+
+/// Replaces live fragments with their children, so a layer tint reaches every
+/// actor in them the way it reaches actors that were never retained.
+#[inline(never)]
+fn song_lua_expand_live_frames(actors: &mut Vec<Actor>, start: usize) {
+    let mut index = start;
+    while index < actors.len() {
+        match &mut actors[index] {
+            Actor::RetainedFrame { frame, .. } if frame.is_live() => {
+                let frame = Arc::clone(frame);
+                actors.splice(index..=index, frame.children().iter().cloned());
+                // Look at the inserted actors too: a fragment may hold others.
+                continue;
+            }
+            Actor::Camera { children, .. } => song_lua_expand_live_frames(children, 0),
+            _ => {}
+        }
+        index += 1;
     }
 }
 
@@ -15912,10 +15932,16 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
                 hud_scratch,
                 hud_flat_draw_scratch,
             );
-            notefield_underlay_actors[player_idx]
-                .extend(hud_scratch.drain(..hud_parts.underlay_actors));
-            notefield_underlay_draws[player_idx]
-                .extend(hud_flat_draw_scratch.drain(..hud_parts.underlay_draws));
+            move_front(
+                hud_scratch,
+                hud_parts.underlay_actors,
+                &mut notefield_underlay_actors[player_idx],
+            );
+            move_front(
+                hud_flat_draw_scratch,
+                hud_parts.underlay_draws,
+                &mut notefield_underlay_draws[player_idx],
+            );
             for range in [&mut judgment_draw_range, &mut combo_draw_range]
                 .into_iter()
                 .flatten()
@@ -16575,6 +16601,9 @@ pub fn compose_frame<P: deadsync_gameplay::GameplayProfileData, S: NoteskinSlot 
     if !hide_underlay_hud {
         let underlay_tail_start = actors.len();
         draw_layer(ScreenLayer::Hud, actors, layout);
+        if screen_layers[0].diffuse != [1.0; 4] {
+            song_lua_expand_live_frames(actors, underlay_tail_start);
+        }
         for actor in &mut actors[underlay_tail_start..] {
             song_lua_style_capture_actor_in_place(actor, screen_layers[0].diffuse, None, 0);
         }

@@ -81,8 +81,15 @@ pub(super) fn cached_ratio_i32(curr: i32, total: i32) -> Arc<str> {
 #[inline(always)]
 pub(super) fn offset_ms_text(value: f32) -> InlineText {
     let key = quantize_centi_i32(f64::from(value));
-    InlineText::format(format_args!("{:.2}ms", f64::from(key) / 100.0))
-        .expect("an i32 centisecond value and ms suffix fit inline")
+    let (whole, cents) = (key.unsigned_abs() / 100, (key.unsigned_abs() % 100) as u8);
+    let mut text = InlineText::new();
+    let fits = (key >= 0 || text.push_ascii(b'-'))
+        && text.push_u32(whole)
+        && [b'.', b'0' + cents / 10, b'0' + cents % 10, b'm', b's']
+            .into_iter()
+            .all(|byte| text.push_ascii(byte));
+    assert!(fits, "an i32 centisecond value and ms suffix fit inline");
+    text
 }
 
 #[inline(always)]
