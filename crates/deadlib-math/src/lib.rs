@@ -4,10 +4,12 @@
 mod fma;
 mod matrix;
 mod vector;
+mod wrap;
 
 pub use fma::Fma;
 pub use matrix::{Mat2, Mat3, Mat4};
 pub use vector::{Vec2, Vec3, Vec4};
+pub use wrap::Wrap;
 
 #[cfg(test)]
 mod tests;

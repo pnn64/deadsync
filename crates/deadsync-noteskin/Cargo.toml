@@ -6,9 +6,10 @@ edition = "2024"
 license = "GPL-3.0"
 
 [dependencies]
-deadlib-hash = { path = "../deadlib-hash" }
+deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-image-io = { path = "../deadlib-image-io" }
 deadlib-lua = { path = "../deadlib-lua", default-features = false }
+deadlib-math = { path = "../deadlib-math" }
 deadlib-text = { path = "../deadlib-text" }
 bincode = { package = "deadlib-bincode", version = "=2.0.1", path = "../deadlib-bincode" }
 deadlib-image = { path = "../deadlib-image" }

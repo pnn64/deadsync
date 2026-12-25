@@ -4,8 +4,10 @@ use crate::{
     script::{
         ScriptCommand, ScriptEffectMod, itg_parse_command_effect, normalized_script_command,
         parse_script_effect_mod, parse_script_number, parse_script_vertalign, split_script_token,
+        trimmed,
     },
 };
+use deadlib_math::{Fma, Wrap};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -44,9 +46,8 @@ impl ReceptorGlowBehavior {
         let progress = elapsed / duration;
         let eased = self.press_tween.ease(progress);
         let alpha =
-            (self.press_alpha_end - self.press_alpha_start).mul_add(eased, self.press_alpha_start);
-        let zoom =
-            (self.press_zoom_end - self.press_zoom_start).mul_add(eased, self.press_zoom_start);
+            (self.press_alpha_end - self.press_alpha_start).fma(eased, self.press_alpha_start);
+        let zoom = (self.press_zoom_end - self.press_zoom_start).fma(eased, self.press_zoom_start);
         (alpha.clamp(0.0, 1.0), zoom.max(0.0))
     }
 
@@ -64,8 +65,8 @@ impl ReceptorGlowBehavior {
         let elapsed = (duration - timer_remaining.clamp(0.0, duration)).clamp(0.0, duration);
         let progress = elapsed / duration;
         let eased = self.tween.ease(progress);
-        let alpha = (self.alpha_end - start_alpha).mul_add(eased, start_alpha);
-        let zoom = (self.zoom_end - start_zoom).mul_add(eased, start_zoom);
+        let alpha = (self.alpha_end - start_alpha).fma(eased, start_alpha);
+        let zoom = (self.zoom_end - start_zoom).fma(eased, start_zoom);
         (alpha.clamp(0.0, 1.0), zoom.max(0.0))
     }
 }
@@ -120,7 +121,7 @@ impl ReceptorIdleGlow {
                 if !beat.is_finite() || beat < 0.0 {
                     return 0.0;
                 }
-                let part = beat.rem_euclid(1.0).min(0.5);
+                let part = beat.fraction().min(0.5);
                 if is_in_delay && part == 0.0 {
                     return 0.0;
                 }
@@ -171,7 +172,7 @@ impl ReceptorStepBehavior {
         };
         let eased = self.tween.ease(progress);
         (self.zoom_end - self.zoom_start)
-            .mul_add(eased, self.zoom_start)
+            .fma(eased, self.zoom_start)
             .max(0.0)
     }
 }
@@ -332,7 +333,7 @@ impl ReceptorPulse {
         if cycle <= f32::EPSILON {
             return self.effect_color2;
         }
-        let phase = (beat + self.effect_offset).rem_euclid(cycle);
+        let phase = (beat + self.effect_offset).wrap(cycle);
 
         let ramp_to_half = self.ramp_to_half.max(0.0);
         let hold_at_half = self.hold_at_half.max(0.0);
@@ -348,7 +349,7 @@ impl ReceptorPulse {
         } else if phase < ramp_and_hold_half {
             0.5
         } else if ramp_to_full > 0.0 && phase < through_ramp_full {
-            ((phase - ramp_and_hold_half) / ramp_to_full).mul_add(0.5, 0.5)
+            ((phase - ramp_and_hold_half) / ramp_to_full).fma(0.5, 0.5)
         } else if phase < through_hold_full {
             1.0
         } else {
@@ -363,8 +364,7 @@ impl ReceptorPulse {
             && self.effect_color1[2] == 1.0
             && self.effect_color2[2] == 1.0
         {
-            let alpha =
-                self.effect_color1[3].mul_add(percent, self.effect_color2[3] * (1.0 - percent));
+            let alpha = self.effect_color1[3].fma(percent, self.effect_color2[3] * (1.0 - percent));
             return [1.0, 1.0, 1.0, alpha];
         }
 
@@ -375,8 +375,7 @@ impl ReceptorPulse {
     fn color_between(&self, percent: f32) -> [f32; 4] {
         let mut color = [0.0; 4];
         for (i, channel) in color.iter_mut().enumerate() {
-            *channel =
-                self.effect_color1[i].mul_add(percent, self.effect_color2[i] * (1.0 - percent));
+            *channel = self.effect_color1[i].fma(percent, self.effect_color2[i] * (1.0 - percent));
         }
         color
     }
@@ -586,7 +585,7 @@ pub fn receptor_pulse_from_script(command: &str) -> ReceptorPulse {
     let mut pulse = ReceptorPulse::default();
     let command = normalized_script_command(command);
     for raw_token in command.split(';') {
-        let token = raw_token.trim();
+        let token = trimmed(raw_token);
         if token.is_empty() {
             continue;
         }
@@ -734,7 +733,7 @@ pub fn receptor_reverse_state(script: &str) -> ReceptorReverseState {
     let mut out = ReceptorReverseState::default();
     let script = normalized_script_command(script);
     for raw_token in script.split(';') {
-        let token = raw_token.trim();
+        let token = trimmed(raw_token);
         if token.is_empty() {
             continue;
         }
@@ -768,7 +767,7 @@ pub fn receptor_glow_placement_command(init: &str) -> Option<String> {
     let init = normalized_script_command(init);
     let mut out = String::new();
     for raw_token in init.split(';') {
-        let token = raw_token.trim();
+        let token = trimmed(raw_token);
         if split_script_token(token).is_some_and(|token| {
             matches!(
                 token.command(),

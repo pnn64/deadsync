@@ -1,4 +1,4 @@
-use crate::{Fma, Mat4, Vec3, Vec4};
+use crate::{Fma, Mat4, Vec3, Vec4, Wrap};
 
 #[test]
 fn column_storage_matches_renderer_uploads() {
@@ -140,6 +140,96 @@ fn fma_rounds_once_like_the_runtime() {
                 bits(low & 0x9fff_ffff),
                 bits(high & 0x9fff_ffff | 0x2000_0000),
                 bits(extra as u32 & 0x80ff_ffff),
+            ),
+        }
+    }
+}
+
+#[test]
+fn wrap_and_floored_match_the_runtime() {
+    let same = |actual: f32, expected: f32, what: &str| {
+        assert!(
+            actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()),
+            "{what}: {actual:e}, expected {expected:e}"
+        );
+    };
+    let check = |x: f32, period: f32| {
+        same(
+            x.remainder(period),
+            x % period,
+            &format!("{x:e} % {period:e}"),
+        );
+        same(
+            x.wrap(period),
+            x.rem_euclid(period),
+            &format!("{x:e} wrapped to {period:e}"),
+        );
+        same(x.floored(), x.floor(), &format!("floor of {x:e}"));
+        same(
+            x.fraction(),
+            x.rem_euclid(1.0),
+            &format!("fraction of {x:e}"),
+        );
+    };
+    let special = [
+        0.0,
+        1.0,
+        0.5,
+        3.0,
+        360.0,
+        f32::from_bits(1),
+        1.0e-30,
+        f32::EPSILON,
+        f32::MIN_POSITIVE,
+        // The last fraction and the first two values without one.
+        8_388_607.5,
+        8_388_608.0,
+        8_388_609.0,
+        // Around the largest quotient handled inline.
+        268_435_440.0,
+        268_435_456.0,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    for x in special {
+        for period in special {
+            for signs in 0..4 {
+                let flip = |value: f32, bit: i32| if signs & bit == 0 { value } else { -value };
+                check(flip(x, 1), flip(period, 2));
+            }
+        }
+    }
+
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..200_000 {
+        let (low, high) = (next() as u32, next() as u32);
+        let period = f32::from_bits(0x3580_0000 + high % 0x1400_0000);
+        match case % 4 {
+            // Any bit pattern.
+            0 => check(f32::from_bits(low), f32::from_bits(high)),
+            // Song beats and seconds with common periods.
+            1 => check(
+                (low as i32) as f32 / 1_048_576.0,
+                [1.0, 4.0, 0.3, 360.0][high as usize % 4],
+            ),
+            // Exact multiples and their closest neighbors.
+            2 => {
+                let multiple = period * (low >> (high % 32)) as f32;
+                let near = f32::from_bits(multiple.to_bits().wrapping_add(low % 3));
+                check(near, period);
+                check(-near, period);
+            }
+            // Quotients on both sides of the bound.
+            _ => check(
+                period * (268_435_456.0 * (0.9 + (low & 0xfff) as f32 / 20_000.0)),
+                -period,
             ),
         }
     }

@@ -1,5 +1,6 @@
 use crate::draw::{ModelDrawState, ModelMesh, ModelTweenCursor, ModelVertex};
 use crate::script::SpriteAnimationCommandPlan;
+use deadlib_math::{Fma, Wrap};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -853,25 +854,18 @@ pub fn sprite_frame_index_with_timing(
         return 0;
     }
     if let Some(durations) = frame_durations {
-        let expected_count = durations.len().min(frames);
-        let timing = timing
-            .filter(|timing| timing.duration_count == expected_count)
-            .unwrap_or_else(|| SpriteFrameTiming::new(frames, durations));
         let clock = match rate {
             AnimationRate::FramesPerSecond(_) => time,
             AnimationRate::FramesPerBeat(_) => beat,
         };
-        if let Some(total) = timing.total
-            && let Some(idx) =
-                duration_frame_index_with_timing(durations, frames, timing, clock.rem_euclid(total))
-        {
-            return idx;
+        if let Some(index) = weighted_frame_index(durations, frames, timing, clock) {
+            return index;
         }
     }
     let frame = match rate {
-        AnimationRate::FramesPerSecond(fps) if fps > 0.0 => (time * fps).floor() as isize,
+        AnimationRate::FramesPerSecond(fps) if fps > 0.0 => (time * fps).floored() as isize,
         AnimationRate::FramesPerBeat(frames_per_beat) if frames_per_beat > 0.0 => {
-            (beat * frames_per_beat).floor() as isize
+            (beat * frames_per_beat).floored() as isize
         }
         _ => return 0,
     };
@@ -879,6 +873,39 @@ pub fn sprite_frame_index_with_timing(
         frame as usize % frames
     } else {
         frame.rem_euclid(frames as isize) as usize
+    }
+}
+
+/// Frame at `clock` for per-frame durations. Out of line so that evenly timed
+/// sheets do not save the registers its arithmetic needs.
+#[inline(never)]
+fn weighted_frame_index(
+    durations: &[f32],
+    frames: usize,
+    timing: Option<SpriteFrameTiming>,
+    clock: f32,
+) -> Option<usize> {
+    let timing = frame_timing(durations, frames, timing);
+    let position = clock.wrap(timing.total?);
+    duration_frame_index_with_timing(durations, frames, timing, position)
+}
+
+/// The prepared timing when it was built for these frames.
+#[inline(always)]
+fn frame_timing(
+    durations: &[f32],
+    frames: usize,
+    timing: Option<SpriteFrameTiming>,
+) -> SpriteFrameTiming {
+    #[cold]
+    #[inline(never)]
+    fn prepare(durations: &[f32], frames: usize) -> SpriteFrameTiming {
+        SpriteFrameTiming::new(frames, durations)
+    }
+
+    match timing {
+        Some(timing) if timing.duration_count == durations.len().min(frames) => timing,
+        _ => prepare(durations, frames),
     }
 }
 
@@ -898,28 +925,70 @@ pub fn sprite_frame_index_from_phase_with_timing(
     timing: Option<SpriteFrameTiming>,
     phase: f32,
 ) -> usize {
-    let frames = frame_count.max(1);
-    if frames <= 1 {
+    if frame_count <= 1 {
         return 0;
     }
-    let p = if (0.0..1.0).contains(&phase) {
-        phase
-    } else {
-        phase.rem_euclid(1.0)
-    };
-    if let Some(durations) = frame_durations {
-        let expected_count = durations.len().min(frames);
-        let timing = timing
-            .filter(|timing| timing.duration_count == expected_count)
-            .unwrap_or_else(|| SpriteFrameTiming::new(frames, durations));
-        if let Some(total) = timing.total
-            && let Some(idx) =
-                duration_frame_index_with_timing(durations, frames, timing, p * total)
-        {
-            return idx;
-        }
+    // One comparison: the bits of 0.0..1.0 are the numbers below those of 1.0.
+    if phase.to_bits() >= 1.0f32.to_bits() {
+        return wrapped_phase_frame_index(frame_count, frame_durations, timing, phase);
     }
-    ((p * frames as f32) as usize).min(frames - 1)
+    unit_phase_frame_index(frame_count, frame_durations, timing, phase)
+}
+
+/// Phases are nearly always inside 0..1 already. The rest is kept out of the
+/// way, with the same arguments so that it is only a jump.
+#[cold]
+#[inline(never)]
+fn wrapped_phase_frame_index(
+    frames: usize,
+    frame_durations: Option<&[f32]>,
+    timing: Option<SpriteFrameTiming>,
+    phase: f32,
+) -> usize {
+    unit_phase_frame_index(frames, frame_durations, timing, phase.fraction())
+}
+
+#[inline(always)]
+fn unit_phase_frame_index(
+    frames: usize,
+    frame_durations: Option<&[f32]>,
+    timing: Option<SpriteFrameTiming>,
+    phase: f32,
+) -> usize {
+    match (frame_durations, timing) {
+        (None, _) => even_frame_index(frames, phase),
+        (Some(durations), Some(timing)) if timing.duration_count == durations.len().min(frames) => {
+            phase_frame_index(durations, frames, timing, phase)
+        }
+        (Some(durations), _) => unprepared_frame_index(durations, frames, phase),
+    }
+}
+
+#[inline(always)]
+fn even_frame_index(frames: usize, phase: f32) -> usize {
+    ((phase * frames as f32) as usize).min(frames - 1)
+}
+
+#[inline(always)]
+fn phase_frame_index(
+    durations: &[f32],
+    frames: usize,
+    timing: SpriteFrameTiming,
+    phase: f32,
+) -> usize {
+    timing
+        .total
+        .and_then(|total| {
+            duration_frame_index_with_timing(durations, frames, timing, phase * total)
+        })
+        .unwrap_or_else(|| even_frame_index(frames, phase))
+}
+
+#[cold]
+#[inline(never)]
+fn unprepared_frame_index(durations: &[f32], frames: usize, phase: f32) -> usize {
+    let timing = SpriteFrameTiming::new(frames, durations);
+    phase_frame_index(durations, frames, timing, phase)
 }
 
 #[must_use]
@@ -1127,7 +1196,7 @@ impl SpriteAtlasUvCache {
 pub fn sprite_uv_scroll_clock(elapsed: f32, cycle_seconds: Option<f32>) -> f32 {
     cycle_seconds
         .filter(|total| *total > f32::EPSILON && total.is_finite())
-        .map_or(elapsed, |total| elapsed.rem_euclid(total) / total)
+        .map_or(elapsed, |total| elapsed.wrap(total) / total)
 }
 
 #[must_use]
@@ -1162,21 +1231,21 @@ pub fn sprite_scrolled_uv(
     if let Some(cycle_seconds) = model_cycle_seconds {
         let clock = sprite_uv_scroll_clock(elapsed, Some(cycle_seconds));
         if u_active {
-            let shift = uv_velocity[0].mul_add(clock, uv_offset[0]);
+            let shift = uv_velocity[0].fma(clock, uv_offset[0]);
             uv[0] += shift;
             uv[2] += shift;
         }
         if v_active {
-            let shift = uv_velocity[1].mul_add(clock, uv_offset[1]);
+            let shift = uv_velocity[1].fma(clock, uv_offset[1]);
             uv[1] += shift;
             uv[3] += shift;
         }
     } else {
         if u_active {
             let span = (1.0 - (uv[2] - uv[0]).abs()).max(0.0);
-            let shift = uv_velocity[0].mul_add(elapsed, uv_offset[0]);
+            let shift = uv_velocity[0].fma(elapsed, uv_offset[0]);
             let shift = if span > f32::EPSILON {
-                shift.rem_euclid(span)
+                shift.wrap(span)
             } else {
                 0.0
             };
@@ -1185,9 +1254,9 @@ pub fn sprite_scrolled_uv(
         }
         if v_active {
             let span = (1.0 - (uv[3] - uv[1]).abs()).max(0.0);
-            let shift = uv_velocity[1].mul_add(elapsed, uv_offset[1]);
+            let shift = uv_velocity[1].fma(elapsed, uv_offset[1]);
             let shift = if span > f32::EPSILON {
-                shift.rem_euclid(span)
+                shift.wrap(span)
             } else {
                 0.0
             };
@@ -1213,24 +1282,24 @@ fn sprite_scrolled_uv_nonfinite(
     let h = (uv[3] - uv[1]).abs();
     if let Some(cycle_seconds) = model_cycle_seconds {
         let clock = sprite_uv_scroll_clock(elapsed, Some(cycle_seconds));
-        let shift_u = uv_velocity[0].mul_add(clock, uv_offset[0]);
-        let shift_v = uv_velocity[1].mul_add(clock, uv_offset[1]);
+        let shift_u = uv_velocity[0].fma(clock, uv_offset[0]);
+        let shift_v = uv_velocity[1].fma(clock, uv_offset[1]);
         uv[0] += shift_u;
         uv[2] += shift_u;
         uv[1] += shift_v;
         uv[3] += shift_v;
     } else {
-        let shift_u = uv_velocity[0].mul_add(elapsed, uv_offset[0]);
-        let shift_v = uv_velocity[1].mul_add(elapsed, uv_offset[1]);
+        let shift_u = uv_velocity[0].fma(elapsed, uv_offset[0]);
+        let shift_v = uv_velocity[1].fma(elapsed, uv_offset[1]);
         let u_span = (1.0 - w).max(0.0);
         let v_span = (1.0 - h).max(0.0);
         let u_shift = if u_span > f32::EPSILON {
-            shift_u.rem_euclid(u_span)
+            shift_u.wrap(u_span)
         } else {
             0.0
         };
         let v_shift = if v_span > f32::EPSILON {
-            shift_v.rem_euclid(v_span)
+            shift_v.wrap(v_span)
         } else {
             0.0
         };

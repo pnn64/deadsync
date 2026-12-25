@@ -1,4 +1,5 @@
 use crate::itg as noteskin_itg;
+use crate::load_files;
 use crate::lua::itg_quoted_strings;
 use crate::{
     ModelAutoRotKey, ModelDrawState, ModelEffectState, ModelMaterial, ModelMesh, ModelTweenSegment,
@@ -192,7 +193,7 @@ fn itg_normalized_asset_ref(raw: &str) -> Option<String> {
 
 fn itg_resolve_relative_file(base: &Path, rel: &Path) -> Option<PathBuf> {
     let direct = base.join(rel);
-    if direct.is_file() {
+    if load_files::is_listed_file(&direct) || direct.is_file() {
         return Some(direct);
     }
 
@@ -211,19 +212,18 @@ fn itg_resolve_relative_file(base: &Path, rel: &Path) -> Option<PathBuf> {
 }
 
 fn itg_find_child_case_insensitive(parent: &Path, name: &str) -> Option<PathBuf> {
-    for entry in fs::read_dir(parent).ok()?.flatten() {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
-        {
-            return Some(entry.path());
-        }
-    }
-    None
+    let folder = load_files::folder(parent).ok()?;
+    folder.find(name).map(|entry| parent.join(entry.name))
 }
 
 fn itg_resolve_animated_texture_ini(
+    data: &noteskin_itg::NoteskinData,
+    path: &Path,
+) -> Option<ItgResolvedModelTexture> {
+    load_files::animated_texture(path, || resolve_animated_texture(data, path))
+}
+
+fn resolve_animated_texture(
     data: &noteskin_itg::NoteskinData,
     path: &Path,
 ) -> Option<ItgResolvedModelTexture> {
@@ -601,7 +601,10 @@ fn itg_finish_model_auto_rot_keys(mut keys: Vec<ModelAutoRotKey>) -> Arc<[ModelA
 }
 
 pub fn itg_parse_milkshape_model_auto_rot(path: &Path) -> Option<ItgModelAutoRot> {
-    let content = fs::read_to_string(path).ok()?;
+    load_files::model_auto_rot(path, parse_model_auto_rot)
+}
+
+fn parse_model_auto_rot(content: &str) -> Option<ItgModelAutoRot> {
     // ITG's LoadMilkshapeAsciiBones scans for Bones directly. Separate bone
     // files need neither the MilkShape comment nor the mesh file's headers.
     let mut lines = content
@@ -702,7 +705,24 @@ pub fn itg_parse_milkshape_model_layers(
     meshes_path: &Path,
     materials_path: &Path,
 ) -> Option<Vec<ItgResolvedModelLayer>> {
-    let content = fs::read_to_string(meshes_path).ok()?;
+    let mut layers = load_files::model_layers(meshes_path, materials_path, || {
+        parse_model_layers(data, meshes_path, materials_path)
+    })?;
+    // A separate declaration loading the same resource is still a separate
+    // Actor::Draw boundary; never derive this identity from the resource path.
+    let actor = Arc::new(());
+    for layer in &mut layers {
+        layer.actor = Arc::clone(&actor);
+    }
+    Some(layers)
+}
+
+fn parse_model_layers(
+    data: &noteskin_itg::NoteskinData,
+    meshes_path: &Path,
+    materials_path: &Path,
+) -> Option<Vec<ItgResolvedModelLayer>> {
+    let content = load_files::model_text(meshes_path).ok()?;
     // RageModelGeometry::LoadMilkshapeAscii scans Meshes after skipping comments.
     // Exporter comments are optional; the mesh sections define the format.
     let mut lines = content
@@ -963,8 +983,7 @@ pub fn itg_parse_milkshape_model_layers(
             return None;
         }
     }
-    // A separate declaration loading the same resource is still a separate
-    // Actor::Draw boundary; never derive this identity from the resource path.
+    // Replaced for every declaration that uses the model.
     let actor = Arc::new(());
     let mut layers = Vec::with_capacity(meshes.len());
     for mesh in meshes {

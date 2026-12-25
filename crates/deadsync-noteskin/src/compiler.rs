@@ -266,20 +266,19 @@ fn source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<SourceHa
     hasher.write_u32(COMPILER_VERSION);
     hasher.write(game.as_bytes());
     hasher.write(data.name.as_bytes());
-    let mut bytes = Vec::new();
+    let mut buffer = vec![0; 64 * 1024];
     let mut uses_player = false;
     for (label, path) in sources {
         hasher.write(label.as_bytes());
-        bytes.clear();
-        fs::File::open(&path)
-            .and_then(|mut file| file.read_to_end(&mut bytes))
+        let len = read_into(&path, &mut buffer)
             .map_err(|err| format!("failed to read '{}' for hashing: {err}", path.display()))?;
-        hasher.write(&bytes);
+        let bytes = &buffer[..len];
+        hasher.write(bytes);
         // Check the whole fallback chain during the existing source read.
         // Covers Var "Player", GetPlayerState and GetPlayerOptionsString.
         if !uses_player
             && label.ends_with(".lua")
-            && let Ok(lua) = std::str::from_utf8(&bytes)
+            && let Ok(lua) = std::str::from_utf8(bytes)
             && lua.contains("Player")
         {
             // Ordinary actor callbacks (e.g. the Pump beat receptor) can
@@ -295,6 +294,23 @@ fn source_hash(game: &str, data: &noteskin_itg::NoteskinData) -> Result<SourceHa
     })
 }
 
+/// Read a whole file to the front of `buffer` without asking for its size.
+fn read_into(path: &Path, buffer: &mut Vec<u8>) -> std::io::Result<usize> {
+    let mut file = fs::File::open(path)?;
+    let mut len = 0;
+    loop {
+        if len == buffer.len() {
+            buffer.resize(len * 2, 0);
+        }
+        match file.read(&mut buffer[len..]) {
+            Ok(0) => return Ok(len),
+            Ok(read) => len += read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn labeled_source_paths(
     data: &noteskin_itg::NoteskinData,
     paths: Vec<PathBuf>,
@@ -307,32 +323,49 @@ fn labeled_source_paths(
     sources
 }
 
+const SKIN_SOURCES: [&str; 2] = ["metrics.ini", "NoteSkin.lua"];
+
 fn source_paths(data: &noteskin_itg::NoteskinData) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in &data.search_dirs {
-        for name in ["metrics.ini", "NoteSkin.lua"] {
-            let path = dir.join(name);
-            if path.is_file() {
-                out.push(path);
-            }
-        }
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let mut actors = Vec::new();
+        let mut listed = [false; SKIN_SOURCES.len()];
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            let is_actor_lua = path
+            let source = SKIN_SOURCES
+                .iter()
+                .position(|name| path.file_name().is_some_and(|file| file == *name));
+            let is_lua = path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-                && path.file_name().is_none_or(|name| name != "NoteSkin.lua")
-                && path.is_file();
-            if is_actor_lua {
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"));
+            if (source.is_none() && !is_lua) || !is_listed_file(&entry, &path) {
+                continue;
+            }
+            match source {
+                Some(index) => listed[index] = true,
+                None => actors.push(path),
+            }
+        }
+        // A folder that ignores case can hold these under another spelling.
+        for (name, listed) in SKIN_SOURCES.into_iter().zip(listed) {
+            let path = dir.join(name);
+            if listed || path.is_file() {
                 out.push(path);
             }
         }
+        out.append(&mut actors);
     }
     out
+}
+
+/// Directory enumeration already knows ordinary entry types. Only links (and
+/// entries of unknown type) need another look.
+fn is_listed_file(entry: &fs::DirEntry, path: &Path) -> bool {
+    match entry.file_type() {
+        Ok(kind) if !kind.is_symlink() => kind.is_file(),
+        _ => path.is_file(),
+    }
 }
 
 fn source_label(data: &noteskin_itg::NoteskinData, path: &Path) -> String {
@@ -403,7 +436,7 @@ fn compile_actor_files(
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
                 && path.file_name().is_none_or(|name| name != "NoteSkin.lua")
-                && path.is_file();
+                && is_listed_file(&entry, &path);
             if !is_lua {
                 continue;
             }
@@ -485,6 +518,9 @@ fn compile_actor_files(
 }
 
 fn uses_actor_var(content: &str, name: &str) -> bool {
+    if !content.contains(name) {
+        return false;
+    }
     let content = noteskin_actor::strip_lua_comments(content);
     content.match_indices("Var").any(|(offset, _)| {
         if offset > 0

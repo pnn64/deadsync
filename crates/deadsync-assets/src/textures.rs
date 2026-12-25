@@ -74,7 +74,7 @@ pub fn texture_source_key(key: &str) -> &str {
     key.strip_suffix(MODEL_TEXTURE_SUFFIX).unwrap_or(key)
 }
 
-fn decode_texture_hints(key: &str) -> TextureHints {
+pub(crate) fn decode_texture_hints(key: &str) -> TextureHints {
     let source = texture_source_key(key);
     let mut hints = parse_texture_hints(source);
     // The native game profile caps images to 2048; allocations below 8 force

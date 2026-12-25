@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use crate::load_files;
 use crate::{
     NoteAnimPart, NoteColorType, NoteDisplayMetrics, NotePartTextureTranslate, Style,
     actor::ITG_ARG0_TOKEN,
@@ -385,7 +386,7 @@ impl NoteskinData {
                 return Some(self.override_path(path));
             }
 
-            let target = fs::read_to_string(&path).ok()?;
+            let target = load_files::text(&path).ok()?;
             let target = target.trim();
             if target.is_empty() {
                 warn!("noteskin redirect '{}' was empty", path.display());
@@ -667,6 +668,7 @@ fn load_skin_data(
     skin: &str,
     resolve_dir: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<NoteskinData, String> {
+    let _files = load_files::Scope::new();
     let mut metrics = IniData::default();
     let mut search_dirs = Vec::new();
 
@@ -1076,33 +1078,16 @@ fn find_child_dir_case_insensitive(parent: &Path, name: &str) -> Option<PathBuf>
     if let Some(cached) = cached_path_lookup(cache, parent, name) {
         return cached;
     }
-    let Ok(entries) = fs::read_dir(parent) else {
+    let Ok(folder) = load_files::folder(parent) else {
         // A parent that cannot be listed has no such child. Like any other
         // miss, that holds until the lookups are cleared.
         cache_path_lookup(cache, parent, name, None);
         return None;
     };
-    let mut found = None;
-    for entry in entries.flatten() {
-        let matches = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|entry_name| entry_name.eq_ignore_ascii_case(name));
-        if !matches {
-            continue;
-        }
-        // Directory enumeration already knows ordinary entry types. Follow
-        // links (and retain the metadata fallback on errors) as before.
-        let is_dir = match entry.file_type() {
-            Ok(kind) if !kind.is_symlink() => kind.is_dir(),
-            _ => entry.path().is_dir(),
-        };
-        if !is_dir {
-            continue;
-        }
-        found = Some(entry.path());
-        break;
-    }
+    let found = folder
+        .iter()
+        .find(|entry| entry.name.eq_ignore_ascii_case(name) && entry.is_dir(parent))
+        .map(|entry| parent.join(entry.name));
     cache_path_lookup(cache, parent, name, found.clone());
     found
 }
@@ -1129,14 +1114,11 @@ fn find_file_with_prefix(dir: &Path, prefix: &str, png_only: bool) -> Option<Pat
     if let Some(cached) = cached_path_lookup(cache, dir, prefix) {
         return cached;
     }
-    let entries = fs::read_dir(dir).ok()?;
+    let folder = load_files::folder(dir).ok()?;
     let mut match_count = 0usize;
-    let mut chosen: Option<PathBuf> = None;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
+    let mut chosen: Option<&str> = None;
+    for entry in folder.iter() {
+        let name = entry.name;
         if (png_only
             && !name
                 .get(name.len().saturating_sub(4)..)
@@ -1147,27 +1129,20 @@ fn find_file_with_prefix(dir: &Path, prefix: &str, png_only: bool) -> Option<Pat
         {
             continue;
         }
-        let is_file = match entry.file_type() {
-            Ok(kind) if !kind.is_symlink() => kind.is_file(),
-            _ => entry.path().is_file(),
-        };
-        if !is_file {
+        if !entry.is_file(dir) {
             continue;
         }
         match_count += 1;
-        let comes_first = chosen.as_ref().is_none_or(|current| {
-            let current = current
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("");
+        let comes_first = chosen.is_none_or(|current| {
             name.bytes()
                 .map(|byte| byte.to_ascii_lowercase())
                 .lt(current.bytes().map(|byte| byte.to_ascii_lowercase()))
         });
         if comes_first {
-            chosen = Some(entry.path());
+            chosen = Some(name);
         }
     }
+    let chosen = chosen.map(|name| dir.join(name));
 
     if let Some(chosen) = chosen.as_ref().filter(|_| !png_only && match_count > 1) {
         warn!(

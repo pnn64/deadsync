@@ -1,3 +1,5 @@
+use crate::script::{trimmed, unquoted};
+
 #[must_use]
 pub fn itg_parse_lua_quoted(raw: &str) -> Option<String> {
     let trimmed = raw
@@ -116,7 +118,7 @@ impl<'a> Iterator for ItgCallArgs<'a> {
 }
 
 fn strip_wrapped_parens(raw: &str) -> &str {
-    let mut value = raw.trim();
+    let mut value = trimmed(raw);
     loop {
         if !(value.starts_with('(') && value.ends_with(')')) {
             break;
@@ -134,7 +136,47 @@ fn strip_wrapped_parens(raw: &str) -> &str {
 
 #[must_use]
 pub fn itg_parse_lua_float_expr(raw: &str) -> Option<f32> {
+    if let Some(value) = plain_decimal(raw.as_bytes()) {
+        return Some(value as f32);
+    }
     parse_float_expr(raw, &mut |_| None).map(|value| value as f32)
+}
+
+/// Most arguments are digits with at most one point and a minus. Up to 16 of
+/// them make an integer below 2^53 and an exact power of ten (without a point,
+/// one conversion), so a single division rounds like `str::parse`.
+fn plain_decimal(bytes: &[u8]) -> Option<f64> {
+    const POWERS: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    if digits.len() > 16 {
+        return None;
+    }
+    let mut value = 0u64;
+    let mut count = 0usize;
+    let mut point = None;
+    for &b in digits {
+        let digit = b.wrapping_sub(b'0');
+        if digit < 10 {
+            value = value * 10 + u64::from(digit);
+            count += 1;
+        } else if b == b'.' && point.is_none() {
+            point = Some(count);
+        } else {
+            return None;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let places = point.map_or(0, |point| count - point);
+    let value = value as f64 / POWERS[places & 15];
+    Some(if digits.len() < bytes.len() {
+        -value
+    } else {
+        value
+    })
 }
 
 // Lua arithmetic uses doubles, including expressions passed to math.random's
@@ -157,7 +199,7 @@ fn float_expr_inner(
     if level > 32 {
         return None;
     }
-    let value = strip_wrapped_parens(raw.trim().trim_end_matches(';'));
+    let value = strip_wrapped_parens(trimmed(raw).trim_end_matches(';'));
     if let Some(v) = itg_parse_lua_float_token(value) {
         return Some(v);
     }
@@ -363,7 +405,7 @@ impl<'a> Iterator for ItgQuotedStrings<'a> {
 }
 
 fn itg_parse_lua_float_token(raw: &str) -> Option<f64> {
-    let value = raw.trim().trim_matches('"').trim_matches('\'');
+    let value = unquoted(raw);
     if value.is_empty() {
         return None;
     }
@@ -375,4 +417,54 @@ fn itg_parse_lua_float_token(raw: &str) -> Option<f64> {
         return patched.parse::<f64>().ok();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_numbers_round_like_str_parse() {
+        for raw in [
+            "0",
+            "-0",
+            "7",
+            "0.3",
+            "-0.05",
+            "5.",
+            ".5",
+            "-.5",
+            "00012.500",
+            "16777217",
+            "9999999999999999",
+            "-0.12345678901234",
+            "123456789012345.",
+            "0.00000000000001",
+        ] {
+            let expected = raw.parse::<f64>().unwrap();
+            let plain = plain_decimal(raw.as_bytes()).unwrap();
+            assert_eq!(plain.to_bits(), expected.to_bits(), "{raw}");
+            assert_eq!(
+                itg_parse_lua_float_expr(raw).map(f32::to_bits),
+                Some((expected as f32).to_bits()),
+                "{raw}"
+            );
+        }
+        for raw in [
+            "",
+            "-",
+            ".",
+            "-.",
+            "+5",
+            "1.2.3",
+            "1e3",
+            " 1",
+            "1;",
+            "\"1\"",
+            "12345678901234567",
+        ] {
+            assert_eq!(plain_decimal(raw.as_bytes()), None, "{raw}");
+        }
+        assert_eq!(itg_parse_lua_float_expr(" \"+1e3\";"), Some(1000.0));
+    }
 }

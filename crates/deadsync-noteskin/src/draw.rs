@@ -1,3 +1,4 @@
+use deadlib_math::{Fma, Wrap};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
@@ -15,7 +16,7 @@ impl TweenType {
         match self {
             Self::Linear => t,
             Self::Accelerate => t * t,
-            Self::Decelerate => (1.0 - t).mul_add(-(1.0 - t), 1.0),
+            Self::Decelerate => (1.0 - t).fma(-(1.0 - t), 1.0),
             // ITG's Actor:smooth uses the 1D cubic Bezier [0, 0, 1, 1].
             Self::Smooth => t * t * (3.0 - 2.0 * t),
         }
@@ -275,12 +276,12 @@ fn model_effect_mix_impl(
     const CANONICAL_EFFECT_TIMING: [f32; 5] = [0.5, 0.0, 0.5, 0.0, 0.0];
     let units = model_effect_clock_units(effect, time, beat) + effect.offset;
     if canonical_fast_path && effect.timing == CANONICAL_EFFECT_TIMING {
-        let through = units.rem_euclid(1.0);
+        let through = units.fraction();
         return Some(if through.is_finite() { through } else { 0.0 });
     }
     let t = effect.timing;
     let total = (t[0] + t[1] + t[2] + t[3] + t[4]).max(1e-6);
-    let x = units.rem_euclid(total);
+    let x = units.wrap(total);
 
     // ITGmania Actor::PreDraw() fPercentThroughEffect semantics.
     let rup_plus_ath = t[0] + t[1];
@@ -296,7 +297,7 @@ fn model_effect_mix_impl(
         0.5
     } else if x < rupath_plus_rdown {
         if t[2] > f32::EPSILON {
-            ((x - rup_plus_ath) / t[2]).mul_add(0.5, 0.5)
+            ((x - rup_plus_ath) / t[2]).fma(0.5, 0.5)
         } else {
             1.0
         }
@@ -313,7 +314,7 @@ fn model_effect_mix_impl(
 pub fn glowshift_mix(through: f32) -> f32 {
     ((through + 0.25) * 2.0 * std::f32::consts::PI)
         .sin()
-        .mul_add(0.5, 0.5)
+        .fma(0.5, 0.5)
         .clamp(0.0, 1.0)
 }
 
@@ -337,7 +338,7 @@ fn model_auto_rot_z_at_impl(
     if small_key_fast_paths && keys.len() == 1 {
         return Some(first.z_deg);
     }
-    let frame = (time * 30.0).rem_euclid(total_frames);
+    let frame = (time * 30.0).wrap(total_frames);
     if !frame.is_finite() {
         return Some(first.z_deg);
     }
@@ -351,7 +352,7 @@ fn model_auto_rot_z_at_impl(
         }
         let span = (next.frame - first.frame).max(1e-6);
         let t = ((frame - first.frame) / span).clamp(0.0, 1.0);
-        return Some((next.z_deg - first.z_deg).mul_add(t, first.z_deg));
+        return Some((next.z_deg - first.z_deg).fma(t, first.z_deg));
     }
     let next_idx = keys.partition_point(|key| key.frame < frame);
     if next_idx >= keys.len() {
@@ -361,7 +362,7 @@ fn model_auto_rot_z_at_impl(
     let next = keys[next_idx];
     let span = (next.frame - prev.frame).max(1e-6);
     let t = ((frame - prev.frame) / span).clamp(0.0, 1.0);
-    Some((next.z_deg - prev.z_deg).mul_add(t, prev.z_deg))
+    Some((next.z_deg - prev.z_deg).fma(t, prev.z_deg))
 }
 
 #[must_use]
@@ -374,15 +375,20 @@ pub fn model_draw_at(
     time: f32,
     beat: f32,
 ) -> ModelDrawState {
-    model_draw_at_impl(
-        base_draw,
+    if model_draw_is_fixed(timeline, effect, auto_rot_total_frames, auto_rot_z_keys) {
+        return sanitize_model_draw(ModelDrawState {
+            texture_seconds: time,
+            ..base_draw
+        });
+    }
+    animated_model_draw(
+        &base_draw,
         timeline,
         effect,
         auto_rot_total_frames,
         auto_rot_z_keys,
         time,
         beat,
-        true,
     )
 }
 
@@ -461,29 +467,23 @@ pub fn model_draw_is_fixed(
         )
 }
 
-fn model_draw_at_impl(
-    base_draw: ModelDrawState,
+/// Out of line so that fixed draws do not save the registers its arithmetic needs.
+#[inline(never)]
+fn animated_model_draw(
+    base_draw: &ModelDrawState,
     timeline: &[ModelTweenSegment],
     effect: ModelEffectState,
     auto_rot_total_frames: f32,
     auto_rot_z_keys: &[ModelAutoRotKey],
     time: f32,
     beat: f32,
-    optimized: bool,
 ) -> ModelDrawState {
     #[inline(always)]
     fn lerp(a: f32, b: f32, t: f32) -> f32 {
-        (b - a).mul_add(t, a)
+        (b - a).fma(t, a)
     }
 
-    if optimized && model_draw_is_fixed(timeline, effect, auto_rot_total_frames, auto_rot_z_keys) {
-        return sanitize_model_draw(ModelDrawState {
-            texture_seconds: time,
-            ..base_draw
-        });
-    }
-
-    let mut out = base_draw;
+    let mut out = *base_draw;
     let local = time.max(0.0);
 
     for seg in timeline {
@@ -507,30 +507,22 @@ fn model_draw_at_impl(
     }
 
     if let Some(rot_z) = model_auto_rot_z_at(auto_rot_total_frames, auto_rot_z_keys, time) {
-        out.rot[2] = (out.rot[2] + rot_z).rem_euclid(360.0);
+        out.rot[2] = (out.rot[2] + rot_z).wrap(360.0);
     }
 
     if matches!(effect.mode, ModelEffectMode::Spin) {
         let clock = model_effect_clock_units(effect, time, beat);
-        out.rot[0] = effect.magnitude[0]
-            .mul_add(clock, out.rot[0])
-            .rem_euclid(360.0);
-        out.rot[1] = effect.magnitude[1]
-            .mul_add(clock, out.rot[1])
-            .rem_euclid(360.0);
-        out.rot[2] = effect.magnitude[2]
-            .mul_add(clock, out.rot[2])
-            .rem_euclid(360.0);
+        out.rot[0] = effect.magnitude[0].fma(clock, out.rot[0]).wrap(360.0);
+        out.rot[1] = effect.magnitude[1].fma(clock, out.rot[1]).wrap(360.0);
+        out.rot[2] = effect.magnitude[2].fma(clock, out.rot[2]).wrap(360.0);
     }
-    if (!optimized
-        || matches!(
-            effect.mode,
-            ModelEffectMode::DiffuseRamp
-                | ModelEffectMode::DiffuseShift
-                | ModelEffectMode::Rainbow
-                | ModelEffectMode::Pulse
-        ))
-        && let Some(percent) = model_effect_mix(effect, time, beat)
+    if matches!(
+        effect.mode,
+        ModelEffectMode::DiffuseRamp
+            | ModelEffectMode::DiffuseShift
+            | ModelEffectMode::Rainbow
+            | ModelEffectMode::Pulse
+    ) && let Some(percent) = model_effect_mix(effect, time, beat)
     {
         match effect.mode {
             ModelEffectMode::DiffuseRamp => {
@@ -660,7 +652,7 @@ fn model_glow_with_draw_impl(
         let through = model_effect_mix(effect, time, beat)?;
         let mix = glowshift_mix(through);
         for (i, out) in glow.iter_mut().enumerate() {
-            *out = (effect.color1[i] - effect.color2[i]).mul_add(mix, effect.color2[i]);
+            *out = (effect.color1[i] - effect.color2[i]).fma(mix, effect.color2[i]);
         }
         glow[3] *= diffuse_alpha;
     }

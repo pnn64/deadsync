@@ -1,10 +1,11 @@
 use deadlib_collection::SmallVec;
+use deadlib_text::contains_ignore_ascii_case;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 
 use crate::itg as noteskin_itg;
+use crate::load_files;
 use crate::lua::{ItgCallArgs, itg_call_args, itg_quoted_strings};
 use crate::script::{
     ScriptActorMod, parse_linear_frames_expr, parse_script_actor_mod, parse_script_sleep,
@@ -439,15 +440,15 @@ fn has_beat_fade_glow_update(content: &str, context: &CommandContext) -> bool {
     has_beat_fade_glow_signature(&function.body)
 }
 
+/// Where the first match ends, skipping whitespace inside it.
 fn find_compact_ascii_case_insensitive(content: &str, needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+    let Some(first) = needle.first() else {
         return Some(0);
-    }
-    content.char_indices().find_map(|(start, ch)| {
-        (!ch.is_whitespace() && ch.is_ascii() && (ch as u8).eq_ignore_ascii_case(&needle[0]))
-            .then(|| compact_ascii_match_end(content, start, needle))
-            .flatten()
-    })
+    };
+    let (lower, upper) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+    // An ASCII byte is always a whole character.
+    deadlib_text::bytes::matches2(lower, upper, content.as_bytes())
+        .find_map(|start| compact_ascii_match_end(content, start, needle))
 }
 
 fn compact_ascii_match_end(content: &str, start: usize, needle: &[u8]) -> Option<usize> {
@@ -620,7 +621,7 @@ pub fn parse_wrapper_commands_from_file(
     if !is_lua_path(path) {
         return None;
     }
-    parse_wrapper_commands(&fs::read_to_string(path).ok()?, metrics)
+    parse_wrapper_commands(&load_files::text(path).ok()?, metrics)
 }
 
 #[must_use]
@@ -632,14 +633,7 @@ pub fn is_lua_path(path: &Path) -> bool {
 
 #[must_use]
 pub fn element_contains_hint(element: &str, hint: &str) -> bool {
-    let hint = hint.as_bytes();
-    if hint.is_empty() {
-        return true;
-    }
-    element
-        .as_bytes()
-        .windows(hint.len())
-        .any(|candidate| candidate.eq_ignore_ascii_case(hint))
+    contains_ignore_ascii_case(element.as_bytes(), hint.as_bytes())
 }
 
 fn parse_arg0_aliases(content: &str) -> Arg0Aliases<'_> {

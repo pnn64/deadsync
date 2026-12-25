@@ -992,8 +992,8 @@ fn model_image_keys(animation: &ItgTextureAnimation) -> Result<Arc<[Arc<str>]>, 
             let (width, height) =
                 texture_source_size(&frame.path).map_err(|error| error.to_string())?;
             let key = crate::textures::model_texture_key(&crate::textures::canonical_texture_key(&frame.path));
-            let job = crate::textures::texture_decode_job(&key, true);
-            let [width, height] = deadlib_assets::texture_image_size([width, height], &job.hints)
+            let hints = crate::textures::decode_texture_hints(&key);
+            let [width, height] = deadlib_assets::texture_image_size([width, height], &hints)
                 .map_err(|error| error.to_string())?;
             assets::register_texture_dims(&key, width, height);
             Ok(Arc::<str>::from(key))
@@ -1007,8 +1007,8 @@ fn bind_model_source(slot: &mut SpriteSlot) {
     let dims = match slot.source.as_ref() {
         SpriteSource::Atlas { tex_dims, .. } | SpriteSource::Animated { tex_dims, .. } => *tex_dims,
     };
-    let job = crate::textures::texture_decode_job(&key, true);
-    if let Ok([width, height]) = deadlib_assets::texture_image_size([dims.0, dims.1], &job.hints) {
+    let hints = crate::textures::decode_texture_hints(&key);
+    if let Ok([width, height]) = deadlib_assets::texture_image_size([dims.0, dims.1], &hints) {
         assets::register_texture_dims(&key, width, height);
     }
     // Replace the worker-owned source; shared Sprite sources retain their raw

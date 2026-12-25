@@ -107,12 +107,11 @@ pub struct IniData {
 
 impl IniData {
     pub fn parse_file(path: &Path) -> Result<Self, String> {
-        if !path.is_file() {
-            return Ok(Self::default());
+        match fs::read_to_string(path) {
+            Ok(content) => Ok(Self::parse(&content)),
+            Err(_) if !path.is_file() => Ok(Self::default()),
+            Err(e) => Err(format!("failed to read ini '{}': {e}", path.display())),
         }
-        let content = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read ini '{}': {e}", path.display()))?;
-        Ok(Self::parse(&content))
     }
 
     pub(super) fn parse(content: &str) -> Self {

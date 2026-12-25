@@ -8,6 +8,7 @@ use crate::{
 };
 use deadlib_log::warn;
 use deadlib_collection::SmallVec;
+use deadlib_text::contains_ignore_ascii_case;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -237,16 +238,62 @@ impl<'a> ScriptCommand<'a> {
     }
 }
 
+/// Lowercases the ASCII letters of eight bytes at once.
+const fn lowercase_word(word: u64) -> u64 {
+    const ONES: u64 = u64::from_le_bytes([1; 8]);
+    let low = word & (ONES * 0x7f);
+    let from_a = low + ONES * (0x80 - b'A' as u64);
+    let past_z = low + ONES * (0x7f - b'Z' as u64);
+    let upper = from_a & !past_z & !word & (ONES * 0x80);
+    word | upper >> 2
+}
+
+/// The lowercase first and last four bytes, which cover a name of 4 to 8.
+#[inline(always)]
+const fn short_name(name: &[u8]) -> u64 {
+    let end = name.len() - 4;
+    lowercase_word(u64::from_le_bytes([
+        name[0],
+        name[1],
+        name[2],
+        name[3],
+        name[end],
+        name[end + 1],
+        name[end + 2],
+        name[end + 3],
+    ]))
+}
+
+/// The lowercase first and last eight bytes, which cover a name of 8 to 16.
+#[inline(always)]
+const fn long_name(name: &[u8]) -> [u64; 2] {
+    let (Some(first), Some(last)) = (name.first_chunk(), name.last_chunk()) else {
+        panic!("name is shorter than eight bytes");
+    };
+    [
+        lowercase_word(u64::from_le_bytes(*first)),
+        lowercase_word(u64::from_le_bytes(*last)),
+    ]
+}
+
 impl<'a> From<&'a str> for ScriptCommand<'a> {
     #[inline]
     fn from(raw: &'a str) -> Self {
+        // Each arm holds names of one length, so equal first and last bytes
+        // that together cover the name mean equal names.
         macro_rules! command {
             ($name:literal, $variant:ident) => {
                 if raw.eq_ignore_ascii_case($name) {
                     return Self::$variant;
                 }
             };
+            ($part:ident($key:ident), $name:literal, $variant:ident) => {
+                if $key == const { $part($name.as_bytes()) } {
+                    return Self::$variant;
+                }
+            };
         }
+        let bytes = raw.as_bytes();
 
         match raw.len() {
             1 => {
@@ -255,85 +302,106 @@ impl<'a> From<&'a str> for ScriptCommand<'a> {
                 command!("z", Z);
             }
             4 => {
-                command!("rate", Rate);
-                command!("play", Play);
-                command!("addx", AddX);
-                command!("addy", AddY);
-                command!("addz", AddZ);
-                command!("zoom", Zoom);
-                command!("glow", Glow);
-                command!("spin", Spin);
+                let key = short_name(bytes);
+                command!(short_name(key), "rate", Rate);
+                command!(short_name(key), "play", Play);
+                command!(short_name(key), "addx", AddX);
+                command!(short_name(key), "addy", AddY);
+                command!(short_name(key), "addz", AddZ);
+                command!(short_name(key), "zoom", Zoom);
+                command!(short_name(key), "glow", Glow);
+                command!(short_name(key), "spin", Spin);
             }
             5 => {
-                command!("ztest", ZTest);
-                command!("sleep", Sleep);
-                command!("pause", Pause);
-                command!("zoomx", ZoomX);
-                command!("zoomy", ZoomY);
-                command!("zoomz", ZoomZ);
-                command!("blend", Blend);
-                command!("pulse", Pulse);
-                command!("thump", Thump);
+                let key = short_name(bytes);
+                command!(short_name(key), "ztest", ZTest);
+                command!(short_name(key), "sleep", Sleep);
+                command!(short_name(key), "pause", Pause);
+                command!(short_name(key), "zoomx", ZoomX);
+                command!(short_name(key), "zoomy", ZoomY);
+                command!(short_name(key), "zoomz", ZoomZ);
+                command!(short_name(key), "blend", Blend);
+                command!(short_name(key), "pulse", Pulse);
+                command!(short_name(key), "thump", Thump);
             }
             6 => {
-                command!("zwrite", ZWrite);
-                command!("linear", Linear);
-                command!("smooth", Smooth);
-                command!("valign", VAlign);
+                let key = short_name(bytes);
+                command!(short_name(key), "zwrite", ZWrite);
+                command!(short_name(key), "linear", Linear);
+                command!(short_name(key), "smooth", Smooth);
+                command!(short_name(key), "valign", VAlign);
             }
             7 => {
-                command!("animate", Animate);
-                command!("diffuse", Diffuse);
-                command!("fadetop", FadeTop);
-                command!("visible", Visible);
-                command!("rainbow", Rainbow);
+                let key = short_name(bytes);
+                command!(short_name(key), "animate", Animate);
+                command!(short_name(key), "diffuse", Diffuse);
+                command!(short_name(key), "fadetop", FadeTop);
+                command!(short_name(key), "visible", Visible);
+                command!(short_name(key), "rainbow", Rainbow);
             }
             8 => {
-                command!("basezoom", BaseZoom);
-                command!("setstate", SetState);
-                command!("fadeleft", FadeLeft);
+                let key = short_name(bytes);
+                command!(short_name(key), "basezoom", BaseZoom);
+                command!(short_name(key), "setstate", SetState);
+                command!(short_name(key), "fadeleft", FadeLeft);
             }
             9 => {
-                command!("draworder", DrawOrder);
-                command!("basezoomx", BaseZoomX);
-                command!("basezoomy", BaseZoomY);
-                command!("basezoomz", BaseZoomZ);
-                command!("rotationx", RotationX);
-                command!("rotationy", RotationY);
-                command!("rotationz", RotationZ);
-                command!("faderight", FadeRight);
-                command!("vertalign", VertAlign);
-                command!("glowshift", GlowShift);
+                let key = long_name(bytes);
+                command!(long_name(key), "draworder", DrawOrder);
+                command!(long_name(key), "basezoomx", BaseZoomX);
+                command!(long_name(key), "basezoomy", BaseZoomY);
+                command!(long_name(key), "basezoomz", BaseZoomZ);
+                command!(long_name(key), "rotationx", RotationX);
+                command!(long_name(key), "rotationy", RotationY);
+                command!(long_name(key), "rotationz", RotationZ);
+                command!(long_name(key), "faderight", FadeRight);
+                command!(long_name(key), "vertalign", VertAlign);
+                command!(long_name(key), "glowshift", GlowShift);
             }
             10 => {
-                command!("accelerate", Accelerate);
-                command!("decelerate", Decelerate);
-                command!("fadebottom", FadeBottom);
-                command!("stopeffect", StopEffect);
+                let key = long_name(bytes);
+                command!(long_name(key), "accelerate", Accelerate);
+                command!(long_name(key), "decelerate", Decelerate);
+                command!(long_name(key), "fadebottom", FadeBottom);
+                command!(long_name(key), "stopeffect", StopEffect);
             }
             11 => {
-                command!("playcommand", PlayCommand);
-                command!("diffuseramp", DiffuseRamp);
-                command!("effectclock", EffectClock);
+                let key = long_name(bytes);
+                command!(long_name(key), "playcommand", PlayCommand);
+                command!(long_name(key), "diffuseramp", DiffuseRamp);
+                command!(long_name(key), "effectclock", EffectClock);
             }
             12 => {
-                command!("clearzbuffer", ClearZBuffer);
-                command!("stoptweening", StopTweening);
-                command!("addrotationx", AddRotationX);
-                command!("addrotationy", AddRotationY);
-                command!("addrotationz", AddRotationZ);
-                command!("diffusealpha", DiffuseAlpha);
-                command!("diffuseshift", DiffuseShift);
-                command!("effectcolor1", EffectColor1);
-                command!("effectcolor2", EffectColor2);
-                command!("effectperiod", EffectPeriod);
-                command!("effectoffset", EffectOffset);
-                command!("effecttiming", EffectTiming);
+                let key = long_name(bytes);
+                command!(long_name(key), "clearzbuffer", ClearZBuffer);
+                command!(long_name(key), "stoptweening", StopTweening);
+                command!(long_name(key), "addrotationx", AddRotationX);
+                command!(long_name(key), "addrotationy", AddRotationY);
+                command!(long_name(key), "addrotationz", AddRotationZ);
+                command!(long_name(key), "diffusealpha", DiffuseAlpha);
+                command!(long_name(key), "diffuseshift", DiffuseShift);
+                command!(long_name(key), "effectcolor1", EffectColor1);
+                command!(long_name(key), "effectcolor2", EffectColor2);
+                command!(long_name(key), "effectperiod", EffectPeriod);
+                command!(long_name(key), "effectoffset", EffectOffset);
+                command!(long_name(key), "effecttiming", EffectTiming);
             }
-            13 => command!("baserotationz", BaseRotationZ),
-            14 => command!("finishtweening", FinishTweening),
-            15 => command!("effectmagnitude", EffectMagnitude),
-            16 => command!("texcoordvelocity", TexCoordVelocity),
+            13 => {
+                let key = long_name(bytes);
+                command!(long_name(key), "baserotationz", BaseRotationZ);
+            }
+            14 => {
+                let key = long_name(bytes);
+                command!(long_name(key), "finishtweening", FinishTweening);
+            }
+            15 => {
+                let key = long_name(bytes);
+                command!(long_name(key), "effectmagnitude", EffectMagnitude);
+            }
+            16 => {
+                let key = long_name(bytes);
+                command!(long_name(key), "texcoordvelocity", TexCoordVelocity);
+            }
             17 => {
                 command!("setallstatedelays", SetAllStateDelays);
                 command!("customtexturerect", CustomTextureRect);
@@ -371,16 +439,52 @@ impl<'a> ScriptToken<'a> {
     }
 }
 
+/// `str::trim`. Most script text starts and ends with visible ASCII, which
+/// needs no search.
+#[inline(always)]
+pub(crate) fn trimmed(raw: &str) -> &str {
+    let visible = |b: Option<&u8>| b.is_some_and(u8::is_ascii_graphic);
+    if visible(raw.as_bytes().first()) && visible(raw.as_bytes().last()) {
+        raw
+    } else {
+        raw.trim()
+    }
+}
+
+/// Trims whitespace, then double quotes, then single quotes.
+#[inline(always)]
+pub(crate) fn unquoted(raw: &str) -> &str {
+    let value = trimmed(raw);
+    let quoted = |b: Option<&u8>| matches!(b, Some(b'"' | b'\''));
+    if quoted(value.as_bytes().first()) || quoted(value.as_bytes().last()) {
+        value.trim_matches('"').trim_matches('\'')
+    } else {
+        value
+    }
+}
+
+/// Bytes that end or nest an argument; everything else is copied as is.
+static SCRIPT_MARKS: [bool; 256] = {
+    let mut marks = [false; 256];
+    let bytes = b"\"'(){}[],";
+    let mut i = 0;
+    while i < bytes.len() {
+        marks[bytes[i] as usize] = true;
+        i += 1;
+    }
+    marks
+};
+
 #[inline(always)]
 #[must_use]
 pub fn split_script_token<'a>(token: &'a str) -> Option<ScriptToken<'a>> {
-    let raw = token.trim();
+    let raw = trimmed(token);
     let mut command = None;
     let mut args = SmallVec::new();
     // Keep the command separate: arguments only need one buffer, and six
     // arguments fit inline without spilling for the command itself.
     let mut push_part = |part: &'a str| {
-        let part = part.trim();
+        let part = trimmed(part);
         if !part.is_empty() {
             if command.is_none() {
                 command = Some(part);
@@ -396,6 +500,10 @@ pub fn split_script_token<'a>(token: &'a str) -> Option<ScriptToken<'a>> {
     let mut idx = 0usize;
     while idx < bytes.len() {
         let b = bytes[idx];
+        if !SCRIPT_MARKS[usize::from(b)] {
+            idx += 1;
+            continue;
+        }
         if quote != 0 {
             if b == quote {
                 quote = 0;
@@ -646,15 +754,8 @@ pub fn parse_script_int(raw: &str) -> i32 {
 #[inline(always)]
 #[must_use]
 pub fn parse_script_bool(raw: &str) -> bool {
-    let t = raw.trim().trim_matches('"').trim_matches('\'');
+    let t = unquoted(raw);
     t.eq_ignore_ascii_case("true") || t == "1"
-}
-
-#[inline(always)]
-fn script_contains_ignore_ascii_case(raw: &str, needle: &str) -> bool {
-    raw.as_bytes()
-        .windows(needle.len())
-        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 #[must_use]
@@ -705,13 +806,23 @@ fn append_sprite_animation_command_plans(
     for_each_sprite_animation_command_plan(script, |plan| plans.push(plan));
 }
 
+/// Whether a script can hold any [`SpriteAnimationCommandPlan`].
+fn names_frame_delays(script: &str) -> bool {
+    [&b"setstateproperties"[..], b"setallstatedelays"]
+        .iter()
+        .any(|name| contains_ignore_ascii_case(script.as_bytes(), name))
+}
+
 fn for_each_sprite_animation_command_plan(
     script: &str,
     mut visit: impl FnMut(SpriteAnimationCommandPlan),
 ) {
+    if !names_frame_delays(script) {
+        return;
+    }
     let script = normalized_script_command(script);
     for raw_token in script.split(';') {
-        let token = raw_token.trim();
+        let token = trimmed(raw_token);
         if token.is_empty() {
             continue;
         }
@@ -816,6 +927,9 @@ pub fn apply_sprite_animation_command_plans<T>(
     default_is_beat_based: bool,
     mut apply_plan: impl FnMut(&mut T, SpriteAnimationCommandPlan, bool),
 ) {
+    if !commands.values().any(|script| names_frame_delays(script)) {
+        return;
+    }
     let sorted = sorted_sprite_animation_command_refs(commands);
     // Resolve the final clock before applying any plan, preserving command
     // name order and the same clock for every callback.
@@ -910,7 +1024,7 @@ fn script_color_value(raw: &str) -> &str {
     } else {
         trimmed
     };
-    value.trim().trim_matches('"').trim_matches('\'')
+    unquoted(value)
 }
 
 #[inline(always)]
@@ -965,7 +1079,7 @@ fn parse_script_color_args<A: AsRef<str>>(args: &[A]) -> Option<[f32; 4]> {
 #[inline(always)]
 #[must_use]
 pub fn parse_script_vertalign(raw: &str) -> Option<f32> {
-    let value = raw.trim().trim_matches('"').trim_matches('\'');
+    let value = unquoted(raw);
     if let Ok(v) = value.parse::<f32>() {
         return Some(v);
     }
@@ -1034,35 +1148,35 @@ pub fn parse_script_actor_mod<'a, A: AsRef<str>>(
     cmd: impl Into<ScriptCommand<'a>>,
     args: &[A],
 ) -> Option<ScriptActorMod> {
-    let first = args
-        .first()
-        .and_then(|value| parse_script_number(value.as_ref()));
-    let bool_first = args.first().map(|value| parse_script_bool(value.as_ref()));
+    let first = || {
+        args.first()
+            .and_then(|value| parse_script_number(value.as_ref()))
+    };
 
     match cmd.into() {
-        ScriptCommand::X => first.map(ScriptActorMod::X),
-        ScriptCommand::Y => first.map(ScriptActorMod::Y),
-        ScriptCommand::Z => first.map(ScriptActorMod::Z),
-        ScriptCommand::AddX => first.map(ScriptActorMod::AddX),
-        ScriptCommand::AddY => first.map(ScriptActorMod::AddY),
-        ScriptCommand::AddZ => first.map(ScriptActorMod::AddZ),
-        ScriptCommand::RotationX => first.map(ScriptActorMod::RotationX),
-        ScriptCommand::RotationY => first.map(ScriptActorMod::RotationY),
-        ScriptCommand::RotationZ => first.map(ScriptActorMod::RotationZ),
-        ScriptCommand::AddRotationX => first.map(ScriptActorMod::AddRotationX),
-        ScriptCommand::AddRotationY => first.map(ScriptActorMod::AddRotationY),
-        ScriptCommand::AddRotationZ => first.map(ScriptActorMod::AddRotationZ),
-        ScriptCommand::Zoom => first.map(ScriptActorMod::Zoom),
-        ScriptCommand::ZoomX => first.map(ScriptActorMod::ZoomX),
-        ScriptCommand::ZoomY => first.map(ScriptActorMod::ZoomY),
-        ScriptCommand::ZoomZ => first.map(ScriptActorMod::ZoomZ),
+        ScriptCommand::X => first().map(ScriptActorMod::X),
+        ScriptCommand::Y => first().map(ScriptActorMod::Y),
+        ScriptCommand::Z => first().map(ScriptActorMod::Z),
+        ScriptCommand::AddX => first().map(ScriptActorMod::AddX),
+        ScriptCommand::AddY => first().map(ScriptActorMod::AddY),
+        ScriptCommand::AddZ => first().map(ScriptActorMod::AddZ),
+        ScriptCommand::RotationX => first().map(ScriptActorMod::RotationX),
+        ScriptCommand::RotationY => first().map(ScriptActorMod::RotationY),
+        ScriptCommand::RotationZ => first().map(ScriptActorMod::RotationZ),
+        ScriptCommand::AddRotationX => first().map(ScriptActorMod::AddRotationX),
+        ScriptCommand::AddRotationY => first().map(ScriptActorMod::AddRotationY),
+        ScriptCommand::AddRotationZ => first().map(ScriptActorMod::AddRotationZ),
+        ScriptCommand::Zoom => first().map(ScriptActorMod::Zoom),
+        ScriptCommand::ZoomX => first().map(ScriptActorMod::ZoomX),
+        ScriptCommand::ZoomY => first().map(ScriptActorMod::ZoomY),
+        ScriptCommand::ZoomZ => first().map(ScriptActorMod::ZoomZ),
         ScriptCommand::Diffuse => parse_script_color_args(args).map(ScriptActorMod::Diffuse),
-        ScriptCommand::DiffuseAlpha => first.map(ScriptActorMod::DiffuseAlpha),
+        ScriptCommand::DiffuseAlpha => first().map(ScriptActorMod::DiffuseAlpha),
         ScriptCommand::Glow => parse_script_color_args(args).map(ScriptActorMod::Glow),
-        ScriptCommand::FadeLeft => first.map(ScriptActorMod::FadeLeft),
-        ScriptCommand::FadeRight => first.map(ScriptActorMod::FadeRight),
-        ScriptCommand::FadeTop => first.map(ScriptActorMod::FadeTop),
-        ScriptCommand::FadeBottom => first.map(ScriptActorMod::FadeBottom),
+        ScriptCommand::FadeLeft => first().map(ScriptActorMod::FadeLeft),
+        ScriptCommand::FadeRight => first().map(ScriptActorMod::FadeRight),
+        ScriptCommand::FadeTop => first().map(ScriptActorMod::FadeTop),
+        ScriptCommand::FadeBottom => first().map(ScriptActorMod::FadeBottom),
         ScriptCommand::VertAlign | ScriptCommand::VAlign => args
             .first()
             .and_then(|value| parse_script_vertalign(value.as_ref()))
@@ -1070,8 +1184,8 @@ pub fn parse_script_actor_mod<'a, A: AsRef<str>>(
         ScriptCommand::Blend => {
             if args.iter().any(|arg| {
                 let raw = arg.as_ref();
-                script_contains_ignore_ascii_case(raw, "blendmode_add")
-                    || script_contains_ignore_ascii_case(raw, "blend.add")
+                contains_ignore_ascii_case(raw.as_bytes(), b"blendmode_add")
+                    || contains_ignore_ascii_case(raw.as_bytes(), b"blend.add")
             }) {
                 Some(ScriptActorMod::BlendAdd(true))
             } else if !args.is_empty() {
@@ -1080,7 +1194,9 @@ pub fn parse_script_actor_mod<'a, A: AsRef<str>>(
                 None
             }
         }
-        ScriptCommand::Visible => bool_first.map(ScriptActorMod::Visible),
+        ScriptCommand::Visible => args
+            .first()
+            .map(|value| ScriptActorMod::Visible(parse_script_bool(value.as_ref()))),
         _ => None,
     }
 }
@@ -1088,7 +1204,7 @@ pub fn parse_script_actor_mod<'a, A: AsRef<str>>(
 #[inline(always)]
 #[must_use]
 pub fn parse_script_effect_clock(raw: &str) -> Option<ModelEffectClock> {
-    let value = raw.trim().trim_matches('"').trim_matches('\'');
+    let value = unquoted(raw);
     if value.eq_ignore_ascii_case("beat")
         || value.eq_ignore_ascii_case("beatnooffset")
         || value.eq_ignore_ascii_case("bgm")
@@ -1102,7 +1218,7 @@ pub fn parse_script_effect_clock(raw: &str) -> Option<ModelEffectClock> {
         || value.eq_ignore_ascii_case("seconds")
     {
         Some(ModelEffectClock::Time)
-    } else if script_contains_ignore_ascii_case(value, "beat") {
+    } else if contains_ignore_ascii_case(value.as_bytes(), b"beat") {
         Some(ModelEffectClock::Beat)
     } else {
         None
@@ -1202,10 +1318,13 @@ fn normalized_lua_function_command(script: &str) -> Option<String> {
 
 #[inline(always)]
 pub fn parse_script_effectclock_from_commands(script: &str) -> Option<bool> {
+    if !contains_ignore_ascii_case(script.as_bytes(), b"effectclock") {
+        return None;
+    }
     let mut out = None;
     let script = normalized_script_command(script);
     for raw in script.split(';') {
-        let token = raw.trim();
+        let token = trimmed(raw);
         if token.is_empty() {
             continue;
         }
@@ -1287,7 +1406,7 @@ pub fn itg_parse_command_effect(script: &str) -> ItgCommandEffect {
     let mut pending_tween = TweenType::Linear;
     let script = normalized_script_command(script);
     for raw in script.split(';') {
-        let token = raw.trim();
+        let token = trimmed(raw);
         if token.is_empty() {
             continue;
         }
@@ -1437,7 +1556,7 @@ pub fn itg_apply_parent_command(
     let script = normalized_script_command(script);
     let mut base_zoom = [1.0; 3];
     for raw_token in script.split(';') {
-        let token = raw_token.trim();
+        let token = trimmed(raw_token);
         if token.is_empty() {
             continue;
         }
@@ -1590,7 +1709,7 @@ pub(crate) fn model_draw_program_from_scripts(
     for script in scripts.into_iter().flatten() {
         let script = normalized_script_command(script);
         for raw in script.split(';') {
-            let token = raw.trim();
+            let token = trimmed(raw);
             if token.is_empty() {
                 continue;
             }
@@ -1899,6 +2018,77 @@ mod tests {
             split_script_token("dRaWoRdEr,90").unwrap().command(),
             ScriptCommand::DrawOrder
         );
+    }
+
+    #[test]
+    fn command_names_match_only_the_same_letters() {
+        let names: Vec<_> =
+            "linear accelerate decelerate smooth sleep stoptweening finishtweening \
+            playcommand animate play pause setstate setstateproperties setallstatedelays \
+            settexturefiltering setsecondsintoanimation rate draworder ztest zwrite \
+            clearzbuffer customtexturerect texcoordvelocity x y z addx addy addz \
+            rotationx rotationy rotationz addrotationx addrotationy addrotationz zoom \
+            zoomx zoomy zoomz basezoom basezoomx basezoomy basezoomz diffuse \
+            diffusealpha glow fadeleft faderight fadetop fadebottom vertalign valign \
+            blend visible diffuseramp diffuseshift glowshift rainbow pulse thump spin \
+            stopeffect effectcolor1 effectcolor2 effectperiod effectoffset effecttiming \
+            effectmagnitude effectclock baserotationz"
+                .split(' ')
+                .collect();
+        for &name in &names {
+            for raw in [name.to_owned(), name.to_ascii_uppercase()] {
+                let command = ScriptCommand::from(raw.as_str());
+                assert!(!matches!(command, ScriptCommand::Unknown(_)), "{raw}");
+                assert!(command.as_str().eq_ignore_ascii_case(name), "{raw}");
+            }
+            // Bit 0x20 separates letter cases, and other characters too.
+            for at in 0..name.len() {
+                let mut raw = name.as_bytes().to_vec();
+                for byte in 0..128 {
+                    raw[at] = byte;
+                    let raw = std::str::from_utf8(&raw).unwrap();
+                    let expected = names.iter().find(|name| name.eq_ignore_ascii_case(raw));
+                    let command = ScriptCommand::from(raw);
+                    match expected {
+                        Some(name) => assert!(command.as_str().eq_ignore_ascii_case(name)),
+                        None => assert_eq!(command, ScriptCommand::Unknown(raw)),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn script_text_is_trimmed_like_str_trim() {
+        for raw in [
+            "",
+            " ",
+            "a",
+            " a",
+            "a ",
+            "\ta\r\n",
+            "\u{3000}a\u{a0}",
+            "\u{e9}",
+            "\u{7f}a",
+            "a b",
+        ] {
+            assert_eq!(trimmed(raw), raw.trim(), "{raw:?}");
+        }
+        for raw in [
+            "'\"a\"'",
+            "\"'a'\"",
+            " 'a' ",
+            "\" a \"",
+            "a'",
+            "\"",
+            "\u{2003}\"a",
+        ] {
+            assert_eq!(
+                unquoted(raw),
+                raw.trim().trim_matches('"').trim_matches('\''),
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::{NOTE_ANIM_PART_COUNT, NoteAnimPart};
+use deadlib_math::Wrap;
 
 #[derive(Debug, Clone, Copy)]
 pub struct NotePartAnimation {
@@ -36,7 +37,7 @@ impl AnimationClock {
             return 0.0;
         }
         let clock = if self.beat_based { beat } else { seconds };
-        clock.rem_euclid(self.length) / self.length
+        clock.wrap(self.length) / self.length
     }
 }
 
@@ -157,7 +158,7 @@ impl NotePartPhase {
             return self.base_phase;
         }
         let note_fraction = note_beat_fraction(note_beat);
-        let vivid_offset = (note_fraction / self.vivid_interval).floor() * self.vivid_interval;
+        let vivid_offset = (note_fraction / self.vivid_interval).floored() * self.vivid_interval;
         wrap_vivid_phase(self.base_phase + vivid_offset)
     }
 
@@ -168,15 +169,15 @@ impl NotePartPhase {
         if !self.vivid {
             return self.base_phase;
         }
-        let note_fraction = note_beat.rem_euclid(1.0);
+        let note_fraction = note_beat.fraction();
         let vivid_offset = (note_fraction / self.vivid_interval).floor() * self.vivid_interval;
-        (self.base_phase + vivid_offset).rem_euclid(1.0)
+        (self.base_phase + vivid_offset).fraction()
     }
 }
 
 #[inline(always)]
 fn note_beat_fraction(note_beat: f32) -> f32 {
-    note_beat - note_beat.floor()
+    note_beat - note_beat.floored()
 }
 
 #[inline(always)]

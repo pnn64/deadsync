@@ -938,6 +938,7 @@ dependencies = [
  "deadlib-image-io",
  "deadlib-log",
  "deadlib-lua",
+ "deadlib-math",
  "deadlib-serialize",
  "deadlib-text",
  "image",

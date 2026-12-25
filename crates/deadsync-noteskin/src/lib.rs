@@ -10,6 +10,7 @@ pub mod compiler;
 pub mod draw;
 pub mod explosion;
 pub mod itg;
+mod load_files;
 pub mod lua;
 pub mod mine;
 pub mod model;

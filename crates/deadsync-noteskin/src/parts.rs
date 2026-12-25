@@ -2,6 +2,7 @@ mod animation;
 
 use animation::PreparedNoteAnimations;
 pub use animation::{NotePartAnimation, NotePartPhase};
+use deadlib_math::{Fma, Wrap};
 
 pub const NUM_QUANTIZATIONS: usize = 9;
 pub const ITG_DANCE_COL_SPACING: i32 = 64;
@@ -295,20 +296,20 @@ impl NotePartTextureTranslate {
         let countf = count as f32;
         let color = match self.note_color_type {
             NoteColorType::Denominator => i32::from(quantization_idx).min(count - 1) as f32,
-            NoteColorType::Progress => integral_color_remainder((note_beat * countf).ceil(), count),
+            NoteColorType::Progress => integral_color_remainder(ceil(note_beat * countf), count),
             NoteColorType::ProgressAlternate => {
                 let mut scaled = note_beat * countf;
                 let in_fast_integer_range =
                     scaled.is_finite() && scaled.abs() < 9_223_372_036_854_775_808.0;
                 let is_integer = if in_fast_integer_range {
-                    scaled == scaled.trunc()
+                    scaled == scaled.floored()
                 } else {
                     scaled - (scaled as i64 as f32) == 0.0
                 };
                 if is_integer {
                     scaled += countf - 1.0;
                 }
-                integral_color_remainder(scaled.ceil(), count)
+                integral_color_remainder(ceil(scaled), count)
             }
         };
         let add = if is_addition {
@@ -317,10 +318,15 @@ impl NotePartTextureTranslate {
             [0.0; 2]
         };
         [
-            self.note_color_spacing[0].mul_add(color, add[0]),
-            self.note_color_spacing[1].mul_add(color, add[1]),
+            self.note_color_spacing[0].fma(color, add[0]),
+            self.note_color_spacing[1].fma(color, add[1]),
         ]
     }
+}
+
+#[inline(always)]
+fn ceil(value: f32) -> f32 {
+    -(-value).floored()
 }
 
 #[inline(always)]

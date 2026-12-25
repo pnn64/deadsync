@@ -1,8 +1,9 @@
 use crate::explosion::{
     ItgTapExplosionMode, ItgTapExplosionSource, ItgTapExplosionSourceRef,
-    itg_direct_tap_explosion_layers, itg_has_hit_mine_command, itg_has_tap_explosion_command,
-    itg_hit_mine_explosion_slot, itg_hold_explosion_slot, itg_is_hit_mine_explosion_element,
-    itg_mine_explosion_command_refs, itg_partition_tap_explosion_sources, itg_tap_explosion_key,
+    for_each_direct_tap_explosion_element, itg_direct_tap_explosion_layers,
+    itg_has_hit_mine_command, itg_has_tap_explosion_command, itg_hit_mine_explosion_slot,
+    itg_hold_explosion_slot, itg_is_hit_mine_explosion_element, itg_mine_explosion_command_refs,
+    itg_partition_tap_explosion_sources, itg_tap_explosion_key,
     parse_explosion_animation_with_init, parse_itg_tap_explosion_animation_commands,
 };
 use crate::script::{model_draw_program, model_draw_program_from_scripts};
@@ -12,12 +13,13 @@ use crate::{
     ReceptorGlowBehavior, ReceptorIdleGlow, ReceptorPulse, ReceptorReverseBehavior,
     ReceptorStepBehavior, ReceptorStepBehaviors,
 };
-use crate::{actor, compiled, itg, model, receptor};
+use crate::{actor, compiled, itg, load_files, model, receptor};
 use deadlib_collection::SmallVec;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Index;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -1137,6 +1139,18 @@ pub fn itg_tap_explosion_map_from_resolved_layers<T: Clone>(
     mut direct_layers: impl FnMut(&str) -> Vec<ItgResolvedSprite<T>>,
     metric_command: impl FnMut(ItgTapExplosionMode, &str) -> Option<String>,
 ) -> TapExplosionMap<T> {
+    tap_explosion_map_from_layers(
+        explosion_layers,
+        |element| SmallVec::from_iter([direct_layers(element)]),
+        metric_command,
+    )
+}
+
+fn tap_explosion_map_from_layers<T: Clone, S: AsRef<[ItgResolvedSprite<T>]>>(
+    explosion_layers: &[ItgResolvedSprite<T>],
+    mut direct_layers: impl FnMut(&str) -> SmallVec<[S; 2]>,
+    metric_command: impl FnMut(ItgTapExplosionMode, &str) -> Option<String>,
+) -> TapExplosionMap<T> {
     let direct_dim;
     let direct_bright;
     let mut dim = SmallVec::<[_; 4]>::new();
@@ -1170,7 +1184,11 @@ pub fn itg_tap_explosion_map_from_resolved_layers<T: Clone>(
     } else {
         direct_dim = direct_layers("Tap Explosion Dim");
         direct_bright = direct_layers("Tap Explosion Bright");
-        for sprite in direct_dim.iter().chain(&direct_bright) {
+        for sprite in direct_dim
+            .iter()
+            .chain(&direct_bright)
+            .flat_map(AsRef::as_ref)
+        {
             add(sprite, &mut dim, &mut bright);
         }
     }
@@ -1296,6 +1314,21 @@ pub fn itg_resolved_slots_with_model_draw<T>(
             let (draw, timeline, effect) = model_draw_program(&sprite.commands);
             apply(&mut sprite.slot, draw, timeline, effect);
             sprite.slot
+        })
+        .collect()
+}
+
+fn slots_with_model_draw<T: Clone>(
+    sprites: &[ItgResolvedSprite<T>],
+    mut apply: impl FnMut(&mut T, ModelDrawState, Arc<[ModelTweenSegment]>, ModelEffectState),
+) -> Vec<T> {
+    sprites
+        .iter()
+        .map(|sprite| {
+            let (draw, timeline, effect) = model_draw_program(&sprite.commands);
+            let mut slot = sprite.slot.clone();
+            apply(&mut slot, draw, timeline, effect);
+            slot
         })
         .collect()
 }
@@ -2391,12 +2424,12 @@ fn itg_lift_layers_for_col_shared<T>(lift_layers: Vec<T>, note_layers: &Arc<[T]>
     }
 }
 
-pub fn itg_runtime_columns_compiled<T: Clone>(
+pub fn itg_runtime_columns_compiled<T: Clone, S: AsRef<[ItgResolvedSprite<T>]>>(
     data: &itg::NoteskinData,
     style: crate::Style,
     compiled: &compiled::CompiledLoader,
     quantizations: usize,
-    resolve_sprites: impl FnMut(&str, &str) -> Vec<ItgResolvedSprite<T>>,
+    resolve_sprites: impl FnMut(&str, &str) -> S,
     mut resolve_slots: impl FnMut(&str, &str) -> Vec<T>,
     resolve_direct_slot: impl FnMut(&str, &str) -> Option<T>,
     resolve_prefix_slot: impl FnMut(&str) -> Option<T>,
@@ -2421,12 +2454,12 @@ pub fn itg_runtime_columns_compiled<T: Clone>(
     )
 }
 
-fn itg_runtime_columns_selected<T: Clone>(
+fn itg_runtime_columns_selected<T: Clone, S: AsRef<[ItgResolvedSprite<T>]>>(
     data: &itg::NoteskinData,
     style: crate::Style,
     compiled: &compiled::CompiledLoader,
     quantizations: usize,
-    mut resolve_sprites: impl FnMut(&str, &str) -> Vec<ItgResolvedSprite<T>>,
+    mut resolve_sprites: impl FnMut(&str, &str) -> S,
     mut resolve_slots: impl FnMut(&str, &str, Option<Quantization>) -> Vec<T>,
     mut resolve_direct_slot: impl FnMut(&str, &str) -> Option<T>,
     mut resolve_prefix_slot: impl FnMut(&str) -> Option<T>,
@@ -2522,7 +2555,7 @@ fn itg_runtime_columns_selected<T: Clone>(
             let rflash_fallback = resolve_prefix_slot("_rflash");
             let glow_fallback = resolve_prefix_slot("_glow");
             let receptor_column = itg_receptor_column(
-                &receptor_sprites,
+                receptor_sprites.as_ref(),
                 &data.metrics,
                 || receptor_fallback,
                 || rflash_fallback,
@@ -2578,11 +2611,15 @@ fn itg_runtime_columns_selected<T: Clone>(
                     return None;
                 }
                 let request = compiled.load_request_ref(button, element);
-                itg_first_resolved_slot_or_fallback(
-                    resolve_sprites(button, element),
-                    request.blank,
-                    || resolve_direct_slot(request.load_button, request.load_element),
-                )
+                resolve_sprites(button, element)
+                    .as_ref()
+                    .first()
+                    .map(|sprite| sprite.slot.clone())
+                    .or_else(|| {
+                        (!request.blank)
+                            .then(|| resolve_direct_slot(request.load_button, request.load_element))
+                            .flatten()
+                    })
             };
             let hold_parts = itg_hold_visual_parts(
                 ItgHoldKind::Hold,
@@ -2666,12 +2703,12 @@ pub fn itg_apply_hold_explosions_by_col<T: Clone>(
     }
 }
 
-pub fn itg_tap_explosions_by_col_compiled<T: Clone>(
+pub fn itg_tap_explosions_by_col_compiled<T: Clone, S: AsRef<[ItgResolvedSprite<T>]>>(
     data: &itg::NoteskinData,
     style: crate::Style,
     compiled: &compiled::CompiledLoader,
     down_explosion_sprites: &[ItgResolvedSprite<T>],
-    mut resolve_sprites: impl FnMut(&str, &str) -> Vec<ItgResolvedSprite<T>>,
+    mut resolve_sprites: impl FnMut(&str, &str) -> S,
 ) -> Vec<TapExplosionMap<T>> {
     let mut out = Vec::with_capacity(style.num_cols);
     for col in 0..style.num_cols {
@@ -2681,18 +2718,20 @@ pub fn itg_tap_explosions_by_col_compiled<T: Clone>(
             down_explosion_sprites
         } else {
             resolved = resolve_sprites(button, "Explosion");
-            &resolved
+            resolved.as_ref()
         };
-        out.push(itg_tap_explosion_map_from_resolved_layers(
+        out.push(tap_explosion_map_from_layers(
             column_explosion_sprites,
             |base_element| {
                 let base_request = compiled.load_request_ref(button, base_element);
-                itg_direct_tap_explosion_resolved_layers(
+                let mut layers = SmallVec::new();
+                for_each_direct_tap_explosion_element(
                     base_element,
                     base_request.blank,
-                    |element| compiled.load_request_ref(button, element).blank,
-                    |element| resolve_sprites(button, element),
-                )
+                    &mut |element| compiled.load_request_ref(button, element).blank,
+                    &mut |element| layers.push(resolve_sprites(button, element)),
+                );
+                layers
             },
             |mode, metric_key| {
                 data.metrics
@@ -2704,14 +2743,14 @@ pub fn itg_tap_explosions_by_col_compiled<T: Clone>(
     out
 }
 
-pub fn itg_noteskin_runtime_compiled<T: Clone>(
+pub fn itg_noteskin_runtime_compiled<T: Clone, S: AsRef<[ItgResolvedSprite<T>]>>(
     data: &itg::NoteskinData,
     style: crate::Style,
     compiled: &compiled::CompiledLoader,
     note_display_metrics: NoteDisplayMetrics,
     animation_is_beat_based: bool,
     columns: ItgRuntimeColumns<T>,
-    resolve_sprites: impl FnMut(&str, &str) -> Vec<ItgResolvedSprite<T>>,
+    resolve_sprites: impl FnMut(&str, &str) -> S,
     resolve_hold_explosion: impl FnMut(
         &[ItgResolvedSprite<T>],
         &[ItgResolvedSprite<T>],
@@ -2747,14 +2786,14 @@ pub fn itg_noteskin_runtime_compiled<T: Clone>(
     )
 }
 
-fn itg_noteskin_runtime_selected<T: Clone>(
+fn itg_noteskin_runtime_selected<T: Clone, S: AsRef<[ItgResolvedSprite<T>]>>(
     data: &itg::NoteskinData,
     style: crate::Style,
     compiled: &compiled::CompiledLoader,
     mut note_display_metrics: NoteDisplayMetrics,
     animation_is_beat_based: bool,
     columns: ItgRuntimeColumns<T>,
-    mut resolve_sprites: impl FnMut(&str, &str) -> Vec<ItgResolvedSprite<T>>,
+    mut resolve_sprites: impl FnMut(&str, &str) -> S,
     mut resolve_hold_explosion: impl FnMut(
         &[ItgResolvedSprite<T>],
         &[ItgResolvedSprite<T>],
@@ -2797,21 +2836,18 @@ fn itg_noteskin_runtime_selected<T: Clone>(
     let (mut hold, mut roll) = default_hold_visuals(&hold_columns, &roll_columns, down_col);
 
     let explosion_sprites =
-        if !load.preview || load.has(SkinPart::TapExplosions) || load.has(SkinPart::HoldExplosions)
-        {
-            resolve_sprites(base_button, "Explosion")
-        } else {
-            Vec::new()
-        };
+        (!load.preview || load.has(SkinPart::TapExplosions) || load.has(SkinPart::HoldExplosions))
+            .then(|| resolve_sprites(base_button, "Explosion"));
+    let explosion_sprites = explosion_sprites.as_ref().map_or(&[][..], AsRef::as_ref);
     if !load.preview || load.has(SkinPart::HoldExplosions) {
-        hold.emitter = hold_emitter(&explosion_sprites, actor::ITG_HOLD_EMITTER);
-        roll.emitter = hold_emitter(&explosion_sprites, actor::ITG_ROLL_EMITTER);
+        hold.emitter = hold_emitter(explosion_sprites, actor::ITG_HOLD_EMITTER);
+        roll.emitter = hold_emitter(explosion_sprites, actor::ITG_ROLL_EMITTER);
         let hold_explosion_request = compiled.load_request_ref(base_button, "Hold Explosion");
         let hold_explosion_blank = hold_explosion_request.blank;
         let hold_explosion_sprites = resolve_sprites(base_button, "Hold Explosion");
         hold.explosion = resolve_hold_explosion(
-            &explosion_sprites,
-            &hold_explosion_sprites,
+            explosion_sprites,
+            hold_explosion_sprites.as_ref(),
             base_button,
             "holdingoncommand",
             "hold explosion",
@@ -2826,8 +2862,8 @@ fn itg_noteskin_runtime_selected<T: Clone>(
                 .blank;
             let roll_explosion_sprites = resolve_sprites(base_button, "Roll Explosion");
             let roll_explosion = resolve_hold_explosion(
-                &explosion_sprites,
-                &roll_explosion_sprites,
+                explosion_sprites,
+                roll_explosion_sprites.as_ref(),
                 base_button,
                 "rolloncommand",
                 "roll explosion",
@@ -2837,7 +2873,7 @@ fn itg_noteskin_runtime_selected<T: Clone>(
                 None,
             );
             roll.explosion = itg_roll_explosion_from_resolved_layers(
-                &explosion_sprites,
+                explosion_sprites,
                 roll_explosion_blank,
                 roll_explosion,
                 hold.explosion.clone(),
@@ -2861,10 +2897,10 @@ fn itg_noteskin_runtime_selected<T: Clone>(
                      fallback: Option<&T>| {
                         let resolved;
                         let column_explosion_sprites = if button.eq_ignore_ascii_case("Down") {
-                            explosion_sprites.as_slice()
+                            explosion_sprites
                         } else {
                             resolved = resolve_sprites(button, "Explosion");
-                            &resolved
+                            resolved.as_ref()
                         };
                         if active_key == "holdingoncommand" {
                             hold_emitters.push(hold_emitter(
@@ -2878,14 +2914,11 @@ fn itg_noteskin_runtime_selected<T: Clone>(
                             ));
                         }
                         let request = compiled.load_request_ref(button, request_element);
-                        let source_sprites = if request.blank {
-                            Vec::new()
-                        } else {
-                            resolve_sprites(button, request_element)
-                        };
+                        let source_sprites =
+                            (!request.blank).then(|| resolve_sprites(button, request_element));
                         resolve_hold_explosion(
                             column_explosion_sprites,
-                            &source_sprites,
+                            source_sprites.as_ref().map_or(&[], AsRef::as_ref),
                             button,
                             active_key,
                             element_hint,
@@ -2918,7 +2951,7 @@ fn itg_noteskin_runtime_selected<T: Clone>(
             data,
             style,
             compiled,
-            &explosion_sprites,
+            explosion_sprites,
             |button, element| resolve_sprites(button, element),
         )
     } else {
@@ -2926,7 +2959,7 @@ fn itg_noteskin_runtime_selected<T: Clone>(
     };
     let mine_hit_explosion = if !load.preview {
         itg_hit_mine_explosion_from_layers(
-            &explosion_sprites,
+            explosion_sprites,
             || resolve_direct_slot(base_button, "HitMine Explosion"),
             || resolve_actor_first_sprite(base_button, "HitMine Explosion"),
             data.metrics
@@ -2939,12 +2972,11 @@ fn itg_noteskin_runtime_selected<T: Clone>(
     let tap_explosions = default_tap_explosions(&tap_explosions_by_col, down_col);
     let hold_let_go_gray_percent =
         crate::parts::clamped_hold_let_go_gray_percent(&note_display_metrics);
-    let receptor = if load.has(SkinPart::Receptors) {
-        resolve_sprites(base_button, "Receptor")
-    } else {
-        Vec::new()
-    };
-    let receptor_glow_behavior = itg_receptor_glow_behavior_from_layers(&receptor, |metric_key| {
+    let receptor = load
+        .has(SkinPart::Receptors)
+        .then(|| resolve_sprites(base_button, "Receptor"));
+    let receptor = receptor.as_ref().map_or(&[][..], AsRef::as_ref);
+    let receptor_glow_behavior = itg_receptor_glow_behavior_from_layers(receptor, |metric_key| {
         data.metrics
             .get("ReceptorOverlay", metric_key)
             .map(str::to_string)
@@ -3046,13 +3078,14 @@ fn itg_noteskin_runtime_with_ops_selected<T: Clone>(
     ops: ItgCompiledSpriteOps<T>,
     load: RuntimeLoad,
 ) -> Result<NoteskinRuntime<T>, String> {
+    let _files = load_files::Scope::new();
     let note_display_metrics = itg::note_display_metrics(&data.metrics);
     let animation_is_beat_based = itg::animation_is_beat_based(data);
     // Load-worker scratch: requested button/element pairs each retain at most
     // nine colors, then release everything when the runtime is assembled. Hold,
     // roll, tap and mine effects often refer to the same actor tree; resolve it
     // once per color before cloning slots for component state. No live-song I/O.
-    type ColorSprites<T> = [Option<Vec<ItgResolvedSprite<T>>>; crate::NUM_QUANTIZATIONS];
+    type ColorSprites<T> = [Option<Rc<[ItgResolvedSprite<T>]>>; crate::NUM_QUANTIZATIONS];
     let resolved = RefCell::new(HashMap::<String, HashMap<String, ColorSprites<T>>>::new());
     let resolve_color_sprites = |button: &str, element: &str, color: Option<Quantization>| {
         let index = color.unwrap_or(Quantization::Q4th) as usize;
@@ -3062,7 +3095,7 @@ fn itg_noteskin_runtime_with_ops_selected<T: Clone>(
             .and_then(|parts| parts.get(element))
             .and_then(|colors| colors[index].as_ref())
         {
-            return sprites.clone();
+            return Rc::clone(sprites);
         }
         let mut sprites = itg_resolve_actor_sprites_with_ops_compiled(
             data,
@@ -3086,12 +3119,13 @@ fn itg_noteskin_runtime_with_ops_selected<T: Clone>(
                 sprite.slot = (ops.apply_active_cmd)(&sprite.slot, &sprite.commands, "oncommand");
             }
         }
+        let sprites = Rc::from(sprites);
         resolved
             .borrow_mut()
             .entry(button.to_string())
             .or_default()
             .entry(element.to_string())
-            .or_default()[index] = Some(sprites.clone());
+            .or_default()[index] = Some(Rc::clone(&sprites));
         sprites
     };
     let resolve_sprites =
@@ -3103,8 +3137,8 @@ fn itg_noteskin_runtime_with_ops_selected<T: Clone>(
         quantizations,
         resolve_sprites,
         |button, element, color| {
-            itg_resolved_slots_with_model_draw(
-                resolve_color_sprites(button, element, color),
+            slots_with_model_draw(
+                &resolve_color_sprites(button, element, color),
                 ops.apply_model_draw,
             )
         },

@@ -2,10 +2,12 @@ use crate::TweenType;
 use crate::script::{
     ScriptActorMod, ScriptCommand, ScriptControl, ScriptEffectMod, normalized_script_command,
     parse_script_actor_mod, parse_script_bool, parse_script_control, parse_script_effect_mod,
-    parse_script_number, parse_script_sleep, parse_script_tween, split_script_token,
+    parse_script_number, parse_script_sleep, parse_script_tween, split_script_token, trimmed,
     tween_type_from_script_tween,
 };
 use deadlib_log::warn;
+use deadlib_math::{Fma, Wrap};
+use deadlib_text::contains_ignore_ascii_case;
 use std::collections::HashMap;
 
 pub const ITG_TAP_EXPLOSION_WINDOWS: [&str; 7] = ["W1", "W2", "W3", "W4", "W5", "Miss", "Held"];
@@ -103,15 +105,13 @@ impl GlowEffect {
             return color;
         }
 
-        let phase = phase.rem_euclid(1.0);
-        let percent_between = ((phase + 0.25) * std::f32::consts::TAU)
-            .sin()
-            .mul_add(0.5, 0.5);
+        let phase = phase.fraction();
+        let percent_between = ((phase + 0.25) * std::f32::consts::TAU).sin().fma(0.5, 0.5);
 
         let mut color = [0.0; 4];
         for (i, channel) in color.iter_mut().enumerate() {
             *channel =
-                self.color1[i].mul_add(percent_between, self.color2[i] * (1.0 - percent_between));
+                self.color1[i].fma(percent_between, self.color2[i] * (1.0 - percent_between));
         }
         color[3] *= base_alpha;
         color
@@ -281,7 +281,7 @@ impl ExplosionAnimation {
 
             let mut zoom = current.zoom;
             if let Some(target_zoom) = segment.end_zoom {
-                zoom = (target_zoom - segment.start.zoom).mul_add(eased, segment.start.zoom);
+                zoom = (target_zoom - segment.start.zoom).fma(eased, segment.start.zoom);
             }
 
             let mut color = current.color;
@@ -289,14 +289,14 @@ impl ExplosionAnimation {
                 let mut interpolated = current.color;
                 for i in 0..4 {
                     interpolated[i] = (target_color[i] - segment.start.color[i])
-                        .mul_add(eased, segment.start.color[i]);
+                        .fma(eased, segment.start.color[i]);
                 }
                 color = interpolated;
             }
             let mut rotation_z = current.rotation_z.value_at(seed);
             if let Some(target_rotation_z) = segment.end_rotation_z {
                 let start = segment.start.rotation_z.value_at(seed);
-                rotation_z = (target_rotation_z.value_at(seed) - start).mul_add(eased, start);
+                rotation_z = (target_rotation_z.value_at(seed) - start).fma(eased, start);
             }
 
             let diffuse = color;
@@ -372,7 +372,7 @@ impl ExplosionAnimation {
 
         let progress = (time / duration).clamp(0.0, 1.0);
         let eased = segment.tween.ease(progress);
-        let alpha = (target_color[3] - 1.0).mul_add(eased, 1.0);
+        let alpha = (target_color[3] - 1.0).fma(eased, 1.0);
         Some(ExplosionVisualState {
             zoom: 1.0,
             diffuse: [1.0, 1.0, 1.0, alpha.clamp(0.0, 1.0)],
@@ -502,7 +502,7 @@ fn parse_explosion_animation_parts_with_clock<'a>(
         .into_iter()
         .flat_map(|(script, hit)| script.split(';').map(move |token| (token, hit)))
     {
-        let token = raw_token.trim();
+        let token = trimmed(raw_token);
         if token.is_empty() {
             continue;
         }
@@ -1054,11 +1054,7 @@ fn parse_itg_tap_explosion_actor_commands(
         (command, true),
     ];
     if sequence.iter().all(|(script, _)| {
-        !script.contains("self:")
-            && !script
-                .as_bytes()
-                .windows(11)
-                .any(|word| word.eq_ignore_ascii_case(b"playcommand"))
+        !script.contains("self:") && !contains_ignore_ascii_case(script.as_bytes(), b"playcommand")
     }) {
         return parse_explosion_animation_parts_with_clock(sequence, true);
     }
@@ -1380,7 +1376,7 @@ pub fn itg_direct_tap_explosion_layers<T>(
     out.unwrap_or_default()
 }
 
-fn for_each_direct_tap_explosion_element(
+pub(crate) fn for_each_direct_tap_explosion_element(
     base_element: &str,
     base_blank: bool,
     is_blank: &mut impl FnMut(&str) -> bool,
