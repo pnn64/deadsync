@@ -1,4 +1,5 @@
 use crate::{LaneNoteTransformCache, NotefieldComposeRequest, PreparedNotefield};
+use deadlib_math::Fma;
 use deadlib_present::actors::{Actor, TextAlign};
 use deadlib_present::dsl::TextBuilder;
 use deadsync_rules::scroll::ScrollSpeedSetting;
@@ -24,7 +25,7 @@ pub(crate) fn compose_timing_labels<S>(
     actors: &mut Vec<Actor>,
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
-    transform: LaneNoteTransformCache,
+    transform: &LaneNoteTransformCache,
 ) {
     if request.timing_labels.is_empty() {
         return;
@@ -84,12 +85,12 @@ pub(crate) fn compose_timing_labels<S>(
 
 fn timing_label_x(center_x: f32, width: f32, zoom: f32, style: TimingLabelStyle) -> f32 {
     let side = if style.left_side { -1.0 } else { 1.0 };
-    center_x + side * style.offset_x.mul_add(zoom, width * 0.5)
+    center_x + side * style.offset_x.fma(zoom, width * 0.5)
 }
 
 fn timing_label_glow_alpha(elapsed: f32) -> f32 {
     let phase = elapsed * std::f32::consts::TAU / 6.0;
-    phase.cos().mul_add(0.5, 0.5).clamp(0.0, 1.0)
+    phase.cos().fma(0.5, 0.5).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]

@@ -1,8 +1,9 @@
+use deadlib_math::Fma;
+use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
+use deadsync_core::hud_style::NotefieldHudStyle;
 use deadsync_core::input::MAX_COLS;
 use deadsync_gameplay::ScrollEffects;
 use deadsync_rules::scroll::ScrollSpeedSetting;
-use deadsync_core::hud_style::NotefieldHudStyle;
-use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
 use std::array::from_fn;
 
 use crate::transforms::sm_scale;
@@ -143,9 +144,9 @@ pub(crate) fn player_metric_y(
     normal_offset: f32,
     reverse_offset: f32,
 ) -> f32 {
-    reverse_offset.mul_add(
+    reverse_offset.fma(
         reverse,
-        normal_offset.mul_add(1.0 - reverse, center_y + offset_y),
+        normal_offset.fma(1.0 - reverse, center_y + offset_y),
     )
 }
 
@@ -297,7 +298,7 @@ impl NotefieldCameraCache {
         let reverse = if key.reverse { -1.0 } else { 1.0 };
         // PlayerNoteFieldPositioner extrapolates signed Tilt beyond +/-100%.
         let tilt = f32::from_bits(key.tilt);
-        let zoom = 0.1f32.mul_add(-tilt.abs(), 1.0);
+        let zoom = 0.1f32.fma(-tilt.abs(), 1.0);
         let y_offset = if tilt > 0.0 {
             -45.0 * tilt
         } else {
@@ -416,7 +417,7 @@ fn notefield_camera_parts_at(
     // Native SCALE does not clamp: 200% Tilt rotates the field by 60 degrees.
     let tilt_deg = (-30.0 * tilt) * reverse_mult;
     let tilt_abs = tilt.abs();
-    let tilt_scale = 0.1f32.mul_add(-tilt_abs, 1.0);
+    let tilt_scale = 0.1f32.fma(-tilt_abs, 1.0);
     let y_offset_screen = if tilt > 0.0 {
         -45.0 * tilt
     } else {
@@ -485,7 +486,7 @@ pub(crate) fn average_error_bar_mini_scale(mini: f32) -> f32 {
     if mini.to_bits() & 0x7fff_ffff == 0 {
         return 1.1;
     }
-    0.545f32.mul_add(-mini, 1.1).max(0.0)
+    0.545f32.fma(-mini, 1.1).max(0.0)
 }
 
 pub(crate) fn hud_y(
@@ -496,9 +497,9 @@ pub(crate) fn hud_y(
     reverse_level: f32,
 ) -> f32 {
     if reverse {
-        (centered_y - reverse_y).mul_add(reverse_level, reverse_y)
+        (centered_y - reverse_y).fma(reverse_level, reverse_y)
     } else {
-        (centered_y - normal_y).mul_add(reverse_level, normal_y)
+        (centered_y - normal_y).fma(reverse_level, normal_y)
     }
 }
 
@@ -508,8 +509,8 @@ pub(crate) fn zmod_layout_ys(
     reverse: bool,
     params: ZmodLayoutParams,
 ) -> ZmodLayoutYs {
-    let mut top_y = params.judgment_height.mul_add(-0.5, judgment_y);
-    let mut bottom_y = params.judgment_height.mul_add(0.5, judgment_y);
+    let mut top_y = params.judgment_height.fma(-0.5, judgment_y);
+    let mut bottom_y = params.judgment_height.fma(0.5, judgment_y);
 
     if params.has_error_bar && params.has_judgment_texture {
         if params.error_bar_up {
@@ -610,8 +611,8 @@ fn field_receptor_y(
     reverse_y: f32,
     centered_y: f32,
 ) -> f32 {
-    let reverse_y = (reverse_y - normal_y).mul_add(reverse_percent, normal_y);
-    (centered_y - reverse_y).mul_add(centered_percent, reverse_y)
+    let reverse_y = (reverse_y - normal_y).fma(reverse_percent, normal_y);
+    (centered_y - reverse_y).fma(centered_percent, reverse_y)
 }
 
 pub(crate) fn field_layout(request: FieldLayoutRequest) -> FieldLayout {
@@ -696,9 +697,9 @@ pub(crate) fn field_layout(request: FieldLayoutRequest) -> FieldLayout {
             receptor_y_centered,
         );
         let receptor_y = reverse_shift_scale.map_or(receptor_y, |scale| {
-            (receptor_y - receptor_y_centered).mul_add(scale, receptor_y_centered)
+            (receptor_y - receptor_y_centered).fma(scale, receptor_y_centered)
         });
-        request.song_lua_column_y_offsets[i].mul_add(request.field_zoom, receptor_y)
+        request.song_lua_column_y_offsets[i].fma(request.field_zoom, receptor_y)
     });
 
     let hud_reverse = column_reverse_percent[0] >= 0.999_9;
@@ -746,7 +747,7 @@ pub(crate) fn field_layout(request: FieldLayoutRequest) -> FieldLayout {
 }
 
 pub(crate) fn default_column_x(local_col: usize, num_cols: usize) -> f32 {
-    (num_cols.saturating_sub(1) as f32).mul_add(-0.5, local_col as f32) * 64.0
+    (num_cols.saturating_sub(1) as f32).fma(-0.5, local_col as f32) * 64.0
 }
 
 pub(crate) trait LaneColumnX {

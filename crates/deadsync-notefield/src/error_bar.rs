@@ -1,4 +1,6 @@
+use crate::draw_list::push_draw;
 use crate::{average_error_bar_mini_scale, smoothstep01};
+use deadlib_math::Fma;
 use deadlib_present::actors::{
     FlatDraw, FlatPreparedInline, FlatSprite, InlineText, SpriteSource, TextAlign,
 };
@@ -145,7 +147,7 @@ fn append_monochrome(draws: &mut Vec<FlatDraw>, request: &ErrorBarComposeRequest
                 append_quad(
                     draws,
                     [
-                        direction.mul_add(offset, request.position[0]),
+                        direction.fma(offset, request.position[0]),
                         request.position[1],
                     ],
                     [style.monochrome_line_width, request.max_height],
@@ -390,7 +392,7 @@ fn append_offset_indicator(draws: &mut Vec<FlatDraw>, request: &ErrorBarComposeR
     }
     let mut y = request.offset_indicator_position[1];
     if request.has_error_bar {
-        let min_separation = request.max_height.mul_add(0.5, style.offset_indicator_gap);
+        let min_separation = request.max_height.fma(0.5, style.offset_indicator_gap);
         if (y - request.position[1]).abs() < min_separation {
             y = request.position[1] + min_separation;
         }
@@ -574,24 +576,26 @@ fn append_quad(
     color: [f32; 4],
     z: i16,
 ) {
-    draws.push(FlatDraw::Sprite(FlatSprite {
-        vertex_color_encoding: Default::default(),
-        center: position,
-        world_z: 0.0,
-        size,
-        source: SpriteSource::Solid,
-        tint: color,
-        glow: [1.0, 1.0, 1.0, 0.0],
-        uv_rect: [0.0, 0.0, 1.0, 1.0],
-        flip_x: false,
-        flip_y: false,
-        fade: [0.0; 4],
-        blend: BlendMode::Alpha,
-        rot_x_deg: 0.0,
-        rot_y_deg: 0.0,
-        rot_z_deg: 0.0,
-        z,
-    }));
+    push_draw(draws, || {
+        FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
+            center: position,
+            world_z: 0.0,
+            size,
+            source: SpriteSource::Solid,
+            tint: color,
+            glow: [1.0, 1.0, 1.0, 0.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            flip_x: false,
+            flip_y: false,
+            fade: [0.0; 4],
+            blend: BlendMode::Alpha,
+            rot_x_deg: 0.0,
+            rot_y_deg: 0.0,
+            rot_z_deg: 0.0,
+            z,
+        })
+    });
 }
 
 fn append_label(
@@ -633,20 +637,22 @@ fn append_prepared_text(
     z: i16,
     shadow_len: f32,
 ) {
-    draws.push(FlatDraw::PreparedInline(FlatPreparedInline {
-        align: [0.5, 0.5],
-        offset,
-        color,
-        font,
-        text,
-        slot,
-        align_text: TextAlign::Center,
-        z,
-        scale: [zoom, zoom],
-        blend: BlendMode::Alpha,
-        shadow_len: [shadow_len, -shadow_len],
-        shadow_color: [0.0, 0.0, 0.0, 0.5],
-    }));
+    push_draw(draws, || {
+        FlatDraw::PreparedInline(FlatPreparedInline {
+            align: [0.5, 0.5],
+            offset,
+            color,
+            font,
+            text,
+            slot,
+            align_text: TextAlign::Center,
+            z,
+            scale: [zoom, zoom],
+            blend: BlendMode::Alpha,
+            shadow_len: [shadow_len, -shadow_len],
+            shadow_color: [0.0, 0.0, 0.0, 0.5],
+        })
+    });
 }
 
 const fn with_alpha(mut color: [f32; 4], alpha: f32) -> [f32; 4] {
@@ -687,7 +693,7 @@ pub(crate) fn error_bar_flash_alpha(
     if !age.is_finite() || age < 0.0 || age >= dur {
         return inactive_alpha;
     }
-    (inactive_alpha - 1.0).mul_add(age / dur, 1.0)
+    (inactive_alpha - 1.0).fma(age / dur, 1.0)
 }
 
 #[must_use]

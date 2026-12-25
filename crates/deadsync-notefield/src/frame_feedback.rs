@@ -1,5 +1,6 @@
-use crate::field_frame::PreparedLaneEffects;
 use crate::explosions::{ExplosionComposeRequest, ExplosionRotation, compose_explosion_layers};
+use crate::field_frame::PreparedLaneEffects;
+use crate::lanes::Lanes;
 use crate::{
     ColumnFeedbackRequest, ModelMeshCache, NotefieldComposeRequest, PreparedNotefield,
     ReceptorDrawRequest, ReceptorPress, compose_column_feedback, compose_receptor_draws,
@@ -37,17 +38,28 @@ const fn column_draw_col(num_cols: usize, draw_index: usize) -> usize {
 }
 
 /// Dynamic receptor state for one local notefield lane.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct NotefieldLaneFeedback<'a> {
     pub active_hold: Option<&'a ActiveHold>,
     pub receptor_bop_zoom: f32,
     pub receptor_press_visual: Option<(f32, f32)>,
-    pub hold_emitter: HoldEmitterState,
+    pub hold_emitter: &'a HoldEmitterState,
+}
+
+impl Default for NotefieldLaneFeedback<'_> {
+    fn default() -> Self {
+        Self {
+            active_hold: None,
+            receptor_bop_zoom: 0.0,
+            receptor_press_visual: None,
+            hold_emitter: &HoldEmitterState::IDLE,
+        }
+    }
 }
 
 /// Song-lifetime hold feedback state. Fixed storage, no allocations or asset
 /// work; even after a long frame, update visits at most MAX_HOLD_FLASHES slots.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct HoldEmitterState {
     pub is_roll: bool,
     showing: bool,
@@ -57,7 +69,22 @@ pub struct HoldEmitterState {
     flashes: [Option<f32>; MAX_HOLD_FLASHES],
 }
 
+impl Default for HoldEmitterState {
+    fn default() -> Self {
+        Self::IDLE
+    }
+}
+
 impl HoldEmitterState {
+    const IDLE: Self = Self {
+        is_roll: false,
+        showing: false,
+        next_emit_s: None,
+        next_child: 0,
+        last_time_s: 0.0,
+        flashes: [None; MAX_HOLD_FLASHES],
+    };
+
     pub fn update<T>(&mut self, now: f32, showing: Option<bool>, emitter: Option<&HoldEmitter<T>>) {
         let Some(emitter) = emitter.filter(|e| {
             e.count > 0
@@ -136,7 +163,7 @@ pub struct NotefieldFeedbackFrameView<'a> {
     /// Mine explosions are ordered by local lane, or absent when no asset can render them.
     pub mine_explosions: Option<&'a [Option<ActiveMineExplosion>]>,
     /// Lane feedback is ordered by local lane within the prepared player span.
-    pub lanes: [NotefieldLaneFeedback<'a>; MAX_COLS],
+    pub(crate) lanes: Lanes<NotefieldLaneFeedback<'a>>,
     pub countdown_font: &'static str,
     pub countdown_text_slot: u8,
 }
@@ -146,7 +173,7 @@ impl<'a> NotefieldFeedbackFrameView<'a> {
         game: &'a GameplayRuntimeState<P, O, C, D>,
         request: &NotefieldComposeRequest<'_, S>,
         prepared: &PreparedNotefield<'_, S>,
-        hold_emitters: &mut [HoldEmitterState; MAX_COLS],
+        hold_emitters: &'a mut [HoldEmitterState; MAX_COLS],
         countdown_font: &'static str,
         countdown_text_slot: u8,
     ) -> Self {
@@ -155,7 +182,7 @@ impl<'a> NotefieldFeedbackFrameView<'a> {
         let skins = &request.noteskin;
         let col_start = prepared.frame_plan.col_start;
         let num_cols = prepared.frame_plan.num_cols;
-        Self {
+        let mut frame = Self {
             column_cues: settings.column_cues.then(|| game.column_cues(player)),
             column_cue_cursor: settings.column_cues.then(|| game.column_cue_cursor(player)),
             crossover_cues: settings.crossover_cues.then(|| game.crossover_cues(player)),
@@ -177,41 +204,48 @@ impl<'a> NotefieldFeedbackFrameView<'a> {
                 .or(skins.base)
                 .is_some_and(|skin| skin.mine_hit_explosion.is_some())
                 .then(|| game.mine_explosions_for_columns(col_start, num_cols)),
-            lanes: std::array::from_fn(|local_col| {
-                if local_col >= num_cols {
-                    return NotefieldLaneFeedback::default();
-                }
-                let col = col_start + local_col;
-                let active_hold = game.active_hold_for_render(col);
-                let showing = active_hold
-                    .filter(|active| {
-                        request.chart.notes.get(active.note_index).is_some_and(|note| {
-                            hold_explosion_active(Some(active), prepared.current_beat, note.beat)
-                        })
-                    })
-                    .map(|active| matches!(active.note_type, NoteType::Roll));
-                let hold_emitter = &mut hold_emitters[local_col];
-                let emitter = skins.tap_explosion.and_then(|skin| {
-                    skin.hold_visuals_for_col(local_col, showing.unwrap_or(hold_emitter.is_roll))
-                        .emitter
-                        .as_ref()
-                });
-                hold_emitter.update(request.visual.elapsed_screen_s, showing, emitter);
-                let (receptor_bop_zoom, receptor_press_visual) = if settings.hide_targets {
-                    (0.0, None)
-                } else {
-                    (game.receptor_bop_zoom(col), game.receptor_glow_visual_for_col(col))
-                };
-                NotefieldLaneFeedback {
-                    active_hold,
-                    hold_emitter: *hold_emitter,
-                    receptor_bop_zoom,
-                    receptor_press_visual,
-                }
-            }),
+            lanes: Lanes::empty(),
             countdown_font,
             countdown_text_slot,
-        }
+        };
+        let mut hold_emitters = hold_emitters.iter_mut();
+        frame.lanes.fill(num_cols, |local_col| {
+            let col = col_start + local_col;
+            let active_hold = game.active_hold_for_render(col);
+            let showing = active_hold
+                .filter(|active| {
+                    request
+                        .chart
+                        .notes
+                        .get(active.note_index)
+                        .is_some_and(|note| {
+                            hold_explosion_active(Some(active), prepared.current_beat, note.beat)
+                        })
+                })
+                .map(|active| matches!(active.note_type, NoteType::Roll));
+            let hold_emitter = hold_emitters.next().expect("one emitter per lane");
+            let emitter = skins.tap_explosion.and_then(|skin| {
+                skin.hold_visuals_for_col(local_col, showing.unwrap_or(hold_emitter.is_roll))
+                    .emitter
+                    .as_ref()
+            });
+            hold_emitter.update(request.visual.elapsed_screen_s, showing, emitter);
+            let (receptor_bop_zoom, receptor_press_visual) = if settings.hide_targets {
+                (0.0, None)
+            } else {
+                (
+                    game.receptor_bop_zoom(col),
+                    game.receptor_glow_visual_for_col(col),
+                )
+            };
+            NotefieldLaneFeedback {
+                active_hold,
+                hold_emitter,
+                receptor_bop_zoom,
+                receptor_press_visual,
+            }
+        });
+        frame
     }
 }
 
@@ -236,16 +270,16 @@ pub(crate) fn compose_notefield_feedback<S, F>(
     };
     let options = &request.options;
     let settings = &request.settings;
-    let frame_plan = prepared.frame_plan;
+    let frame_plan = &prepared.frame_plan;
     let col_start = frame_plan.col_start;
     let num_cols = frame_plan.num_cols;
-    let field = prepared.field;
-    let visual = request.visual.visual;
+    let field = &prepared.field;
+    let visual = &request.visual.visual;
     let elapsed_screen = request.visual.elapsed_screen_s;
     let current_beat = prepared.current_beat;
     let field_zoom = prepared.field_zoom;
     let spacing_multiplier = request.visual.spacing_multiplier;
-    let measure_column_xs = notes.measure_column_xs;
+    let measure_column_xs = &notes.measure_column_xs;
 
     compose_column_feedback(
         hud_draws,
@@ -266,7 +300,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
             music_rate: request.chart.music_rate,
             col_start,
             num_cols,
-            column_xs: &measure_column_xs,
+            column_xs: measure_column_xs,
             column_dirs: &field.column_dirs,
             spacing_multiplier,
             field_zoom,
@@ -282,9 +316,9 @@ pub(crate) fn compose_notefield_feedback<S, F>(
 
     let receptor = notes.receptor;
     let tap_explosion = notes.tap_explosion;
-    let col_offsets = notes.unzoomed_col_offsets;
-    let invert_distances = notes.invert_distances;
-    let tornado_bounds = notes.tornado_bounds;
+    let col_offsets = &notes.unzoomed_col_offsets;
+    let invert_distances = &notes.invert_distances;
+    let tornado_bounds = &notes.tornado_bounds;
     let beat_factor = notes.beat_factor;
     let mut lane_base_zooms = [0.0; MAX_COLS];
     let mut lane_spline_zooms = [[1.0; 3]; MAX_COLS];
@@ -329,9 +363,9 @@ pub(crate) fn compose_notefield_feedback<S, F>(
         if lane_work_mask & (1 << local_col) == 0 {
             continue;
         }
-        let lane = frame.lanes[local_col];
+        let lane = &frame.lanes[local_col];
         let effects = &lane_effects[local_col];
-        let transform_cache = effects.transform;
+        let transform_cache = &effects.transform;
         lane_rotations_x[local_col] = transform_cache.confusion_rotation_x_deg;
         lane_rotations_y[local_col] = transform_cache.confusion_rotation_y_deg;
         lane_depths[local_col] = crate::transforms::note_world_z_with_field_zoom(
@@ -394,7 +428,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
                 &notes.tornado_lane_caches[..num_cols],
                 &notes.move_x_offsets[..num_cols],
                 effects.move_y,
-                notes.note_x_params,
+                &notes.note_x_params,
                 notes.tiny_spacing_scale,
                 effects.tipsy_y,
             )
@@ -664,7 +698,7 @@ fn feedback_lane_work_mask(
     hold_explosions_enabled: bool,
     tap_explosions_available: bool,
     mine_explosions_available: bool,
-    lanes: &[NotefieldLaneFeedback<'_>; MAX_COLS],
+    lanes: &[NotefieldLaneFeedback<'_>],
     tap_explosions: &[Option<ActiveTapExplosion>],
     mine_explosions: &[Option<ActiveMineExplosion>],
 ) -> u16 {
@@ -732,8 +766,11 @@ mod tests {
         frame: &NotefieldFeedbackFrameView<'_>,
         sprite_source: &impl Fn(&TestSlot) -> SpriteSource,
     ) {
-        let Some(notes) = prepared.notes.as_ref() else { return; };
-        let lanes = crate::field_frame::prepare_lane_effects(request, prepared, notes);
+        let Some(notes) = prepared.notes.as_ref() else {
+            return;
+        };
+        let mut lanes = Lanes::empty();
+        crate::field_frame::prepare_lane_effects(&mut lanes, request, prepared, notes);
         super::compose_notefield_feedback(
             draws,
             hud_draws,
@@ -1301,9 +1338,10 @@ mod tests {
             let expected_notes = expected.notes.as_ref().unwrap();
             assert_eq!(expected_notes.target_arrow_px, arrow_px);
             for _ in 0..2 {
-                let actual = scratch.prepare(request).unwrap();
+                let mut actual = None;
+                let actual = scratch.prepare(&mut actual, request).unwrap();
                 assert_eq!(actual.field, expected.field);
-                let actual_notes = actual.notes.unwrap();
+                let actual_notes = actual.notes.as_ref().unwrap();
                 assert_eq!(actual_notes.target_arrow_px, arrow_px);
                 assert_eq!(actual_notes.col_offsets, expected_notes.col_offsets);
                 assert_eq!(
@@ -2404,10 +2442,14 @@ mod tests {
             request.arrow_effect_time_s = f64::from(beat);
             request.visual.spacing_multiplier = spacing;
             request.visual.visual.tiny_cols[0] = tiny;
-            let prepared = prepare_notefield_cached(&request, Some(&mut layout)).unwrap();
+            let mut prepared = None;
+            let prepared =
+                prepare_notefield_cached(&mut prepared, &request, Some(&mut layout)).unwrap();
             let notes = prepared.notes.as_ref().unwrap();
-            let lanes = crate::field_frame::prepare_lane_effects(&request, &prepared, notes);
-            for (col, lane) in lanes.iter().enumerate().take(prepared.frame_plan.num_cols) {
+            let mut lanes = Lanes::empty();
+            crate::field_frame::prepare_lane_effects(&mut lanes, &request, prepared, notes);
+            assert_eq!(lanes.len(), prepared.frame_plan.num_cols);
+            for (col, lane) in lanes.iter().enumerate() {
                 let visual = &request.visual.visual;
                 let mut params = gameplay_visual_effect_params(visual, col);
                 params.col_x = notes.unzoomed_col_offsets[col];
@@ -2419,14 +2461,14 @@ mod tests {
                 );
                 assert_eq!(
                     lane.transform.receptor_rotation_z_deg.to_bits(),
-                    visual_confusion_rotation_deg(beat, params).to_bits()
+                    visual_confusion_rotation_deg(beat, &params).to_bits()
                 );
                 let move_z = move_col_extra(&visual.move_z_cols, col);
                 for travel in [-20.75, 0.0, 128.125] {
                     let zoom = |transform| {
                         crate::visual_arrow_effect_zoom_cached(travel, transform, 1.0).to_bits()
                     };
-                    assert_eq!(zoom(lane.transform), zoom(direct));
+                    assert_eq!(zoom(&lane.transform), zoom(&direct));
                     let depth = |move_z, transform| {
                         note_world_z_with_field_zoom(
                             travel,
@@ -2437,7 +2479,7 @@ mod tests {
                         )
                         .to_bits()
                     };
-                    assert_eq!(depth(lane.move_z, lane.transform), depth(move_z, direct));
+                    assert_eq!(depth(lane.move_z, &lane.transform), depth(move_z, &direct));
                 }
             }
         }
@@ -2596,12 +2638,13 @@ mod tests {
             mine_explosions: None,
             lanes: std::array::from_fn(|col| NotefieldLaneFeedback {
                 hold_emitter: if col == 0 {
-                    state
+                    &state
                 } else {
-                    HoldEmitterState::default()
+                    &HoldEmitterState::IDLE
                 },
                 ..Default::default()
-            }),
+            })
+            .into(),
             countdown_font: "test",
             countdown_text_slot: 0,
         };
@@ -2786,7 +2829,8 @@ mod tests {
                     ..NotefieldLaneFeedback::default()
                 },
                 _ => NotefieldLaneFeedback::default(),
-            }),
+            })
+            .into(),
             countdown_font: "test",
             countdown_text_slot: 17,
         };
@@ -2860,7 +2904,7 @@ mod tests {
                 explosions[local_col + 2].size.map(f32::to_bits),
                 mine_size.map(f32::to_bits)
             );
-            let rotation = visual_confusion_rotation_deg(prepared.current_beat, effect)
+            let rotation = visual_confusion_rotation_deg(prepared.current_beat, &effect)
                 + prepared.column_rotations_deg[local_col];
             assert_eq!(
                 explosions[local_col].rot_z_deg.to_bits(),
@@ -3174,7 +3218,7 @@ mod tests {
             let mut note = receptor.clone();
             note.rot_z_deg = crate::visual_note_rotation_z_cached(
                 beat + 2.0,
-                crate::lane_note_transform_cache(
+                &crate::lane_note_transform_cache(
                     beat,
                     gameplay_visual_effect_params(&request.visual.visual, 0),
                 ),
@@ -3274,7 +3318,7 @@ mod tests {
             column_flashes: None,
             tap_explosions: Some(&inactive_taps),
             mine_explosions: Some(&inactive_mines),
-            lanes: [NotefieldLaneFeedback::default(); MAX_COLS],
+            lanes: [NotefieldLaneFeedback::default(); MAX_COLS].into(),
             countdown_font: "test",
             countdown_text_slot: 17,
         };
@@ -3329,7 +3373,8 @@ mod tests {
                         ..NotefieldLaneFeedback::default()
                     })
                     .unwrap_or_default()
-            }),
+            })
+            .into(),
             countdown_font: "test",
             countdown_text_slot: 17,
         };
@@ -3384,7 +3429,8 @@ mod tests {
             lanes: std::array::from_fn(|lane| NotefieldLaneFeedback {
                 receptor_bop_zoom: if lane < 5 { 1.0 } else { 0.0 },
                 ..NotefieldLaneFeedback::default()
-            }),
+            })
+            .into(),
             countdown_font: "test",
             countdown_text_slot: 17,
         };
@@ -3461,7 +3507,8 @@ mod tests {
                 } else {
                     NotefieldLaneFeedback::default()
                 }
-            }),
+            })
+            .into(),
             countdown_font: "test",
             countdown_text_slot: 17,
         };
@@ -3507,7 +3554,8 @@ mod tests {
             lanes: [NotefieldLaneFeedback {
                 receptor_bop_zoom: 1.0,
                 ..NotefieldLaneFeedback::default()
-            }; MAX_COLS],
+            }; MAX_COLS]
+                .into(),
             countdown_font: "test",
             countdown_text_slot: 0,
         }
@@ -4397,7 +4445,7 @@ mod tests {
             request.visual.accel.boomerang = boomerang;
             for zoom in [-0.5, 0.5, 1.0, 1.5] {
                 let prepared = prepare_notefield(&request).expect("prepare native range");
-                let range = NoteDrawRange::new(request.geometry, request.visual, mini, zoom);
+                let range = NoteDrawRange::new(&request.geometry, &request.visual, mini, zoom);
                 let valid = expected[0] <= expected[1];
                 assert_eq!(
                     range.bounds(),
@@ -7568,7 +7616,7 @@ mod tests {
                 crate::gameplay_visual_effect_params(&request.visual.visual, 0),
             );
             let base =
-                crate::visual_arrow_effect_zoom_cached(value("travel"), cache, value("field"));
+                crate::visual_arrow_effect_zoom_cached(value("travel"), &cache, value("field"));
             let actual = prepared.spline_zoom(0, 0.0, base);
             assert!(
                 (actual - value("zoom")).abs() < 0.0001,

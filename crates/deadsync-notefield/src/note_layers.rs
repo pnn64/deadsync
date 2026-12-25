@@ -1,8 +1,8 @@
 use crate::holds::{tap_part_for_note_type, tap_replacement_head};
 use crate::noteskin_model::SlotCacheIndex;
+use deadlib_hash::FxHashMap;
 use deadsync_core::{input::MAX_COLS, note::NoteType};
 use deadsync_noteskin::{NUM_QUANTIZATIONS, NoteAnimPart, NoteskinRuntime, NoteskinSlot};
-use std::collections::HashMap;
 use std::ops::Range;
 
 const TAP_TYPES: [NoteType; 3] = [NoteType::Tap, NoteType::Lift, NoteType::Fake];
@@ -88,6 +88,8 @@ impl PreparedTapColumn {
 /// Immutable note choices and authored Model draw boundaries for a stage skin.
 pub(crate) struct NoteLayerPlan {
     columns: Box<[PreparedTapColumn]>,
+    /// Each lane's mine layers, and the same layers behind a gradient fill.
+    mines: Box<[(usize, Option<usize>)]>,
     layers: LayerBindings,
     pub(crate) has_fixed_model_notes: bool,
 }
@@ -117,12 +119,17 @@ impl NoteLayerPlan {
                 bindings.register(layers, &mut slot_index);
             }
         }
-        for layers in &skin.mine_layers {
-            bindings.register(layers, &mut slot_index);
-            if let Some(tail) = layers.get(1..) {
-                bindings.register(tail, &mut slot_index);
-            }
-        }
+        let mines = skin
+            .mine_layers
+            .iter()
+            .map(|layers| {
+                let all = bindings.register(layers, &mut slot_index);
+                let tail = layers
+                    .get(1..)
+                    .map(|tail| bindings.register(tail, &mut slot_index));
+                (all, tail)
+            })
+            .collect();
         let mut prepare = |column, recipe: Option<TapRecipe>| {
             let mut recipe = recipe?;
             recipe.binding = match recipe.asset.resolve(skin, column)? {
@@ -175,6 +182,7 @@ impl NoteLayerPlan {
             .collect();
         Self {
             columns,
+            mines,
             layers: bindings,
             has_fixed_model_notes,
         }
@@ -189,6 +197,18 @@ impl NoteLayerPlan {
     #[inline]
     pub(crate) fn bindings_for<S>(&self, slots: &[S]) -> Option<CachedLayerSlice<'_>> {
         self.layers.index(slots).map(|index| self.layers.get(index))
+    }
+
+    /// Bindings for all of a lane's mine layers, and for those after the first.
+    #[inline]
+    pub(crate) fn mine_bindings(&self, column: usize) -> [Option<CachedLayerSlice<'_>>; 2] {
+        let Some(&(all, tail)) = self.mines.get(column) else {
+            return [None; 2];
+        };
+        [
+            Some(self.layers.get(all)),
+            tail.map(|tail| self.layers.get(tail)),
+        ]
     }
 }
 
@@ -347,7 +367,7 @@ struct LayerBinding {
 
 #[derive(Default)]
 struct LayerBindings {
-    by_slice: HashMap<(usize, usize), usize>,
+    by_slice: FxHashMap<(usize, usize), usize>,
     slices: Vec<LayerBinding>,
     slots: Vec<Option<SlotCacheIndex>>,
     ends: Vec<usize>,
@@ -358,8 +378,9 @@ impl LayerBindings {
         &mut self,
         slots: &[S],
         slot_index: &mut impl FnMut(&S) -> Option<SlotCacheIndex>,
-    ) {
-        self.by_slice
+    ) -> usize {
+        *self
+            .by_slice
             .entry((slots.as_ptr() as usize, slots.len()))
             .or_insert_with(|| {
                 let slot_start = self.slots.len();
@@ -383,7 +404,7 @@ impl LayerBindings {
                     groups: group_start..self.ends.len(),
                 });
                 index
-            });
+            })
     }
 
     #[inline]

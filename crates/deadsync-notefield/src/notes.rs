@@ -1,4 +1,5 @@
 use crate::compose::NotefieldChartView;
+use crate::draw_list::push_draw;
 use crate::holds::song_time_ns_delta_seconds;
 use crate::measure_lines::{beat_scroll_travel, edit_beat_scroll_travel};
 use crate::transforms::{
@@ -9,9 +10,10 @@ use crate::note_animation::NoteFrameClock;
 use crate::note_layers::{CachedLayerSlice, model_layer_group_end};
 use crate::noteskin_model::SlotCacheIndex;
 use crate::{
-    ModelMeshCache, itg_actor_glow_alpha, model_tint, noteskin_model_flat_draw_cached,
+    ModelMeshCache, itg_actor_glow_alpha, model_tint, push_cached_model_draw,
     song_lua_note_model_draw,
 };
+use deadlib_math::Fma;
 use deadlib_present::actors::{FlatDraw, FlatSprite, SpriteSource};
 use deadlib_render_core::BlendMode;
 use deadsync_core::input::MAX_COLS;
@@ -74,11 +76,11 @@ pub(crate) struct MineLayerRequest<'a, S> {
 }
 
 #[inline(always)]
-fn flat_sprite<S, F>(slot: &S, request: &NoteLayerRequest<'_, S>, sprite_source: &F) -> FlatDraw
-where
-    S: NoteskinSlot,
-    F: Fn(&S) -> SpriteSource,
-{
+fn flat_sprite<S: NoteskinSlot>(
+    slot: &S,
+    request: &NoteLayerRequest<'_, S>,
+    source: SpriteSource,
+) -> FlatDraw {
     let [scale_x, scale_y, _] = request.spline_zoom;
     let size = [request.size[0] * scale_x, request.size[1] * scale_y];
     FlatDraw::Sprite(FlatSprite {
@@ -86,7 +88,7 @@ where
         center: request.sprite_center,
         world_z: request.world_z,
         size: size.map(f32::abs),
-        source: sprite_source(slot),
+        source,
         tint: request.tint,
         glow: [1.0, 1.0, 1.0, 0.0],
         uv_rect: request.uv,
@@ -106,20 +108,21 @@ where
 pub(crate) fn compose_flat_note_layer<S, F>(
     draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
-    request: NoteLayerRequest<'_, S>,
+    mut request: NoteLayerRequest<'_, S>,
     sprite_source: &F,
 ) where
     S: NoteskinSlot,
     F: Fn(&S) -> SpriteSource,
 {
-    let mut draw = request.draw;
-    for (zoom, spline) in draw.zoom.iter_mut().zip(request.spline_zoom) {
+    // Only the diffuse mesh reads the draw's zoom, so it can be scaled in place.
+    for (zoom, spline) in request.draw.zoom.iter_mut().zip(request.spline_zoom) {
         *zoom *= spline;
     }
-    if !request.prefer_sprite
-        && let Some(mut mesh) = noteskin_model_flat_draw_cached(
+    if request.prefer_sprite
+        || !push_cached_model_draw(
+            draws,
             request.slot,
-            draw,
+            request.draw,
             request.model_center,
             request.size,
             request.uv,
@@ -127,15 +130,14 @@ pub(crate) fn compose_flat_note_layer<S, F>(
             request.tint,
             request.blend,
             request.z,
+            request.world_z,
             model_cache,
             request.slot_index,
             request.slot_pose_is_unmodified && request.spline_zoom == [1.0; 3],
         )
     {
-        mesh.world_z = request.world_z;
-        draws.push(FlatDraw::TexturedMesh(mesh));
-    } else {
-        draws.push(flat_sprite(request.slot, &request, sprite_source));
+        let source = sprite_source(request.slot);
+        push_draw(draws, || flat_sprite(request.slot, &request, source));
     }
 
     let glow_alpha = itg_actor_glow_alpha(request.glow_alpha);
@@ -152,13 +154,13 @@ pub(crate) fn compose_flat_note_layer<S, F>(
         let mut mesh = mesh.clone();
         mesh.tint = model_tint([1.0, 1.0, 1.0, 0.0], request.draw);
         mesh.glow = glow;
-        draws.push(FlatDraw::TexturedMesh(mesh));
+        push_draw(draws, || FlatDraw::TexturedMesh(mesh));
     } else if let Some(FlatDraw::Sprite(sprite)) = draws.last() {
         let mut sprite = sprite.clone();
         sprite.tint = [1.0, 1.0, 1.0, 0.0];
         sprite.glow = glow;
         sprite.blend = glow_blend;
-        draws.push(FlatDraw::Sprite(sprite));
+        push_draw(draws, || FlatDraw::Sprite(sprite));
     } else {
         unreachable!("note layer always emits a mesh or sprite above");
     }
@@ -844,7 +846,7 @@ impl ScrollTravel<'_> {
         direction: f32,
         raw_travel: f32,
     ) -> f32 {
-        direction.mul_add(self.adjusted(raw_travel), receptor_y) + self.lane_offset(local_col)
+        direction.fma(self.adjusted(raw_travel), receptor_y) + self.lane_offset(local_col)
     }
 
     #[must_use]
@@ -1195,7 +1197,7 @@ fn random_speed_seed_from_lane_seed(lane_seed: u32, note_row: i32) -> u32 {
 #[inline(always)]
 fn random_speed_mult_from_lane_seed(lane_seed: u32, note_row: i32, amount: f32) -> f32 {
     let seed = random_speed_seed_from_lane_seed(lane_seed, note_row);
-    (seed as f32 / 4_294_967_296.0).mul_add(amount, 1.0)
+    (seed as f32 / 4_294_967_296.0).fma(amount, 1.0)
 }
 
 pub(crate) fn note_itg_row(note: &Note) -> i32 {
@@ -1436,7 +1438,7 @@ fn find_last_displayed_beat_inner(
         search_distance *= 0.5;
         if stop_at_row_precision {
             let rounding_guard = f32::EPSILON * last.abs() * 32.0;
-            let remaining = search_distance.mul_add(2.0, rounding_guard);
+            let remaining = search_distance.fma(2.0, rounding_guard);
             let low_row = beat_to_note_row((last - remaining).min(cap));
             let high_row = beat_to_note_row((last + remaining).min(cap));
             if low_row == high_row {

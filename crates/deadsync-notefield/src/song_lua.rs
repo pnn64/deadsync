@@ -1,5 +1,6 @@
-use deadsync_noteskin::ModelDrawState;
+use deadlib_math::Fma;
 use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3};
+use deadsync_noteskin::ModelDrawState;
 
 #[inline(always)]
 #[must_use]
@@ -174,8 +175,8 @@ pub fn song_lua_player_transform_matrix(request: SongLuaPlayerTransformRequest) 
         return None;
     }
 
-    let pivot_x = 0.5f32.mul_add(-screen_width, playfield_center_x);
-    let pivot_y = 0.5f32.mul_add(screen_height, -screen_center_y);
+    let pivot_x = 0.5f32.fma(-screen_width, playfield_center_x);
+    let pivot_y = 0.5f32.fma(screen_height, -screen_center_y);
     // RageMatrixRotationXYZ is Rx(-X) * Ry(-Y) * Rz(+Z) for column vectors
     // in native screen coordinates. Conjugating by the Y flip into DeadSync
     // world space gives Rx(+X) * Ry(-Y) * Rz(-Z), preserving rotation depth.

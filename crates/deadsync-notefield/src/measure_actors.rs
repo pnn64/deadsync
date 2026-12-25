@@ -1,3 +1,5 @@
+use crate::draw_list::push_draw;
+use deadlib_math::Fma;
 use deadlib_present::actors::{
     Actor, FlatDraw, FlatPreparedU32, FlatSprite, InlineU32Text, SpriteSource, TextAlign,
     TextContent,
@@ -63,20 +65,22 @@ pub(crate) fn append_edit_measure_number(
     if let Ok(value) = u32::try_from(measure)
         && let Some(slot) = slots.take()
     {
-        draws.push(FlatDraw::PreparedU32(FlatPreparedU32 {
-            align: [1.0, 0.5],
-            offset: [x, y],
-            color: [1.0; 4],
-            font,
-            text: InlineU32Text::new(value),
-            slot,
-            align_text: TextAlign::Right,
-            z: z_measure_lines.saturating_add(1),
-            scale: [zoom; 2],
-            blend: BlendMode::Alpha,
-            shadow_len: [2.0, -2.0],
-            shadow_color: [0.0, 0.0, 0.0, 0.5],
-        }));
+        push_draw(draws, || {
+            FlatDraw::PreparedU32(FlatPreparedU32 {
+                align: [1.0, 0.5],
+                offset: [x, y],
+                color: [1.0; 4],
+                font,
+                text: InlineU32Text::new(value),
+                slot,
+                align_text: TextAlign::Right,
+                z: z_measure_lines.saturating_add(1),
+                scale: [zoom; 2],
+                blend: BlendMode::Alpha,
+                shadow_len: [2.0, -2.0],
+                shadow_color: [0.0, 0.0, 0.0, 0.5],
+            })
+        });
         return;
     }
 
@@ -229,8 +233,8 @@ fn append_dashed_edit_bar(
 ) {
     let dash = dash.max(1.0);
     let step = (dash + gap).max(dash + 1.0);
-    let left = width.mul_add(-0.5, x_center);
-    let right = width.mul_add(0.5, x_center);
+    let left = width.fma(-0.5, x_center);
+    let right = width.fma(0.5, x_center);
     let mut x = left;
     while x < right {
         let seg_w = dash.min(right - x);
@@ -254,25 +258,27 @@ fn append_measure_quad(
     diffuse: [f32; 4],
     z: i16,
 ) {
-    draws.push(FlatDraw::Sprite(FlatSprite {
-        vertex_color_encoding: Default::default(),
-        center: [
-            (0.5 - align[0]).mul_add(size[0], xy[0]),
-            (0.5 - align[1]).mul_add(size[1], xy[1]),
-        ],
-        world_z: 0.0,
-        size,
-        source: SpriteSource::Solid,
-        tint: diffuse,
-        glow: [1.0, 1.0, 1.0, 0.0],
-        uv_rect: [0.0, 0.0, 1.0, 1.0],
-        flip_x: false,
-        flip_y: false,
-        fade: [0.0; 4],
-        blend: BlendMode::Alpha,
-        rot_x_deg: 0.0,
-        rot_y_deg: 0.0,
-        rot_z_deg: 0.0,
-        z,
-    }));
+    push_draw(draws, || {
+        FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
+            center: [
+                (0.5 - align[0]).fma(size[0], xy[0]),
+                (0.5 - align[1]).fma(size[1], xy[1]),
+            ],
+            world_z: 0.0,
+            size,
+            source: SpriteSource::Solid,
+            tint: diffuse,
+            glow: [1.0, 1.0, 1.0, 0.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            flip_x: false,
+            flip_y: false,
+            fade: [0.0; 4],
+            blend: BlendMode::Alpha,
+            rot_x_deg: 0.0,
+            rot_y_deg: 0.0,
+            rot_z_deg: 0.0,
+            z,
+        })
+    });
 }

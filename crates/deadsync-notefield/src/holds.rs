@@ -1,3 +1,4 @@
+use crate::draw_list::push_draw;
 use crate::feedback::{hold_glow_color, itg_actor_glow_alpha};
 use crate::note_animation::{NoteAnimationSamples, NoteFrameClock};
 use crate::style::*;
@@ -5,6 +6,8 @@ use crate::transforms::{
     NoteAlphaParams, NoteAppearanceCache, appearance_needs_rows, appearance_note_alpha_glow_cached,
     visual_note_rotation_y,
 };
+use deadlib_math::Fma;
+use deadlib_math::Mat4 as Matrix4;
 use deadlib_present::actors::{
     FlatDraw, FlatMeshVertices, FlatSprite, FlatTexturedMesh, SpriteSource,
 };
@@ -13,7 +16,6 @@ use deadsync_core::song_time::SongTimeNs;
 use deadsync_core::{input::MAX_COLS, note::NoteType};
 use deadsync_gameplay::let_go_head_beat as gameplay_let_go_head_beat;
 use deadsync_noteskin::{HoldVisuals, NoteAnimPart, NoteskinSlot};
-use deadlib_math::Mat4 as Matrix4;
 use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HoldAnimParts {
@@ -131,7 +133,7 @@ pub(crate) struct HoldBodyCapRequest<'a, S> {
     /// Converts sampled screen travel to native travel before field zoom.
     pub fade_travel_scale: f32,
     pub appearance: NoteAlphaParams,
-    pub appearance_cache: NoteAppearanceCache,
+    pub appearance_cache: &'a NoteAppearanceCache,
     pub use_legacy_sprites: bool,
     /// Legacy sprite bodies with constant position, no twist, and full alpha.
     pub static_body_position: Option<StaticHoldBodyPosition>,
@@ -147,7 +149,7 @@ pub(crate) struct HoldBodyCapRequest<'a, S> {
 impl<S> Copy for HoldBodyCapRequest<'_, S> {}
 
 impl<S> HoldBodyCapRequest<'_, S> {
-    fn path_rotation(&self, sample: HoldPathSample) -> f32 {
+    fn path_rotation(&self, sample: &HoldPathSample) -> f32 {
         sample.rotation_y_deg.unwrap_or_else(|| {
             self.rotation_y_deg + visual_note_rotation_y(sample.adjusted_travel, self.twirl)
         })
@@ -415,7 +417,7 @@ pub(crate) fn hold_entry_plan<T>(request: HoldEntryPlanRequest<'_, T>) -> HoldEn
 
     let let_go_gray = request.let_go_gray.clamp(0.0, 1.0);
     let life = request.life.clamp(0.0, 1.0);
-    let color_scale = (1.0 - let_go_gray).mul_add(life, let_go_gray);
+    let color_scale = (1.0 - let_go_gray).fma(life, let_go_gray);
     let mut parts = hold_parts_for_note_type(request.note_type);
     let mut top_cap_phase = request.top_cap_phase;
     let mut bottom_cap_phase = request.bottom_cap_phase;
@@ -526,19 +528,19 @@ pub(crate) fn compose_hold_body_caps<S, F, P>(
     )
 }
 
-fn hold_alpha_glow<S>(request: &HoldBodyCapRequest<'_, S>, sample: HoldPathSample) -> (f32, f32) {
+fn hold_alpha_glow<S>(request: &HoldBodyCapRequest<'_, S>, sample: &HoldPathSample) -> (f32, f32) {
     let y_offset = sample.adjusted_travel * request.fade_travel_scale;
     let (alpha, glow) = appearance_note_alpha_glow_cached(
         y_offset + request.lane_offset,
         y_offset,
-        &request.appearance_cache,
+        request.appearance_cache,
     );
     (alpha, itg_actor_glow_alpha(glow))
 }
 
 #[inline(always)]
 fn hold_endpoint_alpha_glow(
-    sample: HoldPathSample,
+    sample: &HoldPathSample,
     cached_appearance: Option<(f32, f32)>,
     lane_offset: f32,
     fade_travel_scale: f32,
@@ -609,13 +611,13 @@ fn compose_hold_sprite<S, F>(
     };
     if glow_visible {
         if diffuse_visible {
-            draws.push(FlatDraw::Sprite(sprite.clone()));
+            push_draw(draws, || FlatDraw::Sprite(sprite.clone()));
         }
         sprite.tint = [1.0, 1.0, 1.0, 0.0];
         sprite.glow = [1.0, 1.0, 1.0, pass.glow];
         sprite.z = pass.glow_z;
     }
-    draws.push(FlatDraw::Sprite(sprite));
+    push_draw(draws, || FlatDraw::Sprite(sprite));
 }
 
 fn compose_hold_body<S, F, P>(
@@ -780,8 +782,8 @@ fn body_segment_v(
 ) -> (f32, f32) {
     let v_range = v_bottom - v_top;
     let base_floor = phase.floor();
-    let mut v0 = v_range.mul_add((phase - base_floor).clamp(0.0, 1.0), v_top);
-    let mut v1 = v_range.mul_add((next_phase - base_floor).clamp(0.0, 1.0), v_top);
+    let mut v0 = v_range.fma((phase - base_floor).clamp(0.0, 1.0), v_top);
+    let mut v1 = v_range.fma((next_phase - base_floor).clamp(0.0, 1.0), v_top);
     let portion = (segment_size / segment_height).clamp(0.0, 1.0);
     let body_reaches_tail = (natural_bottom - body_bottom).max(0.0) <= segment_height + 1.0;
     let is_last_visible =
@@ -791,9 +793,9 @@ fn body_segment_v(
     if !anchor_to_top && body_reaches_tail && is_last_visible {
         v1 = v_bottom;
         v0 = if v_range >= 0.0 {
-            v_range.abs().mul_add(-portion, v_bottom)
+            v_range.abs().fma(-portion, v_bottom)
         } else {
-            v_range.abs().mul_add(portion, v_bottom)
+            v_range.abs().fma(portion, v_bottom)
         };
     }
     (v0, v1)
@@ -829,8 +831,8 @@ where
         let Some(next_phase) = next_body_phase(phase, phase_end) else {
             break;
         };
-        let y_start = (phase - phase_offset).mul_add(segment_height, request.y_head);
-        let y_end = (next_phase - phase_offset).mul_add(segment_height, request.y_head);
+        let y_start = (phase - phase_offset).fma(segment_height, request.y_head);
+        let y_end = (next_phase - phase_offset).fma(segment_height, request.y_head);
         let segment_top = y_start.max(body_top);
         let segment_bottom = y_end.min(body_bottom);
         if segment_bottom - segment_top <= f32::EPSILON {
@@ -864,11 +866,11 @@ where
                 )
             } else {
                 let sample = sample_path(center_y);
-                let (alpha, glow) = hold_alpha_glow(request, sample);
+                let (alpha, glow) = hold_alpha_glow(request, &sample);
                 (
                     sample.center_x,
                     sample.world_z,
-                    request.path_rotation(sample),
+                    request.path_rotation(&sample),
                     alpha,
                     glow,
                 )
@@ -999,39 +1001,47 @@ where
     if let Some(start) = pooled_pair {
         let (diffuse, glow) = mesh_scratch.bodies.shared_nonempty_pair(start);
         if let Some(diffuse) = diffuse {
-            draws.push(hold_reusable_strip_draw(
-                slot.texture_key_shared(),
-                diffuse,
-                BlendMode::Alpha,
-                request.depth_test,
-                request.body_z,
-            ));
+            push_draw(draws, || {
+                hold_reusable_strip_draw(
+                    slot.texture_key_shared(),
+                    diffuse,
+                    BlendMode::Alpha,
+                    request.depth_test,
+                    request.body_z,
+                )
+            });
         }
         if let Some(glow) = glow {
-            draws.push(hold_reusable_strip_glow_draw(
-                slot.texture_key_shared(),
-                glow,
-                request.depth_test,
-                request.glow_z,
-            ));
+            push_draw(draws, || {
+                hold_reusable_strip_glow_draw(
+                    slot.texture_key_shared(),
+                    glow,
+                    request.depth_test,
+                    request.glow_z,
+                )
+            });
         }
     } else {
         if !owned_diffuse.is_empty() {
-            draws.push(hold_strip_draw(
-                slot.texture_key_shared(),
-                Arc::from(owned_diffuse),
-                BlendMode::Alpha,
-                request.depth_test,
-                request.body_z,
-            ));
+            push_draw(draws, || {
+                hold_strip_draw(
+                    slot.texture_key_shared(),
+                    Arc::from(owned_diffuse),
+                    BlendMode::Alpha,
+                    request.depth_test,
+                    request.body_z,
+                )
+            });
         }
         if !owned_glow.is_empty() {
-            draws.push(hold_strip_glow_draw(
-                slot.texture_key_shared(),
-                Arc::from(owned_glow),
-                request.depth_test,
-                request.glow_z,
-            ));
+            push_draw(draws, || {
+                hold_strip_glow_draw(
+                    slot.texture_key_shared(),
+                    Arc::from(owned_glow),
+                    request.depth_test,
+                    request.glow_z,
+                )
+            });
         }
     }
     rendered
@@ -1072,8 +1082,8 @@ where
         let Some(next_phase) = next_body_phase(phase, phase_end) else {
             break;
         };
-        let y_start = (phase - phase_offset).mul_add(segment_height, request.y_head);
-        let y_end = (next_phase - phase_offset).mul_add(segment_height, request.y_head);
+        let y_start = (phase - phase_offset).fma(segment_height, request.y_head);
+        let y_end = (next_phase - phase_offset).fma(segment_height, request.y_head);
         let segment_top = y_start.max(body_top);
         let segment_bottom = y_end.min(body_bottom);
         if segment_bottom - segment_top <= f32::EPSILON {
@@ -1109,7 +1119,7 @@ where
                 hold_segment_slice_v(slice_bottom, segment_top, inverse_segment_size, v0, v1);
             let center_y = f32::midpoint(slice_top, slice_bottom);
             let center = sample_path(center_y);
-            let (alpha, glow) = hold_alpha_glow(request, center);
+            let (alpha, glow) = hold_alpha_glow(request, &center);
             if alpha <= f32::EPSILON && glow <= f32::EPSILON {
                 prev_row = None;
                 slice_top = slice_bottom;
@@ -1117,9 +1127,13 @@ where
                 continue;
             }
 
-            let cached_top =
-                previous_endpoint.filter(|endpoint| endpoint.y.to_bits() == slice_top.to_bits());
-            let top = hold_path_endpoint_sample(slice_top, cached_top, sample_path);
+            let mut sampled_top = None;
+            let (top, cached_top_appearance) = hold_path_endpoint_sample(
+                slice_top,
+                previous_endpoint.as_ref(),
+                &mut sampled_top,
+                sample_path,
+            );
             let bottom = sample_path(slice_bottom);
             rendered.top = Some(rendered.top.map_or(slice_top, |v| v.min(slice_top)));
             rendered.bottom = Some(
@@ -1131,17 +1145,12 @@ where
             if use_mesh {
                 let top_appearance = hold_endpoint_alpha_glow(
                     top,
-                    cached_top.and_then(|endpoint| endpoint.appearance),
+                    cached_top_appearance,
                     request.lane_offset,
                     request.fade_travel_scale,
-                    &request.appearance_cache,
+                    request.appearance_cache,
                 );
-                let bottom_appearance = hold_alpha_glow(request, bottom);
-                previous_endpoint = Some(HoldPathEndpoint {
-                    y: slice_bottom,
-                    sample: bottom,
-                    appearance: Some(bottom_appearance),
-                });
+                let bottom_appearance = hold_alpha_glow(request, &bottom);
                 append_hold_body_mesh_slice(
                     request,
                     u0,
@@ -1149,7 +1158,7 @@ where
                     slice_v0,
                     slice_v1,
                     top,
-                    bottom,
+                    &bottom,
                     top_appearance,
                     bottom_appearance,
                     slice_top,
@@ -1159,14 +1168,19 @@ where
                     diffuse_vertices,
                     glow_vertices,
                 );
+                previous_endpoint = Some(HoldPathEndpoint {
+                    y: slice_bottom,
+                    sample: bottom,
+                    appearance: Some(bottom_appearance),
+                });
             } else {
+                let (center_xy, slice_height) =
+                    hold_segment_bounds([top.center_x, slice_top], [bottom.center_x, slice_bottom]);
                 previous_endpoint = Some(HoldPathEndpoint {
                     y: slice_bottom,
                     sample: bottom,
                     appearance: None,
                 });
-                let (center_xy, slice_height) =
-                    hold_segment_bounds([top.center_x, slice_top], [bottom.center_x, slice_bottom]);
                 if slice_height <= f32::EPSILON {
                     slice_top = slice_bottom;
                     slice_v0 = slice_v1;
@@ -1182,7 +1196,7 @@ where
                             slice_height,
                         ],
                         uv: [u0, slice_v0, u1, slice_v1],
-                        rotation_y_deg: request.path_rotation(center),
+                        rotation_y_deg: request.path_rotation(&center),
                         rotation_z_deg: 0.0,
                         diffuse: request.diffuse,
                         alpha,
@@ -1204,18 +1218,25 @@ where
     rendered
 }
 
+/// Borrow the previous endpoint when it is this one, or sample the path.
+///
+/// The endpoint was just stored field by field. Copying it out with wider loads
+/// would wait for all of those stores.
 #[inline(always)]
-fn hold_path_endpoint_sample<P>(
+fn hold_path_endpoint_sample<'a, P>(
     y: f32,
-    previous: Option<HoldPathEndpoint>,
+    previous: Option<&'a HoldPathEndpoint>,
+    sampled: &'a mut Option<HoldPathSample>,
     sample_path: &P,
-) -> HoldPathSample
+) -> (&'a HoldPathSample, Option<(f32, f32)>)
 where
     P: Fn(f32) -> HoldPathSample,
 {
     match previous {
-        Some(endpoint) if endpoint.y.to_bits() == y.to_bits() => endpoint.sample,
-        _ => sample_path(y),
+        Some(endpoint) if endpoint.y.to_bits() == y.to_bits() => {
+            (&endpoint.sample, endpoint.appearance)
+        }
+        _ => (sampled.insert(sample_path(y)), None),
     }
 }
 
@@ -1228,7 +1249,7 @@ fn hold_segment_slice_v(
     v1: f32,
 ) -> f32 {
     let t = ((y - segment_top) * inverse_segment_size).clamp(0.0, 1.0);
-    (v1 - v0).mul_add(t, v0)
+    (v1 - v0).fma(t, v0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1238,8 +1259,8 @@ fn append_hold_body_mesh_slice<S: NoteskinSlot>(
     u1: f32,
     v0: f32,
     v1: f32,
-    top: HoldPathSample,
-    bottom: HoldPathSample,
+    top: &HoldPathSample,
+    bottom: &HoldPathSample,
     top_appearance: (f32, f32),
     bottom_appearance: (f32, f32),
     top_y: f32,
@@ -1255,22 +1276,12 @@ fn append_hold_body_mesh_slice<S: NoteskinSlot>(
     let (top_alpha, top_glow) = top_appearance;
     let (bottom_alpha, bottom_glow) = bottom_appearance;
     let top_row_positions = prev_row.unwrap_or_else(|| {
-        let row = hold_path_row(
+        hold_row_positions(
             top,
             top_y,
             top.arrow_px * width_ratio * 0.5,
             request.path_rotation(top),
-            u0,
-            u1,
-            v0,
-            [
-                request.diffuse[0],
-                request.diffuse[1],
-                request.diffuse[2],
-                request.diffuse[3] * top_alpha,
-            ],
-        );
-        [row[0].pos, row[1].pos]
+        )
     });
     let top_row = hold_strip_row_from_positions(
         top_row_positions[0],
@@ -1286,13 +1297,19 @@ fn append_hold_body_mesh_slice<S: NoteskinSlot>(
         ],
     );
     if rendered.head_row.is_none() {
-        rendered.head_row = Some([top_row[0].pos, top_row[1].pos]);
+        rendered.head_row = Some(top_row_positions);
     }
-    let bottom_row = hold_path_row(
+    // The vertices store positions in pieces that are slow to read back, so the
+    // next slice gets the values they were built from.
+    let bottom_row_positions = hold_row_positions(
         bottom,
         bottom_y,
         bottom.arrow_px * width_ratio * 0.5,
         request.path_rotation(bottom),
+    );
+    let bottom_row = hold_strip_row_from_positions(
+        bottom_row_positions[0],
+        bottom_row_positions[1],
         u0,
         u1,
         v1,
@@ -1308,16 +1325,16 @@ fn append_hold_body_mesh_slice<S: NoteskinSlot>(
     }
     if top_glow > f32::EPSILON || bottom_glow > f32::EPSILON {
         let top_glow_row = hold_strip_row_from_positions(
-            top_row[0].pos,
-            top_row[1].pos,
+            top_row_positions[0],
+            top_row_positions[1],
             u0,
             u1,
             v0,
             hold_glow_color(top_glow),
         );
         let bottom_glow_row = hold_strip_row_from_positions(
-            bottom_row[0].pos,
-            bottom_row[1].pos,
+            bottom_row_positions[0],
+            bottom_row_positions[1],
             u0,
             u1,
             v1,
@@ -1325,8 +1342,8 @@ fn append_hold_body_mesh_slice<S: NoteskinSlot>(
         );
         glow_vertices.extend_from_slice(&hold_strip_quad(top_glow_row, bottom_glow_row));
     }
-    rendered.tail_row = Some([bottom_row[0].pos, bottom_row[1].pos]);
-    *prev_row = Some([bottom_row[0].pos, bottom_row[1].pos]);
+    rendered.tail_row = Some(bottom_row_positions);
+    *prev_row = Some(bottom_row_positions);
 }
 
 fn compose_top_cap<S, F, P>(
@@ -1378,7 +1395,7 @@ fn compose_top_cap<S, F, P>(
     }
     let center_y = f32::midpoint(cap_top, cap_bottom);
     let center = sample_path(center_y);
-    let (alpha, glow) = hold_alpha_glow(request, center);
+    let (alpha, glow) = hold_alpha_glow(request, &center);
     if request.use_legacy_sprites
         && request.twirl == 0.0
         && alpha <= f32::EPSILON
@@ -1399,7 +1416,7 @@ fn compose_top_cap<S, F, P>(
     );
     let [u0, mut v0, u1, mut v1] = uv;
     if let Some(trim) = uv_trim {
-        v1 = (v1 - v0).mul_add(trim, v1);
+        v1 = (v1 - v0).fma(trim, v1);
     }
     let span = v1 - v0;
     let start = v0;
@@ -1410,13 +1427,13 @@ fn compose_top_cap<S, F, P>(
     let bottom = sample_path(cap_bottom);
     let use_mesh = (request.twirl != 0.0 || !request.use_legacy_sprites) && !is_model;
     if use_mesh {
-        let (top_alpha, top_glow) = hold_alpha_glow(request, top);
-        let (bottom_alpha, bottom_glow) = hold_alpha_glow(request, bottom);
+        let (top_alpha, top_glow) = hold_alpha_glow(request, &top);
+        let (bottom_alpha, bottom_glow) = hold_alpha_glow(request, &bottom);
         let top_row = hold_path_row(
-            top,
+            &top,
             cap_top,
             scale_hold_part(slot.source_size(), top.arrow_px)[0] * 0.5,
-            request.path_rotation(top),
+            request.path_rotation(&top),
             u0,
             u1,
             v0,
@@ -1451,10 +1468,10 @@ fn compose_top_cap<S, F, P>(
             )
         } else {
             hold_path_row(
-                bottom,
+                &bottom,
                 cap_bottom,
                 scale_hold_part(slot.source_size(), bottom.arrow_px)[0] * 0.5,
-                request.path_rotation(bottom),
+                request.path_rotation(&bottom),
                 u0,
                 u1,
                 v1,
@@ -1495,7 +1512,7 @@ fn compose_top_cap<S, F, P>(
                 center: center_xy,
                 size: [cap_width, draw_height],
                 uv: [u0, v0, u1, v1],
-                rotation_y_deg: request.path_rotation(center),
+                rotation_y_deg: request.path_rotation(&center),
                 rotation_z_deg: 0.0,
                 diffuse: request.diffuse,
                 alpha,
@@ -1567,13 +1584,13 @@ fn compose_cap_mesh<S, P>(
                 (bottom_row, bottom_alpha, bottom_glow)
             } else {
                 let sample = sample_path(next_y);
-                let (alpha, glow) = hold_alpha_glow(request, sample);
-                let v = (v1 - v0).mul_add((next_y - top_y) / (bottom_y - top_y), v0);
+                let (alpha, glow) = hold_alpha_glow(request, &sample);
+                let v = (v1 - v0).fma((next_y - top_y) / (bottom_y - top_y), v0);
                 let row = hold_path_row(
-                    sample,
+                    &sample,
                     next_y,
                     scale_hold_part(slot.source_size(), sample.arrow_px)[0] * 0.5,
-                    request.path_rotation(sample),
+                    request.path_rotation(&sample),
                     u0,
                     u1,
                     v,
@@ -1609,21 +1626,25 @@ fn compose_cap_mesh<S, P>(
     if let Some((start, ())) = mesh_scratch.caps.with_pair(fill) {
         let (diffuse, glow) = mesh_scratch.caps.shared_nonempty_pair(start);
         if let Some(diffuse) = diffuse {
-            draws.push(hold_reusable_strip_draw(
-                slot.texture_key_shared(),
-                diffuse,
-                BlendMode::Alpha,
-                request.depth_test,
-                request.cap_z,
-            ));
+            push_draw(draws, || {
+                hold_reusable_strip_draw(
+                    slot.texture_key_shared(),
+                    diffuse,
+                    BlendMode::Alpha,
+                    request.depth_test,
+                    request.cap_z,
+                )
+            });
         }
         if let Some(glow) = glow {
-            draws.push(hold_reusable_strip_glow_draw(
-                slot.texture_key_shared(),
-                glow,
-                request.depth_test,
-                request.glow_z,
-            ));
+            push_draw(draws, || {
+                hold_reusable_strip_glow_draw(
+                    slot.texture_key_shared(),
+                    glow,
+                    request.depth_test,
+                    request.glow_z,
+                )
+            });
         }
         return;
     }
@@ -1632,21 +1653,25 @@ fn compose_cap_mesh<S, P>(
     let mut glow = Vec::new();
     fill(&mut diffuse, &mut glow);
     if !diffuse.is_empty() {
-        draws.push(hold_strip_draw(
-            slot.texture_key_shared(),
-            Arc::from(diffuse),
-            BlendMode::Alpha,
-            request.depth_test,
-            request.cap_z,
-        ));
+        push_draw(draws, || {
+            hold_strip_draw(
+                slot.texture_key_shared(),
+                Arc::from(diffuse),
+                BlendMode::Alpha,
+                request.depth_test,
+                request.cap_z,
+            )
+        });
     }
     if !glow.is_empty() {
-        draws.push(hold_strip_glow_draw(
-            slot.texture_key_shared(),
-            Arc::from(glow),
-            request.depth_test,
-            request.glow_z,
-        ));
+        push_draw(draws, || {
+            hold_strip_glow_draw(
+                slot.texture_key_shared(),
+                Arc::from(glow),
+                request.depth_test,
+                request.glow_z,
+            )
+        });
     }
 }
 
@@ -1697,7 +1722,7 @@ fn compose_bottom_cap<S, F, P>(
 
     let center_y = f32::midpoint(draw_top, draw_bottom);
     let center = sample_path(center_y);
-    let (alpha, glow) = hold_alpha_glow(request, center);
+    let (alpha, glow) = hold_alpha_glow(request, &center);
     if request.use_legacy_sprites
         && request.twirl == 0.0
         && alpha <= f32::EPSILON
@@ -1734,8 +1759,8 @@ fn compose_bottom_cap<S, F, P>(
     let bottom = sample_path(draw_bottom);
     let use_mesh = (request.twirl != 0.0 || !request.use_legacy_sprites) && !is_model;
     if use_mesh {
-        let (top_alpha, top_glow) = hold_alpha_glow(request, top);
-        let (bottom_alpha, bottom_glow) = hold_alpha_glow(request, bottom);
+        let (top_alpha, top_glow) = hold_alpha_glow(request, &top);
+        let (bottom_alpha, bottom_glow) = hold_alpha_glow(request, &bottom);
         let top_row = if let Some(body_tail_row) = rendered.tail_row
             && top.spline_step == 0.0
             && request
@@ -1757,10 +1782,10 @@ fn compose_bottom_cap<S, F, P>(
             )
         } else {
             hold_path_row(
-                top,
+                &top,
                 draw_top,
                 scale_hold_part(slot.source_size(), top.arrow_px)[0] * 0.5,
-                request.path_rotation(top),
+                request.path_rotation(&top),
                 u0,
                 u1,
                 v0,
@@ -1773,10 +1798,10 @@ fn compose_bottom_cap<S, F, P>(
             )
         };
         let bottom_row = hold_path_row(
-            bottom,
+            &bottom,
             draw_bottom,
             scale_hold_part(slot.source_size(), bottom.arrow_px)[0] * 0.5,
-            request.path_rotation(bottom),
+            request.path_rotation(&bottom),
             u0,
             u1,
             v1,
@@ -1816,7 +1841,7 @@ fn compose_bottom_cap<S, F, P>(
                 center: center_xy,
                 size: [cap_width, cap_draw_height],
                 uv: [u0, v0, u1, v1],
-                rotation_y_deg: request.path_rotation(center),
+                rotation_y_deg: request.path_rotation(&center),
                 rotation_z_deg: 0.0,
                 diffuse: request.diffuse,
                 alpha,
@@ -1890,8 +1915,8 @@ pub fn offset_center(
 ) -> [f32; 2] {
     let [s, c] = local_offset_rot_sin_cos;
     [
-        local_offset[1].mul_add(-s, local_offset[0].mul_add(c, center[0])),
-        local_offset[1].mul_add(c, local_offset[0].mul_add(s, center[1])),
+        local_offset[1].fma(-s, local_offset[0].fma(c, center[0])),
+        local_offset[1].fma(c, local_offset[0].fma(s, center[1])),
     ]
 }
 
@@ -2012,7 +2037,7 @@ fn hold_spline_axes(
 }
 
 fn hold_path_row(
-    sample: HoldPathSample,
+    sample: &HoldPathSample,
     y: f32,
     half_width: f32,
     rotation_y_deg: f32,
@@ -2021,14 +2046,36 @@ fn hold_path_row(
     v: f32,
     color: [f32; 4],
 ) -> [TexturedMeshVertex; 2] {
-    let mut center = [
+    let [left, right] = hold_row_positions(sample, y, half_width, rotation_y_deg);
+    hold_strip_row_from_positions(left, right, u0, u1, v, color)
+}
+
+/// Left and right positions of a row across the path.
+#[inline(always)]
+fn hold_row_positions(
+    sample: &HoldPathSample,
+    y: f32,
+    half_width: f32,
+    rotation_y_deg: f32,
+) -> [[f32; 3]; 2] {
+    let center = [
         sample.center_x + sample.position_offset[0],
         y + sample.position_offset[1],
         sample.world_z + sample.position_offset[2],
     ];
     if !sample.spline_absolute && sample.spline_derivative == [0.0; 3] && sample.cap_step == 0.0 {
-        return hold_strip_row_3d(center, half_width, rotation_y_deg, u0, u1, v, color);
+        return strip_row_positions(center, half_width, rotation_y_deg);
     }
+    spline_row_positions(sample, center, half_width, rotation_y_deg)
+}
+
+#[inline(never)]
+fn spline_row_positions(
+    sample: &HoldPathSample,
+    mut center: [f32; 3],
+    half_width: f32,
+    rotation_y_deg: f32,
+) -> [[f32; 3]; 2] {
     let (forward, left) = hold_spline_axes(
         sample.spline_derivative,
         sample.spline_absolute,
@@ -2038,16 +2085,13 @@ fn hold_path_row(
     for axis in 0..3 {
         center[axis] += forward[axis] * sample.cap_step;
     }
-    hold_strip_row_from_positions(
+    [
         std::array::from_fn(|axis| center[axis] + left[axis] * half_width),
         std::array::from_fn(|axis| center[axis] - left[axis] * half_width),
-        u0,
-        u1,
-        v,
-        color,
-    )
+    ]
 }
 
+#[cfg(test)]
 pub(crate) fn hold_strip_row_3d(
     center: [f32; 3],
     half_width: f32,
@@ -2057,6 +2101,12 @@ pub(crate) fn hold_strip_row_3d(
     v: f32,
     color: [f32; 4],
 ) -> [TexturedMeshVertex; 2] {
+    let [left, right] = strip_row_positions(center, half_width, rotation_y_deg);
+    hold_strip_row_from_positions(left, right, u0, u1, v, color)
+}
+
+#[inline(always)]
+fn strip_row_positions(center: [f32; 3], half_width: f32, rotation_y_deg: f32) -> [[f32; 3]; 2] {
     // NoteDisplay keeps ArrowEffects strips horizontal. Only a position
     // spline's derivative can tilt the cross-section, not Drunk/Tornado.
     // NoteDisplay twists the cross-section around +Y by -GetRotationY.
@@ -2067,14 +2117,10 @@ pub(crate) fn hold_strip_row_3d(
     };
     let x = half_width * cosine;
     let z = half_width * sine;
-    hold_strip_row_from_positions(
+    [
         [center[0] - x, center[1], center[2] - z],
         [center[0] + x, center[1], center[2] + z],
-        u0,
-        u1,
-        v,
-        color,
-    )
+    ]
 }
 
 pub(crate) const fn hold_strip_row_from_positions(
@@ -2318,9 +2364,9 @@ pub(crate) fn bottom_cap_uv_window(
     }
     let t = (visible / full).clamp(0.0, 1.0);
     if reverse {
-        Some((v0, (v1 - v0).mul_add(t, v0)))
+        Some((v0, (v1 - v0).fma(t, v0)))
     } else {
-        Some(((v1 - v0).mul_add(-t, v1), v1))
+        Some(((v1 - v0).fma(-t, v1), v1))
     }
 }
 
@@ -2347,6 +2393,17 @@ mod tests {
     use super::*;
     use deadsync_noteskin::{ModelDrawState, ModelMesh, ModelVertex, SpriteDefinition};
     use std::cell::Cell;
+
+    /// Requests borrow the cache from the frame. Fixtures outlive their setup.
+    fn appearance_cache(
+        elapsed: f32,
+        mini: f32,
+        params: NoteAlphaParams,
+    ) -> &'static NoteAppearanceCache {
+        Box::leak(Box::new(crate::note_appearance_cache(
+            elapsed, mini, params,
+        )))
+    }
 
     struct TestSlot {
         def: SpriteDefinition,
@@ -2480,7 +2537,7 @@ mod tests {
             lane_offset: 0.0,
             fade_travel_scale: 1.0,
             appearance,
-            appearance_cache: crate::transforms::note_appearance_cache(9.0, 0.0, appearance),
+            appearance_cache: appearance_cache(9.0, 0.0, appearance),
             use_legacy_sprites: true,
             static_body_position: None,
             rotation_y_deg: 0.0,
@@ -2599,10 +2656,10 @@ mod tests {
                 rotation_y_deg: None,
                 ..Default::default()
             };
-            let row = hold_path_row(sample, 200.0, 32.0, angle, 0.0, 1.0, 0.5, [1.0; 4]);
+            let row = hold_path_row(&sample, 200.0, 32.0, angle, 0.0, 1.0, 0.5, [1.0; 4]);
             let center = [112.0, 254.0, 3.05];
             let cap = hold_path_row(
-                HoldPathSample {
+                &HoldPathSample {
                     cap_step: 1.5,
                     ..sample
                 },
@@ -2720,7 +2777,7 @@ mod tests {
                 assert!((forward.iter().map(|x| x * x).sum::<f32>().sqrt() - 1.0).abs() < 0.0001);
                 for (index, vertices) in vertices.chunks_exact(3).enumerate() {
                     let row = hold_path_row(
-                        HoldPathSample {
+                        &HoldPathSample {
                             center_x: center[0],
                             world_z: center[2],
                             position_offset: [0.0, center[1], 0.0],
@@ -2773,8 +2830,14 @@ mod tests {
                 };
                 for cap_step in [0.0, zoom] {
                     let row = hold_path_row(
-                        HoldPathSample { cap_step, ..sample },
-                        100.0, 32.0 * zoom, 0.0, 0.0, 1.0, 0.5, [1.0; 4],
+                        &HoldPathSample { cap_step, ..sample },
+                        100.0,
+                        32.0 * zoom,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0.5,
+                        [1.0; 4],
                     );
                     for axis in 0..3 {
                         let center = [32.0, 100.0, 10.0][axis] + forward[axis] * cap_step;
@@ -2801,8 +2864,7 @@ mod tests {
                     request.body_flipped = flipped;
                     request.use_legacy_sprites = !mesh;
                     request.appearance = NoteAlphaParams::default();
-                    request.appearance_cache =
-                        crate::transforms::note_appearance_cache(9.0, 0.0, request.appearance);
+                    request.appearance_cache = appearance_cache(9.0, 0.0, request.appearance);
                     let mut draws = Vec::new();
                     compose_hold_body_caps(
                         &mut draws,
@@ -2865,7 +2927,7 @@ mod tests {
         let appearance = NoteAlphaParams::default();
         let mut request = body_cap_request(Some(&body), Some(&top), Some(&bottom));
         request.appearance = appearance;
-        request.appearance_cache = crate::transforms::note_appearance_cache(9.0, 0.0, appearance);
+        request.appearance_cache = appearance_cache(9.0, 0.0, appearance);
         request.y_tail = 300.25;
         request.draw_span = Some((106.25, 299.0));
         request.draw_bounds = [94.0, 306.5];
@@ -3082,8 +3144,7 @@ mod tests {
                         stealth_type,
                         ..Default::default()
                     };
-                    request.appearance_cache =
-                        crate::note_appearance_cache(0.0, 0.0, request.appearance);
+                    request.appearance_cache = appearance_cache(0.0, 0.0, request.appearance);
                     let sample = |y: f32| HoldPathSample {
                         position_offset: [0.0; 3],
                         spline_derivative: [0.0; 3],
@@ -3142,8 +3203,7 @@ mod tests {
                         stealth_past_receptors: past,
                         ..NoteAlphaParams::default()
                     };
-                    request.appearance_cache =
-                        crate::note_appearance_cache(0.0, 0.0, request.appearance);
+                    request.appearance_cache = appearance_cache(0.0, 0.0, request.appearance);
                     let mut draws = Vec::new();
                     compose_hold_body_caps(
                         &mut draws,
@@ -3289,7 +3349,7 @@ mod tests {
         request.y_tail = 64.0;
         request.draw_span = Some((32.0, 64.0));
         request.appearance.stealth = 1.0;
-        request.appearance_cache = crate::note_appearance_cache(0.0, 0.0, request.appearance);
+        request.appearance_cache = appearance_cache(0.0, 0.0, request.appearance);
         let mut scratch = HoldMeshScratch::with_columns(1);
         let mut draws = Vec::new();
         compose_hold_body_caps(
@@ -3337,14 +3397,15 @@ mod tests {
         let previous = HoldPathEndpoint {
             y: previous_y,
             sample: previous,
-            appearance: None,
+            appearance: Some((0.25, 0.5)),
         };
-        let reused = hold_path_endpoint_sample(previous_y, Some(previous), &counted);
-        assert_eq!(reused, sample(previous_y));
+        let mut sampled = None;
+        let reused = hold_path_endpoint_sample(previous_y, Some(&previous), &mut sampled, &counted);
+        assert_eq!(reused, (&sample(previous_y), Some((0.25, 0.5))));
         assert_eq!(calls.get(), 0);
 
-        let sampled = hold_path_endpoint_sample(52.0, Some(previous), &counted);
-        assert_eq!(sampled, sample(52.0));
+        let fresh = hold_path_endpoint_sample(52.0, Some(&previous), &mut sampled, &counted);
+        assert_eq!(fresh, (&sample(52.0), None));
         assert_eq!(calls.get(), 1);
     }
 
@@ -3363,14 +3424,14 @@ mod tests {
             world_z: 4.0,
             arrow_px: 63.0,
         };
-        let direct = hold_alpha_glow(&request, sample);
+        let direct = hold_alpha_glow(&request, &sample);
         assert_eq!(
             hold_endpoint_alpha_glow(
-                sample,
+                &sample,
                 None,
                 request.lane_offset,
                 request.fade_travel_scale,
-                &request.appearance_cache
+                request.appearance_cache
             ),
             direct
         );
@@ -3383,11 +3444,11 @@ mod tests {
         };
         assert_eq!(
             hold_endpoint_alpha_glow(
-                sample,
+                &sample,
                 endpoint.appearance,
                 request.lane_offset,
                 request.fade_travel_scale,
-                &request.appearance_cache,
+                request.appearance_cache,
             ),
             cached
         );
@@ -3489,7 +3550,7 @@ mod tests {
                 let z_cache = crate::lane_note_transform_cache(0.0, z_params);
                 let mut request = body_cap_request(Some(&body), Some(&top), Some(&bottom));
                 request.use_legacy_sprites = false;
-                request.depth_test = crate::visual_hold_body_needs_z_buffer(z_params);
+                request.depth_test = crate::visual_hold_body_needs_z_buffer(&z_params);
                 request.lane_reverse = reverse;
                 let sample = |y: f32| {
                     let travel = if reverse { -y } else { y };
@@ -3510,7 +3571,7 @@ mod tests {
                             &[0.0],
                             &[crate::TornadoBounds::default()],
                             &[],
-                            crate::NoteXParams {
+                            &crate::NoteXParams {
                                 parabola_x: x_amount,
                                 ..crate::NoteXParams::default()
                             },
@@ -3519,7 +3580,7 @@ mod tests {
                         world_z: crate::note_world_z_cached(
                             travel,
                             crate::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                            z_cache,
+                            &z_cache,
                         ),
                         arrow_px: 64.0,
                     }
@@ -3584,7 +3645,7 @@ mod tests {
                     2,
                     y - 100.0,
                     65.5,
-                    crate::NoteXParams {
+                    &crate::NoteXParams {
                         screen_height: 480.0,
                         drunk: -2.0,
                         ..crate::NoteXParams::default()
@@ -4099,8 +4160,7 @@ mod tests {
                     request.top_anchor_reverse = true;
                     request.use_legacy_sprites = legacy;
                     request.appearance = NoteAlphaParams::default();
-                    request.appearance_cache =
-                        crate::transforms::note_appearance_cache(9.0, 0.0, request.appearance);
+                    request.appearance_cache = appearance_cache(9.0, 0.0, request.appearance);
                     let mut draws = Vec::new();
                     compose_hold_body_caps(
                         &mut draws,
@@ -4179,8 +4239,7 @@ mod tests {
                 request.body_flipped = true;
                 request.top_anchor_reverse = true;
                 request.appearance = NoteAlphaParams::default();
-                request.appearance_cache =
-                    crate::transforms::note_appearance_cache(9.0, 0.0, request.appearance);
+                request.appearance_cache = appearance_cache(9.0, 0.0, request.appearance);
                 let mut draws = Vec::new();
                 compose_hold_body_caps(
                     &mut draws,
@@ -4333,8 +4392,7 @@ mod tests {
                         hidden: 1.0,
                         ..Default::default()
                     };
-                    request.appearance_cache =
-                        crate::transforms::note_appearance_cache(9.0, 0.0, request.appearance);
+                    request.appearance_cache = appearance_cache(9.0, 0.0, request.appearance);
                 }
                 _ => unreachable!(),
             }
@@ -4457,7 +4515,7 @@ mod tests {
             ..NoteAlphaParams::default()
         };
         request.appearance = appearance;
-        request.appearance_cache = crate::transforms::note_appearance_cache(9.0, 0.0, appearance);
+        request.appearance_cache = appearance_cache(9.0, 0.0, appearance);
         let mut actors = Vec::new();
         let mut mesh_scratch = HoldMeshScratch::with_columns(1);
         mesh_scratch.begin_frame();

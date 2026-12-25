@@ -1,4 +1,5 @@
 use crate::style::*;
+use deadlib_math::Fma;
 use deadsync_gameplay::VisualEffects;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TornadoBounds {
@@ -145,6 +146,10 @@ pub(crate) struct LaneNoteTransformCache {
     song_beat: f32,
     dizzy: f32,
     dizzy_holds: bool,
+    /// No effect moves notes along Z, so every depth offset is zero.
+    static_depth: bool,
+    /// Only Tornado Z and Bumpy can move notes along Z.
+    common_depth: bool,
 }
 
 /// Lane coefficients that depend on layout and mod values, with no beat input.
@@ -180,20 +185,9 @@ impl LaneTransformGeometry {
 }
 
 impl LaneNoteTransformCache {
-    pub(crate) fn depth_is_static(&self) -> bool {
-        self.tan_bumpy[0] == 0.0
-            && self.drunk_z.amount == 0.0
-            && self.tan_drunk_z.amount == 0.0
-            && self.bumpy_amplitude == 0.0
-            && self.parabola_z == 0.0
-            && self.attenuate_z == 0.0
-            && self.beat_z == 0.0
-            && self.bounce_z == 0.0
-            && self.digital_z == 0.0
-            && self.tornado_z == 0.0
-            && self.sawtooth_z == 0.0
-            && self.square_z == 0.0
-            && self.zigzag_z == 0.0
+    #[inline(always)]
+    pub(crate) const fn depth_is_static(&self) -> bool {
+        self.static_depth
     }
 
     pub(crate) fn static_zoom(&self) -> Option<f32> {
@@ -400,7 +394,7 @@ impl NoteXParams {
         }
     }
 
-    pub(crate) fn has_static_offsets(self) -> bool {
+    pub(crate) fn has_static_offsets(&self) -> bool {
         !((self.sawtooth.is_finite() && self.sawtooth != 0.0)
             || signed_effect_active(self.tornado)
             || (self.bounce.is_finite() && self.bounce != 0.0)
@@ -423,14 +417,14 @@ pub(crate) fn sm_scale(v: f32, in0: f32, in1: f32, out0: f32, out1: f32) -> f32 
     if denom.abs() < 1e-6 {
         return out1;
     }
-    ((v - in0) / denom).mul_add(out1 - out0, out0)
+    ((v - in0) / denom).fma(out1 - out0, out0)
 }
 
 pub(crate) fn quantize_step(v: f32, step: f32) -> f32 {
     if !v.is_finite() || !step.is_finite() || step == 0.0 {
         0.0
     } else {
-        (step.mul_add(0.5, v) / step).trunc() * step
+        (step.fma(0.5, v) / step).trunc() * step
     }
 }
 
@@ -601,7 +595,7 @@ pub(crate) fn note_depth_frame_cache(
         elapsed,
         screen_height,
         offset,
-        divisor: mod_divisor(period.mul_add(BUMPY_Z_ANGLE_DIVISOR, BUMPY_Z_ANGLE_DIVISOR)),
+        divisor: mod_divisor(period.fma(BUMPY_Z_ANGLE_DIVISOR, BUMPY_Z_ANGLE_DIVISOR)),
     }
 }
 pub(crate) fn apply_accel_y_with_peak_cached(
@@ -630,13 +624,13 @@ pub(crate) fn apply_accel_y_with_peak_cached(
         }
         AccelYPath::ExpandOnly => return (raw_y * cache.expand_scale, true),
         AccelYPath::WaveOnly => {
-            let y = (accel.wave * WAVE_MOD_MAGNITUDE)
-                .mul_add((raw_y / cache.wave_divisor).sin(), raw_y);
+            let y =
+                (accel.wave * WAVE_MOD_MAGNITUDE).fma((raw_y / cache.wave_divisor).sin(), raw_y);
             return (y, true);
         }
         AccelYPath::BoomerangOnly => {
             let before_peak = raw_y < screen_height * 0.75;
-            let y = 1.5f32.mul_add(raw_y, -raw_y * raw_y / screen_height);
+            let y = 1.5f32.fma(raw_y, -raw_y * raw_y / screen_height);
             return (y, before_peak);
         }
         AccelYPath::BoostBoomerangOnly => {
@@ -645,7 +639,7 @@ pub(crate) fn apply_accel_y_with_peak_cached(
                 (accel.boost * (boosted - raw_y)).clamp(BOOST_MOD_MIN_CLAMP, BOOST_MOD_MAX_CLAMP);
             let y = raw_y + boost_adjust;
             let before_peak = y < screen_height * 0.75;
-            let y = 1.5f32.mul_add(y, -y * y / screen_height);
+            let y = 1.5f32.fma(y, -y * y / screen_height);
             return (y, before_peak);
         }
         AccelYPath::BrakeBoomerangOnly => {
@@ -655,14 +649,14 @@ pub(crate) fn apply_accel_y_with_peak_cached(
                 (accel.brake * (braked - raw_y)).clamp(BRAKE_MOD_MIN_CLAMP, BRAKE_MOD_MAX_CLAMP);
             let y = raw_y + brake_adjust;
             let before_peak = y < screen_height * 0.75;
-            let y = 1.5f32.mul_add(y, -y * y / screen_height);
+            let y = 1.5f32.fma(y, -y * y / screen_height);
             return (y, before_peak);
         }
         AccelYPath::WaveBoomerangOnly => {
-            let y = (accel.wave * WAVE_MOD_MAGNITUDE)
-                .mul_add((raw_y / cache.wave_divisor).sin(), raw_y);
+            let y =
+                (accel.wave * WAVE_MOD_MAGNITUDE).fma((raw_y / cache.wave_divisor).sin(), raw_y);
             let before_peak = y < screen_height * 0.75;
-            let y = 1.5f32.mul_add(y, -y * y / screen_height);
+            let y = 1.5f32.fma(y, -y * y / screen_height);
             return (y, before_peak);
         }
         AccelYPath::BoostExpandOnly => {
@@ -682,7 +676,7 @@ pub(crate) fn apply_accel_y_with_peak_cached(
         }
         AccelYPath::BoomerangExpandOnly => {
             let before_peak = raw_y < screen_height * 0.75;
-            let y = 1.5f32.mul_add(raw_y, -raw_y * raw_y / screen_height) * cache.expand_scale;
+            let y = 1.5f32.fma(raw_y, -raw_y * raw_y / screen_height) * cache.expand_scale;
             return (y, before_peak);
         }
         AccelYPath::BoostBoomerangExpandOnly => {
@@ -691,7 +685,7 @@ pub(crate) fn apply_accel_y_with_peak_cached(
                 (accel.boost * (boosted - raw_y)).clamp(BOOST_MOD_MIN_CLAMP, BOOST_MOD_MAX_CLAMP);
             let y = raw_y + boost_adjust;
             let before_peak = y < screen_height * 0.75;
-            let y = 1.5f32.mul_add(y, -y * y / screen_height) * cache.expand_scale;
+            let y = 1.5f32.fma(y, -y * y / screen_height) * cache.expand_scale;
             return (y, before_peak);
         }
         AccelYPath::BrakeBoomerangExpandOnly => {
@@ -701,7 +695,7 @@ pub(crate) fn apply_accel_y_with_peak_cached(
                 (accel.brake * (braked - raw_y)).clamp(BRAKE_MOD_MIN_CLAMP, BRAKE_MOD_MAX_CLAMP);
             let y = raw_y + brake_adjust;
             let before_peak = y < screen_height * 0.75;
-            let y = 1.5f32.mul_add(y, -y * y / screen_height) * cache.expand_scale;
+            let y = 1.5f32.fma(y, -y * y / screen_height) * cache.expand_scale;
             return (y, before_peak);
         }
         AccelYPath::General => {}
@@ -741,7 +735,7 @@ fn apply_accel_y_general(
     if accel.boomerang != 0.0 {
         let peak_at_y = screen_height * 0.75;
         before_boomerang_peak = y < peak_at_y;
-        y = 1.5f32.mul_add(y, -y * y / screen_height);
+        y = 1.5f32.fma(y, -y * y / screen_height);
     }
     if accel.expand != 0.0 {
         y *= cache.expand_scale;
@@ -832,7 +826,7 @@ pub(crate) fn note_world_z_with_field_zoom(
     field_zoom: f32,
     move_z: f32,
     frame_cache: NoteDepthFrameCache,
-    lane_cache: LaneNoteTransformCache,
+    lane_cache: &LaneNoteTransformCache,
 ) -> f32 {
     if field_zoom == 0.0 {
         // Uniform zero zoom collapses depth too; no phase can be recovered
@@ -845,8 +839,11 @@ pub(crate) fn note_world_z_with_field_zoom(
 pub(crate) fn note_world_z_cached(
     y: f32,
     frame_cache: NoteDepthFrameCache,
-    lane_cache: LaneNoteTransformCache,
+    lane_cache: &LaneNoteTransformCache,
 ) -> f32 {
+    if lane_cache.static_depth {
+        return 0.0;
+    }
     // Keep native GetZPos addition order. Tiny affects X and zoom, never Z.
     let mut z = 0.0;
     if lane_cache.tornado_z != 0.0 {
@@ -858,8 +855,11 @@ pub(crate) fn note_world_z_cached(
         z += (adjusted - lane_cache.col_x) * lane_cache.tornado_z;
     }
     if lane_cache.bumpy_amplitude != 0.0 {
-        let angle = 100.0f32.mul_add(frame_cache.offset, y) / frame_cache.divisor;
+        let angle = 100.0f32.fma(frame_cache.offset, y) / frame_cache.divisor;
         z += lane_cache.bumpy_amplitude * angle.sin();
+    }
+    if lane_cache.common_depth {
+        return z;
     }
     z += bumpy_wave_offset(y, lane_cache.tan_bumpy, true, lane_cache.cosecant);
     z += triangle_wave_offset(
@@ -967,7 +967,7 @@ pub(crate) fn visual_note_rotation_y(y_offset: f32, twirl: f32) -> f32 {
     }
 }
 
-pub(crate) fn visual_hold_body_needs_z_buffer(params: VisualEffectParams) -> bool {
+pub(crate) fn visual_hold_body_needs_z_buffer(params: &VisualEffectParams) -> bool {
     signed_effect_active(params.bumpy)
         || (params.twirl.is_finite() && params.twirl != 0.0)
         || (params.parabola_z.is_finite() && params.parabola_z != 0.0)
@@ -1005,16 +1005,16 @@ pub(crate) fn visual_tiny_zoom(params: VisualEffectParams) -> f32 {
     tiny_zoom(params.tiny)
 }
 
-pub(crate) fn visual_pulse_active(params: VisualEffectParams) -> bool {
+pub(crate) fn visual_pulse_active(params: &VisualEffectParams) -> bool {
     signed_effect_active(params.pulse_inner) || signed_effect_active(params.pulse_outer)
 }
 
-pub(crate) fn visual_pulse_inner_zoom(params: VisualEffectParams) -> f32 {
+pub(crate) fn visual_pulse_inner_zoom(params: &VisualEffectParams) -> f32 {
     if !visual_pulse_active(params) {
         return 1.0;
     }
     let inner = if params.pulse_inner.is_finite() {
-        params.pulse_inner.mul_add(0.5, 1.0)
+        params.pulse_inner.fma(0.5, 1.0)
     } else {
         1.0
     };
@@ -1027,7 +1027,7 @@ pub(crate) fn visual_pulse_inner_zoom(params: VisualEffectParams) -> f32 {
 
 #[cfg(test)]
 pub(crate) fn visual_pulse_zoom_for_y(y: f32, params: VisualEffectParams) -> f32 {
-    if !visual_pulse_active(params) {
+    if !visual_pulse_active(&params) {
         return 1.0;
     }
     let outer = if params.pulse_outer.is_finite() {
@@ -1048,7 +1048,7 @@ pub(crate) fn visual_pulse_zoom_for_y(y: f32, params: VisualEffectParams) -> f32
     let divisor = mod_divisor(0.4 * ARROW_EFFECT_PIXEL_SIZE * (1.0 + period));
     (100.0f32.mul_add(offset, y) / divisor)
         .sin()
-        .mul_add(outer * 0.5, visual_pulse_inner_zoom(params))
+        .mul_add(outer * 0.5, visual_pulse_inner_zoom(&params))
 }
 
 #[cfg(test)]
@@ -1067,16 +1067,21 @@ pub(crate) fn lane_note_transform_cache(
         params.col_x,
         params.tornado_z_bounds,
     );
-    lane_note_transform_with_geometry(song_beat, params, geometry)
+    lane_note_transform_with_geometry(song_beat, &params, geometry)
 }
 
 pub(crate) fn lane_note_transform_with_geometry(
     song_beat: f32,
-    params: VisualEffectParams,
+    params: &VisualEffectParams,
     geometry: LaneTransformGeometry,
 ) -> LaneNoteTransformCache {
     let bumpy_amplitude = if signed_effect_active(params.bumpy) {
         params.bumpy * BUMPY_Z_MAGNITUDE
+    } else {
+        0.0
+    };
+    let parabola_z = if params.parabola_z.is_finite() {
+        params.parabola_z
     } else {
         0.0
     };
@@ -1096,6 +1101,17 @@ pub(crate) fn lane_note_transform_with_geometry(
     } else {
         0.0
     };
+    let common_depth = params.tan_bumpy == 0.0
+        && params.drunk_z == 0.0
+        && params.tan_drunk_z == 0.0
+        && parabola_z == 0.0
+        && params.attenuate_z == 0.0
+        && params.beat_z == 0.0
+        && params.bounce_z == 0.0
+        && params.digital_z == 0.0
+        && params.sawtooth_z == 0.0
+        && params.square_z == 0.0
+        && params.zigzag_z == 0.0;
     let identity_rotation = params.rotate_z == 0.0
         && params.confusion == 0.0
         && params.confusion_offset == 0.0
@@ -1129,11 +1145,7 @@ pub(crate) fn lane_note_transform_with_geometry(
             period: params.tan_drunk_z_period,
         },
         bumpy_amplitude,
-        parabola_z: if params.parabola_z.is_finite() {
-            params.parabola_z
-        } else {
-            0.0
-        },
+        parabola_z,
         square_z: params.square_z,
         attenuate_z: params.attenuate_z,
         col_x: params.col_x,
@@ -1190,12 +1202,14 @@ pub(crate) fn lane_note_transform_with_geometry(
         song_beat,
         dizzy: params.dizzy,
         dizzy_holds: params.dizzy_holds,
+        static_depth: common_depth && bumpy_amplitude == 0.0 && params.tornado_z == 0.0,
+        common_depth,
     }
 }
 
 pub(crate) fn visual_arrow_effect_zoom_cached(
     y: f32,
-    cache: LaneNoteTransformCache,
+    cache: &LaneNoteTransformCache,
     field_zoom: f32,
 ) -> f32 {
     // Native GetZoom starts with field zoom, then Pulse, ShrinkMult,
@@ -1221,7 +1235,7 @@ pub(crate) fn visual_arrow_effect_zoom_cached(
     zoom * cache.tiny_zoom
 }
 
-pub(crate) fn visual_confusion_rotation_deg(song_beat: f32, params: VisualEffectParams) -> f32 {
+pub(crate) fn visual_confusion_rotation_deg(song_beat: f32, params: &VisualEffectParams) -> f32 {
     // ArrowEffects uses +offset and -beat*confusion in screen coordinates.
     // Flat draws rotate in Y-up world coordinates, so negate the native angle.
     let spin = wrap_rotation_radians(song_beat * params.confusion);
@@ -1231,7 +1245,7 @@ pub(crate) fn visual_confusion_rotation_deg(song_beat: f32, params: VisualEffect
 pub(crate) fn visual_dizzy_rotation_deg(
     note_beat: f32,
     song_beat: f32,
-    params: VisualEffectParams,
+    params: &VisualEffectParams,
 ) -> f32 {
     ((note_beat - song_beat) * params.dizzy) % std::f32::consts::TAU
         * (-180.0 / std::f32::consts::PI)
@@ -1245,7 +1259,7 @@ fn wrap_rotation_radians(radians: f32) -> f32 {
         radians % std::f32::consts::TAU
     }
 }
-pub(crate) fn visual_note_rotation_z_cached(note_beat: f32, cache: LaneNoteTransformCache) -> f32 {
+pub(crate) fn visual_note_rotation_z_cached(note_beat: f32, cache: &LaneNoteTransformCache) -> f32 {
     if cache.identity_rotation {
         return 0.0;
     }
@@ -1261,7 +1275,7 @@ pub(crate) fn visual_note_rotation_z_cached(note_beat: f32, cache: LaneNoteTrans
 
 pub(crate) fn visual_hold_head_rotation_z_cached(
     note_beat: f32,
-    cache: LaneNoteTransformCache,
+    cache: &LaneNoteTransformCache,
 ) -> f32 {
     if cache.dizzy_holds {
         visual_note_rotation_z_cached(note_beat, cache)
@@ -1272,36 +1286,13 @@ pub(crate) fn visual_hold_head_rotation_z_cached(
     }
 }
 
-pub(crate) fn visual_effect_params_for_col(
-    mut params: VisualEffectParams,
-    col: usize,
-    tiny: &[f32],
-    confusion_offset: &[f32],
-    confusion_x_offset: &[f32],
-    confusion_y_offset: &[f32],
-    bumpy: &[f32],
-) -> VisualEffectParams {
-    params.tiny = lane_tiny_amount(params.tiny, tiny, col);
-    if let Some(v) = confusion_offset.get(col).copied().filter(|v| v.is_finite()) {
-        params.confusion_offset += v;
+/// Add a lane's own amount to the amount shared by the field.
+#[inline]
+pub(crate) fn lane_amount(mut shared: f32, lanes: &[f32], col: usize) -> f32 {
+    if let Some(v) = lanes.get(col).copied().filter(|v| v.is_finite()) {
+        shared += v;
     }
-    if let Some(v) = confusion_x_offset.get(col).copied().filter(|v| v.is_finite()) {
-        params.confusion_x_offset += v;
-    }
-    if let Some(v) = confusion_y_offset.get(col).copied().filter(|v| v.is_finite()) {
-        params.confusion_y_offset += v;
-    }
-    if let Some(v) = bumpy.get(col).copied().filter(|v| v.is_finite()) {
-        params.bumpy += v;
-    }
-    params
-}
-
-pub(crate) fn lane_tiny_amount(mut tiny: f32, column_tiny: &[f32], col: usize) -> f32 {
-    if let Some(v) = column_tiny.get(col).copied().filter(|v| v.is_finite()) {
-        tiny += v;
-    }
-    tiny
+    shared
 }
 
 #[cfg(test)]
@@ -1309,23 +1300,36 @@ pub(crate) fn gameplay_visual_effect_params(
     visual: &VisualEffects,
     local_col: usize,
 ) -> VisualEffectParams {
-    gameplay_lane_effect_params(gameplay_visual_effect_base(visual), visual, local_col)
+    let mut params = gameplay_visual_effect_base(visual);
+    select_effect_lane(&mut params, visual, local_col);
+    params
 }
 
-pub(crate) fn gameplay_lane_effect_params(
-    base: VisualEffectParams,
+/// Point `params` at one lane. Only these fields differ between lanes.
+#[inline]
+pub(crate) fn select_effect_lane(
+    params: &mut VisualEffectParams,
     visual: &VisualEffects,
     local_col: usize,
-) -> VisualEffectParams {
-    visual_effect_params_for_col(
-        VisualEffectParams { local_col, ..base },
-        local_col,
-        &visual.tiny_cols,
+) {
+    params.local_col = local_col;
+    params.tiny = lane_amount(visual.tiny, &visual.tiny_cols, local_col);
+    params.confusion_offset = lane_amount(
+        visual.confusion_offset,
         &visual.confusion_offset_cols,
+        local_col,
+    );
+    params.confusion_x_offset = lane_amount(
+        visual.confusion_x_offset,
         &visual.confusion_x_offset_cols,
+        local_col,
+    );
+    params.confusion_y_offset = lane_amount(
+        visual.confusion_y_offset,
         &visual.confusion_y_offset_cols,
-        &visual.bumpy_cols,
-    )
+        local_col,
+    );
+    params.bumpy = lane_amount(visual.bumpy, &visual.bumpy_cols, local_col);
 }
 
 pub(crate) fn gameplay_visual_effect_base(visual: &VisualEffects) -> VisualEffectParams {
@@ -1437,7 +1441,7 @@ pub(crate) fn fill_gameplay_lane_effects(
 
 pub(crate) fn smoothstep01(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    t * t * 2.0f32.mul_add(-t, 3.0)
+    t * t * 2.0f32.fma(-t, 3.0)
 }
 
 pub(crate) fn compute_invert_distances(col_offsets: &[f32], out: &mut [f32]) {
@@ -1625,7 +1629,7 @@ fn bumpy_wave_offset(y: f32, params: [f32; 3], tangent: bool, cosecant: bool) ->
     amount * 40.0 * wave
 }
 
-pub(crate) fn drunk_x_extra(local_col: usize, y: f32, elapsed: f32, params: NoteXParams) -> f32 {
+pub(crate) fn drunk_x_extra(local_col: usize, y: f32, elapsed: f32, params: &NoteXParams) -> f32 {
     drunk_wave_offset(
         local_col,
         y,
@@ -1642,7 +1646,7 @@ pub(crate) fn drunk_x_extra(local_col: usize, y: f32, elapsed: f32, params: Note
     )
 }
 
-fn tan_drunk_x_extra(local_col: usize, y: f32, elapsed: f32, params: NoteXParams) -> f32 {
+fn tan_drunk_x_extra(local_col: usize, y: f32, elapsed: f32, params: &NoteXParams) -> f32 {
     drunk_wave_offset(
         local_col,
         y,
@@ -1705,7 +1709,7 @@ fn bounce_wave_offset(y: f32, [amount, offset, period]: [f32; 3]) -> f32 {
 
 // ArrowEffects::GetXPos: doubles split at floor(columns / 2); singles
 // use the native player number, including a lone P2 field.
-fn xmode_x_extra(local_col: usize, y: f32, num_cols: usize, params: NoteXParams) -> f32 {
+fn xmode_x_extra(local_col: usize, y: f32, num_cols: usize, params: &NoteXParams) -> f32 {
     if !params.xmode.is_finite() || params.xmode == 0.0 {
         return 0.0;
     }
@@ -1725,7 +1729,7 @@ pub(crate) fn note_x_extra(
     col_offsets: &[f32],
     invert: &[f32],
     tornado: &[TornadoBounds],
-    params: NoteXParams,
+    params: &NoteXParams,
 ) -> f32 {
     let base_x = col_offsets.get(local_col).copied().unwrap_or(0.0);
     let mut out = 0.0;
@@ -1770,14 +1774,14 @@ pub(crate) fn note_x_extra(
             )
             .copied()
             .unwrap_or(base_x);
-        out = (mirrored - base_x).mul_add(params.flip, out);
+        out = (mirrored - base_x).fma(params.flip, out);
     }
     if signed_effect_active(params.invert) {
         out = invert
             .get(local_col)
             .copied()
             .unwrap_or(0.0)
-            .mul_add(params.invert, out);
+            .fma(params.invert, out);
     }
     if params.beat.is_finite() && params.beat != 0.0 {
         out += beat_wave_offset(y, beat_factor_value, params.beat, params.beat_period);
@@ -1816,7 +1820,7 @@ pub(crate) fn note_x_offset(
     invert: &[f32],
     tornado: &[TornadoBounds],
     move_x: &[f32],
-    params: NoteXParams,
+    params: &NoteXParams,
     tiny_zoom: f32,
 ) -> f32 {
     let base = col_offsets.get(local_col).copied().unwrap_or(0.0)
@@ -1844,11 +1848,24 @@ pub(crate) fn note_x_offset_cached(
     tornado: &[TornadoBounds],
     tornado_cache: &[TornadoLaneCache],
     move_x_cache: &[f32],
-    params: NoteXParams,
+    params: &NoteXParams,
     tiny_scale: f32,
 ) -> f32 {
     let base_x = col_offsets.get(local_col).copied().unwrap_or(0.0);
     let mut extra = 0.0;
+    let has_rare_effect = any_nonzero([
+        params.tan_bumpy_x,
+        params.tan_drunk,
+        params.beat,
+        params.zigzag,
+        params.sawtooth,
+        params.parabola_x,
+        params.attenuate_x,
+        params.digital,
+        params.square,
+        params.bounce,
+        params.xmode,
+    ]);
     if signed_effect_active(params.tornado) {
         let bounds = tornado.get(local_col).copied().unwrap_or_default();
         extra += tornado_cache.get(local_col).map_or_else(
@@ -1879,16 +1896,18 @@ pub(crate) fn note_x_offset_cached(
         false,
         false,
     );
-    extra += bumpy_wave_offset(
-        y,
-        [
-            params.tan_bumpy_x,
-            params.tan_bumpy_x_offset,
-            params.tan_bumpy_x_period,
-        ],
-        true,
-        params.cosecant,
-    );
+    if has_rare_effect {
+        extra += bumpy_wave_offset(
+            y,
+            [
+                params.tan_bumpy_x,
+                params.tan_bumpy_x_offset,
+                params.tan_bumpy_x_period,
+            ],
+            true,
+            params.cosecant,
+        );
+    }
     if params.drunk != 0.0 {
         extra += drunk_x_extra(local_col, y, elapsed, params);
     }
@@ -1905,15 +1924,41 @@ pub(crate) fn note_x_offset_cached(
             )
             .copied()
             .unwrap_or(base_x);
-        extra = (mirrored - base_x).mul_add(params.flip, extra);
+        extra = (mirrored - base_x).fma(params.flip, extra);
     }
     if signed_effect_active(params.invert) {
         extra = invert
             .get(local_col)
             .copied()
             .unwrap_or(0.0)
-            .mul_add(params.invert, extra);
+            .fma(params.invert, extra);
     }
+    if has_rare_effect {
+        extra = add_rare_x_effects(
+            extra,
+            local_col,
+            y,
+            beat_factor_value,
+            base_x,
+            col_offsets.len(),
+            params,
+        );
+    }
+    let base = base_x + extra;
+    base * tiny_scale + move_x_cache.get(local_col).copied().unwrap_or(0.0)
+}
+
+/// The remaining GetXPos terms in native addition order.
+#[inline(never)]
+fn add_rare_x_effects(
+    mut extra: f32,
+    local_col: usize,
+    y: f32,
+    beat_factor_value: f32,
+    base_x: f32,
+    num_cols: usize,
+    params: &NoteXParams,
+) -> f32 {
     if params.beat.is_finite() && params.beat != 0.0 {
         extra += beat_wave_offset(y, beat_factor_value, params.beat, params.beat_period);
     }
@@ -1938,9 +1983,16 @@ pub(crate) fn note_x_offset_cached(
         y,
         [params.bounce, params.bounce_offset, params.bounce_period],
     );
-    extra += xmode_x_extra(local_col, y, col_offsets.len(), params);
-    let base = base_x + extra;
-    base * tiny_scale + move_x_cache.get(local_col).copied().unwrap_or(0.0)
+    extra + xmode_x_extra(local_col, y, num_cols, params)
+}
+
+/// Whether any effect amount is set. NaN counts, so its own checks still decide.
+#[inline(always)]
+fn any_nonzero<const N: usize>(amounts: [f32; N]) -> bool {
+    amounts
+        .iter()
+        .fold(0, |bits, amount| bits | amount.to_bits() << 1)
+        != 0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1955,7 +2007,7 @@ pub(crate) fn note_x_offset_with_field_zoom_cached(
     tornado: &[TornadoBounds],
     tornado_cache: &[TornadoLaneCache],
     move_x_cache: &[f32],
-    params: NoteXParams,
+    params: &NoteXParams,
     tiny_scale: f32,
 ) -> f32 {
     // GetXPos consumes GetYOffset before Mini. PlayerNoteFieldPositioner then
@@ -1985,7 +2037,7 @@ pub(crate) fn fill_static_note_x_offsets(
     invert: &[f32],
     tornado: &[TornadoBounds],
     move_x_offsets: &[f32],
-    params: NoteXParams,
+    params: &NoteXParams,
     tiny_scale: f32,
     out: &mut [f32],
 ) -> bool {
@@ -2059,19 +2111,27 @@ pub(crate) fn note_appearance_cache(
             fade_high_alpha: 1.0,
         };
     }
-    let zoom = mini.mul_add(-0.5, 1.0).abs().max(0.01);
+    active_appearance_cache(elapsed, mini, params)
+}
+
+/// Kept out of line. Inlined into a lane loop, the optimizer evaluates the
+/// shared fade bounds and the blink sine even when no lane uses them.
+#[inline(never)]
+fn active_appearance_cache(
+    elapsed: f32,
+    mini: f32,
+    params: NoteAlphaParams,
+) -> NoteAppearanceCache {
+    let zoom = mini.fma(-0.5, 1.0).abs().max(0.01);
     let center_line = CENTER_LINE_Y / zoom;
     let hidden_sudden = params.hidden * params.sudden;
-    let hidden_end = FADE_DIST_Y
-        .mul_add(sm_scale(hidden_sudden, 0.0, 1.0, -1.0, -1.25), center_line)
+    let hidden_end = FADE_DIST_Y.fma(sm_scale(hidden_sudden, 0.0, 1.0, -1.0, -1.25), center_line)
         + center_line * params.hidden_offset;
-    let hidden_start = FADE_DIST_Y
-        .mul_add(sm_scale(hidden_sudden, 0.0, 1.0, 0.0, -0.25), center_line)
+    let hidden_start = FADE_DIST_Y.fma(sm_scale(hidden_sudden, 0.0, 1.0, 0.0, -0.25), center_line)
         + center_line * params.hidden_offset;
-    let sudden_end = FADE_DIST_Y.mul_add(sm_scale(hidden_sudden, 0.0, 1.0, 0.0, 0.25), center_line)
+    let sudden_end = FADE_DIST_Y.fma(sm_scale(hidden_sudden, 0.0, 1.0, 0.0, 0.25), center_line)
         + center_line * params.sudden_offset;
-    let sudden_start = FADE_DIST_Y
-        .mul_add(sm_scale(hidden_sudden, 0.0, 1.0, 1.0, 1.25), center_line)
+    let sudden_start = FADE_DIST_Y.fma(sm_scale(hidden_sudden, 0.0, 1.0, 1.0, 1.25), center_line)
         + center_line * params.sudden_offset;
     let blink_adjust = if params.blink > f32::EPSILON {
         let blink = quantize_step((elapsed * 10.0).sin(), BLINK_MOD_FREQUENCY);
@@ -2164,23 +2224,23 @@ pub(crate) fn note_appearance_cache(
     // Inactive modifiers must stay excluded from single-effect arithmetic.
     let (fade_low_alpha, fade_high_alpha) = match path {
         AppearancePath::HiddenOnly | AppearancePath::HiddenOnlyUnbounded => (
-            (1.0 + params.hidden.mul_add(-1.0, 0.0)).clamp(0.0, 1.0),
-            (1.0 + params.hidden.mul_add(0.0, 0.0)).clamp(0.0, 1.0),
+            (1.0 + params.hidden.fma(-1.0, 0.0)).clamp(0.0, 1.0),
+            (1.0 + params.hidden.fma(0.0, 0.0)).clamp(0.0, 1.0),
         ),
         AppearancePath::SuddenOnly | AppearancePath::SuddenOnlyUnbounded => (
-            (1.0 + params.sudden.mul_add(0.0, 0.0)).clamp(0.0, 1.0),
-            (1.0 + params.sudden.mul_add(-1.0, 0.0)).clamp(0.0, 1.0),
+            (1.0 + params.sudden.fma(0.0, 0.0)).clamp(0.0, 1.0),
+            (1.0 + params.sudden.fma(-1.0, 0.0)).clamp(0.0, 1.0),
         ),
         _ => {
             let mut combined_fade_low_adjust = 0.0;
-            combined_fade_low_adjust = params.hidden.mul_add(-1.0, combined_fade_low_adjust);
-            combined_fade_low_adjust = params.sudden.mul_add(0.0, combined_fade_low_adjust);
+            combined_fade_low_adjust = params.hidden.fma(-1.0, combined_fade_low_adjust);
+            combined_fade_low_adjust = params.sudden.fma(0.0, combined_fade_low_adjust);
             combined_fade_low_adjust -= params.stealth;
             combined_fade_low_adjust -= params.stealth_col;
             combined_fade_low_adjust += blink_adjust;
             let mut combined_fade_high_adjust = 0.0;
-            combined_fade_high_adjust = params.hidden.mul_add(0.0, combined_fade_high_adjust);
-            combined_fade_high_adjust = params.sudden.mul_add(-1.0, combined_fade_high_adjust);
+            combined_fade_high_adjust = params.hidden.fma(0.0, combined_fade_high_adjust);
+            combined_fade_high_adjust = params.sudden.fma(-1.0, combined_fade_high_adjust);
             combined_fade_high_adjust -= params.stealth;
             combined_fade_high_adjust -= params.stealth_col;
             combined_fade_high_adjust += blink_adjust;
@@ -2244,13 +2304,13 @@ fn hidden_fade_scaled_bounded(y: f32, cache: &NoteAppearanceCache) -> f32 {
     if cache.hidden_degenerate {
         -1.0
     } else if !cache.hidden_bounds_finite {
-        ((y - cache.hidden_start) / cache.hidden_denom).mul_add(-1.0, 0.0)
+        ((y - cache.hidden_start) / cache.hidden_denom).fma(-1.0, 0.0)
     } else if y <= cache.hidden_end {
         -1.0
     } else if y >= cache.hidden_start {
         0.0
     } else {
-        ((y - cache.hidden_start) / cache.hidden_denom).mul_add(-1.0, 0.0)
+        ((y - cache.hidden_start) / cache.hidden_denom).fma(-1.0, 0.0)
     }
 }
 
@@ -2259,13 +2319,13 @@ fn sudden_fade_scaled_bounded(y: f32, cache: &NoteAppearanceCache) -> f32 {
     if cache.sudden_degenerate {
         0.0
     } else if !cache.sudden_bounds_finite {
-        ((y - cache.sudden_start) / cache.sudden_denom).mul_add(1.0, -1.0)
+        ((y - cache.sudden_start) / cache.sudden_denom).fma(1.0, -1.0)
     } else if y <= cache.sudden_end {
         0.0
     } else if y >= cache.sudden_start {
         -1.0
     } else {
-        ((y - cache.sudden_start) / cache.sudden_denom).mul_add(1.0, -1.0)
+        ((y - cache.sudden_start) / cache.sudden_denom).fma(1.0, -1.0)
     }
 }
 
@@ -2276,7 +2336,7 @@ fn hidden_fade_scaled_finite(y: f32, cache: &NoteAppearanceCache) -> f32 {
     } else if y >= cache.hidden_start {
         0.0
     } else {
-        ((y - cache.hidden_start) / cache.hidden_denom).mul_add(-1.0, 0.0)
+        ((y - cache.hidden_start) / cache.hidden_denom).fma(-1.0, 0.0)
     }
 }
 
@@ -2287,7 +2347,7 @@ fn sudden_fade_scaled_finite(y: f32, cache: &NoteAppearanceCache) -> f32 {
     } else if y >= cache.sudden_start {
         -1.0
     } else {
-        ((y - cache.sudden_start) / cache.sudden_denom).mul_add(1.0, -1.0)
+        ((y - cache.sudden_start) / cache.sudden_denom).fma(1.0, -1.0)
     }
 }
 
@@ -2316,8 +2376,8 @@ pub(crate) fn appearance_note_alpha_cached(
             if y >= cache.hidden_start {
                 return cache.fade_high_alpha;
             }
-            let scaled = ((y - cache.hidden_start) / cache.hidden_denom).mul_add(-1.0, 0.0);
-            let visible_adjust = cache.hidden.mul_add(scaled.clamp(-1.0, 0.0), 0.0);
+            let scaled = ((y - cache.hidden_start) / cache.hidden_denom).fma(-1.0, 0.0);
+            let visible_adjust = cache.hidden.fma(scaled.clamp(-1.0, 0.0), 0.0);
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
         AppearancePath::SuddenOnly => {
@@ -2327,18 +2387,18 @@ pub(crate) fn appearance_note_alpha_cached(
             if y >= cache.sudden_start {
                 return cache.fade_high_alpha;
             }
-            let scaled = ((y - cache.sudden_start) / cache.sudden_denom).mul_add(1.0, -1.0);
-            let visible_adjust = cache.sudden.mul_add(scaled.clamp(-1.0, 0.0), 0.0);
+            let scaled = ((y - cache.sudden_start) / cache.sudden_denom).fma(1.0, -1.0);
+            let visible_adjust = cache.sudden.fma(scaled.clamp(-1.0, 0.0), 0.0);
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
         AppearancePath::HiddenOnlyUnbounded => {
             let scaled = hidden_fade_scaled_bounded(y, cache);
-            let visible_adjust = cache.hidden.mul_add(scaled.clamp(-1.0, 0.0), 0.0);
+            let visible_adjust = cache.hidden.fma(scaled.clamp(-1.0, 0.0), 0.0);
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
         AppearancePath::SuddenOnlyUnbounded => {
             let scaled = sudden_fade_scaled_bounded(y, cache);
-            let visible_adjust = cache.sudden.mul_add(scaled.clamp(-1.0, 0.0), 0.0);
+            let visible_adjust = cache.sudden.fma(scaled.clamp(-1.0, 0.0), 0.0);
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
         AppearancePath::StealthOnly => {
@@ -2363,11 +2423,11 @@ pub(crate) fn appearance_note_alpha_cached(
             let hidden_scaled = hidden_fade_scaled_bounded(y, cache);
             visible_adjust = cache
                 .hidden
-                .mul_add(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
             let sudden_scaled = sudden_fade_scaled_bounded(y, cache);
             visible_adjust = cache
                 .sudden
-                .mul_add(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
         AppearancePath::StealthBlinkOnly => {
@@ -2380,9 +2440,7 @@ pub(crate) fn appearance_note_alpha_cached(
         AppearancePath::HiddenStealthOnly => {
             let mut visible_adjust = 0.0;
             let scaled = hidden_fade_scaled_bounded(y, cache);
-            visible_adjust = cache
-                .hidden
-                .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+            visible_adjust = cache.hidden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust -= cache.stealth;
             visible_adjust -= cache.stealth_col;
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
@@ -2390,9 +2448,7 @@ pub(crate) fn appearance_note_alpha_cached(
         AppearancePath::SuddenStealthOnly => {
             let mut visible_adjust = 0.0;
             let scaled = sudden_fade_scaled_bounded(y, cache);
-            visible_adjust = cache
-                .sudden
-                .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+            visible_adjust = cache.sudden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust -= cache.stealth;
             visible_adjust -= cache.stealth_col;
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
@@ -2408,11 +2464,11 @@ pub(crate) fn appearance_note_alpha_cached(
             let hidden_scaled = hidden_fade_scaled_bounded(y, cache);
             visible_adjust = cache
                 .hidden
-                .mul_add(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
             let sudden_scaled = sudden_fade_scaled_bounded(y, cache);
             visible_adjust = cache
                 .sudden
-                .mul_add(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust -= cache.stealth;
             visible_adjust -= cache.stealth_col;
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
@@ -2420,18 +2476,14 @@ pub(crate) fn appearance_note_alpha_cached(
         AppearancePath::HiddenBlinkOnly => {
             let mut visible_adjust = 0.0;
             let scaled = hidden_fade_scaled_bounded(y, cache);
-            visible_adjust = cache
-                .hidden
-                .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+            visible_adjust = cache.hidden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust += cache.blink_adjust;
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
         AppearancePath::SuddenBlinkOnly => {
             let mut visible_adjust = 0.0;
             let scaled = sudden_fade_scaled_bounded(y, cache);
-            visible_adjust = cache
-                .sudden
-                .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+            visible_adjust = cache.sudden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust += cache.blink_adjust;
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
@@ -2446,20 +2498,18 @@ pub(crate) fn appearance_note_alpha_cached(
             let hidden_scaled = hidden_fade_scaled_bounded(y, cache);
             visible_adjust = cache
                 .hidden
-                .mul_add(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
             let sudden_scaled = sudden_fade_scaled_bounded(y, cache);
             visible_adjust = cache
                 .sudden
-                .mul_add(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust += cache.blink_adjust;
             return (1.0 + visible_adjust).clamp(0.0, 1.0);
         }
         AppearancePath::HiddenStealthBlinkOnly => {
             let mut visible_adjust = 0.0;
             let scaled = hidden_fade_scaled_finite(y, cache);
-            visible_adjust = cache
-                .hidden
-                .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+            visible_adjust = cache.hidden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust -= cache.stealth;
             visible_adjust -= cache.stealth_col;
             visible_adjust += cache.blink_adjust;
@@ -2468,9 +2518,7 @@ pub(crate) fn appearance_note_alpha_cached(
         AppearancePath::SuddenStealthBlinkOnly => {
             let mut visible_adjust = 0.0;
             let scaled = sudden_fade_scaled_finite(y, cache);
-            visible_adjust = cache
-                .sudden
-                .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+            visible_adjust = cache.sudden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust -= cache.stealth;
             visible_adjust -= cache.stealth_col;
             visible_adjust += cache.blink_adjust;
@@ -2487,11 +2535,11 @@ pub(crate) fn appearance_note_alpha_cached(
             let hidden_scaled = hidden_fade_scaled_finite(y, cache);
             visible_adjust = cache
                 .hidden
-                .mul_add(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(hidden_scaled.clamp(-1.0, 0.0), visible_adjust);
             let sudden_scaled = sudden_fade_scaled_finite(y, cache);
             visible_adjust = cache
                 .sudden
-                .mul_add(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
+                .fma(sudden_scaled.clamp(-1.0, 0.0), visible_adjust);
             visible_adjust -= cache.stealth;
             visible_adjust -= cache.stealth_col;
             visible_adjust += cache.blink_adjust;
@@ -2513,21 +2561,17 @@ fn appearance_note_alpha_general(
         let scaled = if cache.hidden_degenerate {
             -1.0
         } else {
-            ((y - cache.hidden_start) / cache.hidden_denom).mul_add(-1.0, 0.0)
+            ((y - cache.hidden_start) / cache.hidden_denom).fma(-1.0, 0.0)
         };
-        visible_adjust = cache
-            .hidden
-            .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+        visible_adjust = cache.hidden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
     }
     if cache.sudden_active {
         let scaled = if cache.sudden_degenerate {
             0.0
         } else {
-            ((y - cache.sudden_start) / cache.sudden_denom).mul_add(1.0, -1.0)
+            ((y - cache.sudden_start) / cache.sudden_denom).fma(1.0, -1.0)
         };
-        visible_adjust = cache
-            .sudden
-            .mul_add(scaled.clamp(-1.0, 0.0), visible_adjust);
+        visible_adjust = cache.sudden.fma(scaled.clamp(-1.0, 0.0), visible_adjust);
     }
     if cache.stealth_active {
         visible_adjust -= cache.stealth;
@@ -2650,7 +2694,7 @@ mod tests {
                     &bounds,
                     &caches,
                     &[32.0; 4],
-                    params,
+                    &params,
                     0.5,
                 );
                 assert!(
@@ -2681,18 +2725,18 @@ mod tests {
                     field_zoom,
                     0.0,
                     frame,
-                    cache,
+                    &cache,
                 );
                 assert!((z - native_z * field_zoom).abs() < 0.0001);
                 assert!((z / field_zoom - native_z).abs() < 0.0001);
             }
         }
         assert_eq!(
-            note_world_z_with_field_zoom(0.0, 0.0, 64.0, frame, cache),
+            note_world_z_with_field_zoom(0.0, 0.0, 64.0, frame, &cache),
             0.0
         );
         assert_eq!(
-            note_world_z_with_field_zoom(0.0, 0.25, 64.0, frame, cache),
+            note_world_z_with_field_zoom(0.0, 0.25, 64.0, frame, &cache),
             16.0
         );
     }
@@ -2808,7 +2852,7 @@ mod tests {
                 },
             );
             for (travel, key) in [(value("travel"), "zoom"), (0.0, "receptor_zoom")] {
-                let actual = visual_arrow_effect_zoom_cached(travel, cache, value("field"));
+                let actual = visual_arrow_effect_zoom_cached(travel, &cache, value("field"));
                 if let Some(expected) = vector[key].as_f64() {
                     assert!(
                         (actual - expected as f32).abs() < 0.0001,
@@ -2865,7 +2909,7 @@ mod tests {
             let cache = lane_note_transform_cache(0.0, params);
             let frame = note_depth_frame_cache(0.0, 0.0, 0.0, 480.0);
             for (travel, key) in [(value("travel"), "z"), (0.0, "receptor_z")] {
-                let actual = note_world_z_cached(travel, frame, cache);
+                let actual = note_world_z_cached(travel, frame, &cache);
                 assert!(
                     (actual - value(key)).abs() < 0.0001,
                     "{key}: {vector}; actual={actual}"
@@ -2876,7 +2920,7 @@ mod tests {
                         field_zoom,
                         0.0,
                         frame,
-                        cache,
+                        &cache,
                     );
                     assert!(
                         (scaled - value(key) * field_zoom).abs() < 0.0001,
@@ -2899,7 +2943,7 @@ mod tests {
                     &[0.0; 8],
                     &[TornadoBounds::default(); 8],
                     &[0.0; 8],
-                    x_params,
+                    &x_params,
                     value("tiny"),
                 );
                 let cached = note_x_offset_cached(
@@ -2912,7 +2956,7 @@ mod tests {
                     &[TornadoBounds::default(); 8],
                     &[TornadoLaneCache::default(); 8],
                     &[0.0; 8],
-                    x_params,
+                    &x_params,
                     tiny_spacing_scale(value("tiny")),
                 );
                 for actual in [direct, cached] {
@@ -2923,7 +2967,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                visual_hold_body_needs_z_buffer(params),
+                visual_hold_body_needs_z_buffer(&params),
                 vector["depth"].as_bool().expect("native depth gate"),
                 "{vector}"
             );
@@ -2999,7 +3043,7 @@ mod tests {
                 &[0.0],
                 &[TornadoBounds::default()],
                 &[0.0],
-                x_params,
+                &x_params,
                 value("tiny"),
             );
             let cached_x = note_x_offset_cached(
@@ -3012,7 +3056,7 @@ mod tests {
                 &[TornadoBounds::default()],
                 &[TornadoLaneCache::default()],
                 &[0.0],
-                x_params,
+                &x_params,
                 tiny_spacing_scale(value("tiny")),
             );
             let y = value("direction") * travel
@@ -3026,7 +3070,7 @@ mod tests {
             let z = note_world_z_cached(
                 travel,
                 note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                lane_note_transform_cache(0.0, z_params),
+                &lane_note_transform_cache(0.0, z_params),
             );
             for (actual, key) in [(x, "x"), (cached_x, "x"), (y, "y"), (z, "z")] {
                 assert!(
@@ -3035,7 +3079,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                visual_hold_body_needs_z_buffer(z_params),
+                visual_hold_body_needs_z_buffer(&z_params),
                 value("amount_z") != 0.0
             );
         }
@@ -3069,7 +3113,7 @@ mod tests {
                 &[0.0],
                 &[TornadoBounds::default()],
                 &[0.0],
-                x_params,
+                &x_params,
                 value("tiny"),
             );
             let cached_x = note_x_offset_cached(
@@ -3082,7 +3126,7 @@ mod tests {
                 &[TornadoBounds::default()],
                 &[TornadoLaneCache::default()],
                 &[0.0],
-                x_params,
+                &x_params,
                 tiny_spacing_scale(value("tiny")),
             );
             let y = value("direction") * travel
@@ -3104,7 +3148,7 @@ mod tests {
             let z = note_world_z_cached(
                 travel,
                 note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                lane_note_transform_cache(value("beat"), z_params),
+                &lane_note_transform_cache(value("beat"), z_params),
             );
             for (actual, key) in [(x, "x"), (cached_x, "x"), (y, "y"), (z, "z")] {
                 assert!(
@@ -3124,7 +3168,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                visual_hold_body_needs_z_buffer(z_params),
+                visual_hold_body_needs_z_buffer(&z_params),
                 value("amount_z") != 0.0
             );
         }

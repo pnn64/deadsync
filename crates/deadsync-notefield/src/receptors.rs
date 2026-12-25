@@ -1,4 +1,6 @@
+use crate::draw_list::push_draw;
 use crate::*;
+use deadlib_math::Fma;
 use deadlib_present::actors::{FlatDraw, FlatSprite, SpriteSource};
 use deadlib_render_core::BlendMode;
 use deadsync_noteskin::runtime::ReceptorOverlay;
@@ -18,7 +20,7 @@ pub(crate) fn receptor_row_center(
     tornado_cache: &[TornadoLaneCache],
     move_x_offsets: &[f32],
     move_y_offset: f32,
-    params: NoteXParams,
+    params: &NoteXParams,
     tiny_scale: f32,
     tipsy_offset: f32,
 ) -> [f32; 2] {
@@ -49,7 +51,7 @@ pub(crate) fn hold_indicator_column_x(
     invert: &[f32],
     tornado: &[TornadoBounds],
     move_x: &[f32],
-    params: NoteXParams,
+    params: &NoteXParams,
     tiny_zoom: f32,
 ) -> f32 {
     field_center_x
@@ -266,7 +268,8 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
         for (zoom, spline) in model_draw.zoom.iter_mut().zip(request.spline_zoom) {
             *zoom *= spline;
         }
-        if let Some(mut mesh) = noteskin_model_flat_draw_cached(
+        if push_cached_model_draw(
+            draws,
             slot,
             model_draw,
             request.center,
@@ -276,15 +279,18 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
             color,
             blend,
             crate::style::HOLD_EXPLOSION_Z,
+            0.0,
             model_cache,
             None,
             false,
         ) {
-            if let Some(glow) = glow {
-                draws.push(FlatDraw::TexturedMesh(mesh.clone()));
+            if let Some(glow) = glow
+                && let Some(FlatDraw::TexturedMesh(mesh)) = draws.last()
+            {
+                let mut mesh = mesh.clone();
                 mesh.tint = model_tint(glow, draw);
+                push_draw(draws, || FlatDraw::TexturedMesh(mesh));
             }
-            draws.push(FlatDraw::TexturedMesh(mesh));
         } else {
             append_receptor_sprite(
                 draws,
@@ -310,7 +316,7 @@ pub(crate) fn compose_receptor_draws<'a, S, F, P>(
                 };
                 let mut sprite = sprite.clone();
                 sprite.tint = glow;
-                draws.push(FlatDraw::Sprite(sprite));
+                push_draw(draws, || FlatDraw::Sprite(sprite));
             }
         }
     }
@@ -485,10 +491,7 @@ fn draw_center<S: NoteskinSlot>(
     let [sin_r, cos_r] = slot.base_rot_sin_cos();
     let x = position[0] * scale * spline_zoom[0];
     let y = position[1] * scale * spline_zoom[1];
-    let offset = [
-        y.mul_add(-sin_r, x * cos_r),
-        y.mul_add(cos_r, x * sin_r),
-    ];
+    let offset = [y.fma(-sin_r, x * cos_r), y.fma(cos_r, x * sin_r)];
     [center[0] + offset[0], center[1] + offset[1]]
 }
 
@@ -518,27 +521,30 @@ fn append_receptor_sprite<S, F>(
         (0.5 - draw.align[1]) * signed_size[1],
     ];
     let (sin, cos) = draw.rotation_z_deg.to_radians().sin_cos();
-    draws.push(FlatDraw::Sprite(FlatSprite {
-        vertex_color_encoding: Default::default(),
-        center: [
-            draw.center[0] + cos * offset[0] - sin * offset[1],
-            draw.center[1] + sin * offset[0] + cos * offset[1],
-        ],
-        world_z: 0.0,
-        size,
-        source: sprite_source(slot),
-        tint: draw.tint,
-        glow: [1.0, 1.0, 1.0, 0.0],
-        uv_rect: draw.uv,
-        flip_x: (draw.zoom[0] < 0.0) ^ (signed_size[0] < 0.0),
-        flip_y: (draw.zoom[1] < 0.0) ^ (signed_size[1] < 0.0),
-        fade: [0.0; 4],
-        blend: draw.blend,
-        rot_x_deg: draw.rotation_x_deg,
-        rot_y_deg: draw.rotation_y_deg,
-        rot_z_deg: draw.rotation_z_deg,
-        z: draw.z,
-    }));
+    let source = sprite_source(slot);
+    push_draw(draws, || {
+        FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
+            center: [
+                draw.center[0] + cos * offset[0] - sin * offset[1],
+                draw.center[1] + sin * offset[0] + cos * offset[1],
+            ],
+            world_z: 0.0,
+            size,
+            source,
+            tint: draw.tint,
+            glow: [1.0, 1.0, 1.0, 0.0],
+            uv_rect: draw.uv,
+            flip_x: (draw.zoom[0] < 0.0) ^ (signed_size[0] < 0.0),
+            flip_y: (draw.zoom[1] < 0.0) ^ (signed_size[1] < 0.0),
+            fade: [0.0; 4],
+            blend: draw.blend,
+            rot_x_deg: draw.rotation_x_deg,
+            rot_y_deg: draw.rotation_y_deg,
+            rot_z_deg: draw.rotation_z_deg,
+            z: draw.z,
+        })
+    });
 }
 
 #[cfg(test)]

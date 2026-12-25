@@ -201,7 +201,8 @@ where
                 music_time_s: frame.music_time_s,
             };
             let mut scratch = stage.notefield_scratch(player);
-            let Some(prepared) = scratch.prepare(&request) else {
+            let mut prepared = None;
+            let Some(prepared) = scratch.prepare(&mut prepared, &request) else {
                 return BuiltNotefield::empty(request.geometry.screen_center_x);
             };
             let sprite_source = |slot: &P::Slot| {
@@ -217,7 +218,7 @@ where
                 hud_flat,
                 &mut cameras[player],
                 &request,
-                &prepared,
+                prepared,
                 style.countdown_font,
                 style.countdown_text_slot,
                 &sprite_source,
@@ -227,7 +228,7 @@ where
                 &stage.gameplay,
                 frame,
                 &request,
-                &prepared,
+                prepared,
                 FieldHudBuffers {
                     actors: hud,
                     draws: hud_flat,

@@ -1,3 +1,4 @@
+use crate::draw_list::push_draw;
 use crate::scale_effect_size;
 use deadlib_present::actors::{FlatDraw, FlatSprite, SpriteSource};
 use deadlib_render_core::BlendMode;
@@ -138,27 +139,30 @@ fn append_explosion_draw<S, F>(
     F: Fn(&S) -> SpriteSource,
 {
     let flip = draw.zoom < 0.0;
-    draws.push(FlatDraw::Sprite(FlatSprite {
-        vertex_color_encoding: Default::default(),
-        center: draw.center,
-        world_z: 0.0,
-        size: [
-            draw.size[0] * (draw.zoom * draw.spline_zoom[0]).abs(),
-            draw.size[1] * (draw.zoom * draw.spline_zoom[1]).abs(),
-        ],
-        source: sprite_source(slot),
-        tint: draw.tint,
-        glow: draw.glow,
-        uv_rect: draw.uv,
-        flip_x: flip ^ (draw.spline_zoom[0] < 0.0),
-        flip_y: flip ^ (draw.spline_zoom[1] < 0.0),
-        fade: [0.0; 4],
-        blend: draw.blend,
-        rot_x_deg: draw.rotation_x_deg,
-        rot_y_deg: draw.rotation_y_deg,
-        rot_z_deg: draw.rotation_z_deg,
-        z: draw.z,
-    }));
+    let source = sprite_source(slot);
+    push_draw(draws, || {
+        FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
+            center: draw.center,
+            world_z: 0.0,
+            size: [
+                draw.size[0] * (draw.zoom * draw.spline_zoom[0]).abs(),
+                draw.size[1] * (draw.zoom * draw.spline_zoom[1]).abs(),
+            ],
+            source,
+            tint: draw.tint,
+            glow: draw.glow,
+            uv_rect: draw.uv,
+            flip_x: flip ^ (draw.spline_zoom[0] < 0.0),
+            flip_y: flip ^ (draw.spline_zoom[1] < 0.0),
+            fade: [0.0; 4],
+            blend: draw.blend,
+            rot_x_deg: draw.rotation_x_deg,
+            rot_y_deg: draw.rotation_y_deg,
+            rot_z_deg: draw.rotation_z_deg,
+            z: draw.z,
+        })
+    });
 }
 
 #[cfg(test)]

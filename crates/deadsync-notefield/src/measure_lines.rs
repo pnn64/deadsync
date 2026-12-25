@@ -1,6 +1,7 @@
 use crate::measure_actors::EditMeasureTextSlots;
 use crate::measure_actors::{append_beat_bar, append_cue_bar, append_edit_measure_number};
 use crate::notes::ScrollTravel;
+use deadlib_math::Fma;
 use deadlib_present::actors::{Actor, FlatDraw};
 use deadsync_core::timing::{beat_to_note_row, note_row_to_beat};
 use deadsync_rules::scroll::ScrollSpeedSetting;
@@ -58,7 +59,7 @@ struct MeasureGroup {
 
 impl MeasureGroup {
     fn y_for_beat(self, request: &MeasureComposeRequest<'_, '_>, beat: f32) -> f32 {
-        self.direction.mul_add(
+        self.direction.fma(
             request.travel.adjusted(request.travel.raw_beat(beat)),
             self.receptor_y,
         ) + request.lane_offset
@@ -507,7 +508,7 @@ fn append_line_candidate(
         edit_measure_slots,
         plan.edit,
         info.and_then(|info| info.measure_index),
-        width.mul_add(-0.5, x_center),
+        width.fma(-0.5, x_center),
         y,
         request.field_zoom,
         crate::style::MEASURE_LINE_Z,

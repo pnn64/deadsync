@@ -1,7 +1,9 @@
+use crate::draw_list::push_draw;
 use crate::{
     BrokenRunLookup, LayoutMiniIndicatorPosition, ZmodMeasureCounterText,
     zmod_broken_run_counter_text, zmod_measure_counter_text,
 };
+use deadlib_math::Fma;
 use deadlib_present::actors::{
     Actor, FlatDraw, FlatPreparedInline, InlineText, TextAlign, TextContent,
 };
@@ -161,19 +163,18 @@ fn append_measure_counters(
         let zoom = request
             .style
             .lookahead_zoom_step
-            .mul_add(-f32::from(j), request.style.base_zoom);
+            .fma(-f32::from(j), request.style.base_zoom);
         let mut x = request.playfield_center_x;
         let mut y = counter_y;
         if request.vertical {
-            y = request.style.vertical_step_y.mul_add(f32::from(j), y);
+            y = request.style.vertical_step_y.fma(f32::from(j), y);
         } else {
             let denominator = if lookahead == 0 {
                 1.0
             } else {
                 f32::from(lookahead)
             };
-            x = ((column_width / denominator) * request.style.horizontal_span)
-                .mul_add(f32::from(j), x);
+            x = ((column_width / denominator) * request.style.horizontal_span).fma(f32::from(j), x);
         }
         if request.left {
             x -= column_width;
@@ -218,7 +219,7 @@ fn append_broken_counter(
     let mut y = counter_y + request.style.broken_y_offset;
     if request.vertical {
         y += request.style.broken_vertical_y_offset;
-        x = column_width.mul_add(request.style.broken_vertical_x_scale, x);
+        x = column_width.fma(request.style.broken_vertical_x_scale, x);
     }
     if request.left {
         x -= column_width;
@@ -265,7 +266,7 @@ fn append_run_timer(
     let current_time = request.current_display_beat / (current_bps * request.music_rate);
     let segment_len = (((segment.end() - segment.start()) as f32) * measure_seconds).ceil() as i32;
     let remaining = (segment.end() as f32)
-        .mul_add(measure_seconds, -current_time)
+        .fma(measure_seconds, -current_time)
         .ceil()
         .max(0.0) as i32;
     let text = if remaining > segment_len {
@@ -355,20 +356,22 @@ fn append_flat_hud_text(
     slot: u8,
     run: HudTextRun,
 ) {
-    draws.push(FlatDraw::PreparedInline(FlatPreparedInline {
-        align: run.align,
-        offset: run.offset,
-        color: run.color,
-        font,
-        text,
-        slot,
-        align_text: run.align_text,
-        z: text_z,
-        scale: [run.zoom, run.zoom],
-        blend: BlendMode::Alpha,
-        shadow_len: [shadow_len, -shadow_len],
-        shadow_color: [0.0, 0.0, 0.0, 0.5],
-    }));
+    push_draw(draws, || {
+        FlatDraw::PreparedInline(FlatPreparedInline {
+            align: run.align,
+            offset: run.offset,
+            color: run.color,
+            font,
+            text,
+            slot,
+            align_text: run.align_text,
+            z: text_z,
+            scale: [run.zoom, run.zoom],
+            blend: BlendMode::Alpha,
+            shadow_len: [shadow_len, -shadow_len],
+            shadow_color: [0.0, 0.0, 0.0, 0.5],
+        })
+    });
 }
 
 fn hud_text_actor(style: CounterHudStyle, font: &'static str, run: HudTextRun) -> Actor {
@@ -418,7 +421,7 @@ pub(crate) fn compose_mini_indicator(
     };
     let mut x = request
         .column_width
-        .mul_add(request.style.column_offset, request.playfield_center_x);
+        .fma(request.style.column_offset, request.playfield_center_x);
     if request.position == LayoutMiniIndicatorPosition::UnderUpArrow {
         x += request.style.under_up_x_offset + request.layout_add_x;
     }

@@ -1,4 +1,6 @@
 use crate::combo_actor_zoom;
+use crate::draw_list::push_draw;
+use deadlib_math::Fma;
 use deadlib_present::actors::{
     FlatDraw, FlatPreparedInline, FlatPreparedU32, FlatSprite, InlineText, InlineU32Text,
     SpriteSource, TextAlign,
@@ -111,10 +113,10 @@ pub(crate) fn compose_combo_number(draws: &mut Vec<FlatDraw>, request: &ComboFee
     if let Some(style) = request.field_feedback {
         let pulse = request.recent_tap_age.map_or(1.0, |age| {
             let progress = (age / style.combo_pulse_duration).clamp(0.0, 1.0);
-            (style.combo_pulse_scale - 1.0).mul_add(1.0 - progress, 1.0)
+            (style.combo_pulse_scale - 1.0).fma(1.0 - progress, 1.0)
         });
         scale = (value.min(style.combo_number_zoom_limit) as f32)
-            .mul_add(style.combo_number_zoom_step, style.combo_number_zoom)
+            .fma(style.combo_number_zoom_step, style.combo_number_zoom)
             * mini
             * pulse;
         align[1] = 1.0;
@@ -157,43 +159,47 @@ pub(crate) fn compose_combo_number(draws: &mut Vec<FlatDraw>, request: &ComboFee
                 shadow.center[1] += artwork.shadow_len;
                 shadow.tint = [0.0, 0.0, 0.0, 0.5];
                 shadow.z -= 1;
-                draws.push(FlatDraw::Sprite(shadow));
+                push_draw(draws, || FlatDraw::Sprite(shadow));
             }
-            draws.push(FlatDraw::Sprite(label));
+            push_draw(draws, || FlatDraw::Sprite(label));
         } else if let Some(text) = InlineText::copy_from(style.combo_label) {
-            draws.push(FlatDraw::PreparedInline(FlatPreparedInline {
-                align: [0.5, 0.0],
-                offset: [
-                    request.number_xy[0],
-                    request.number_xy[1] + style.combo_label_y,
-                ],
-                color,
-                font: style.combo_label_font,
-                text,
-                slot: request.label_text_slot,
-                align_text: TextAlign::Center,
-                z: request.style.number_z,
-                scale: [style.combo_label_zoom * mini * pulse; 2],
-                blend: BlendMode::Alpha,
-                shadow_len: [request.style.shadow_len, -request.style.shadow_len],
-                shadow_color: [0.0, 0.0, 0.0, 0.5],
-            }));
+            push_draw(draws, || {
+                FlatDraw::PreparedInline(FlatPreparedInline {
+                    align: [0.5, 0.0],
+                    offset: [
+                        request.number_xy[0],
+                        request.number_xy[1] + style.combo_label_y,
+                    ],
+                    color,
+                    font: style.combo_label_font,
+                    text,
+                    slot: request.label_text_slot,
+                    align_text: TextAlign::Center,
+                    z: request.style.number_z,
+                    scale: [style.combo_label_zoom * mini * pulse; 2],
+                    blend: BlendMode::Alpha,
+                    shadow_len: [request.style.shadow_len, -request.style.shadow_len],
+                    shadow_color: [0.0, 0.0, 0.0, 0.5],
+                })
+            });
         }
     }
-    draws.push(FlatDraw::PreparedU32(FlatPreparedU32 {
-        align,
-        offset: number_xy,
-        color,
-        font,
-        text: InlineU32Text::new(value),
-        slot: request.number_text_slot,
-        align_text: TextAlign::Center,
-        z: request.style.number_z,
-        scale: [scale, scale],
-        blend: BlendMode::Alpha,
-        shadow_len: [number_shadow, -number_shadow],
-        shadow_color: [0.0, 0.0, 0.0, 0.5],
-    }));
+    push_draw(draws, || {
+        FlatDraw::PreparedU32(FlatPreparedU32 {
+            align,
+            offset: number_xy,
+            color,
+            font,
+            text: InlineU32Text::new(value),
+            slot: request.number_text_slot,
+            align_text: TextAlign::Center,
+            z: request.style.number_z,
+            scale: [scale, scale],
+            blend: BlendMode::Alpha,
+            shadow_len: [number_shadow, -number_shadow],
+            shadow_color: [0.0, 0.0, 0.0, 0.5],
+        })
+    });
 }
 
 fn append_hundred(
@@ -305,36 +311,38 @@ fn append_sprite(
     color: [f32; 4],
     z: i16,
 ) {
-    draws.push(FlatDraw::Sprite(FlatSprite {
-        vertex_color_encoding: Default::default(),
-        center: xy,
-        world_z: 0.0,
-        size: [
-            sprite.native_size[0] * zoom[0].abs(),
-            sprite.native_size[1] * zoom[1].abs(),
-        ],
-        source: sprite.source.clone(),
-        tint: color,
-        glow: [1.0, 1.0, 1.0, 0.0],
-        uv_rect: [0.0, 0.0, 1.0, 1.0],
-        flip_x: zoom[0].is_sign_negative(),
-        flip_y: zoom[1].is_sign_negative(),
-        fade: [0.0; 4],
-        blend: BlendMode::Add,
-        rot_x_deg: 0.0,
-        rot_y_deg: 0.0,
-        rot_z_deg: rotation_deg,
-        z,
-    }));
+    push_draw(draws, || {
+        FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
+            center: xy,
+            world_z: 0.0,
+            size: [
+                sprite.native_size[0] * zoom[0].abs(),
+                sprite.native_size[1] * zoom[1].abs(),
+            ],
+            source: sprite.source.clone(),
+            tint: color,
+            glow: [1.0, 1.0, 1.0, 0.0],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            flip_x: zoom[0].is_sign_negative(),
+            flip_y: zoom[1].is_sign_negative(),
+            fade: [0.0; 4],
+            blend: BlendMode::Add,
+            rot_x_deg: 0.0,
+            rot_y_deg: 0.0,
+            rot_z_deg: rotation_deg,
+            z,
+        })
+    });
 }
 
 fn ease_out_quad(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    (1.0 - t).mul_add(-(1.0 - t), 1.0)
+    (1.0 - t).fma(-(1.0 - t), 1.0)
 }
 
 fn lerp(start: f32, end: f32, t: f32) -> f32 {
-    (end - start).mul_add(t, start)
+    (end - start).fma(t, start)
 }
 
 const fn with_alpha(color: [f32; 4], alpha: f32) -> [f32; 4] {

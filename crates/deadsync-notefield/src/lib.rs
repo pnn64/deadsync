@@ -5,6 +5,7 @@ mod actor_builder;
 mod combo_feedback;
 mod compose;
 mod display_mods;
+mod draw_list;
 mod error_bar;
 mod explosions;
 mod feedback;
@@ -14,6 +15,7 @@ mod frame_hud;
 mod holds;
 mod hud;
 mod judgment_feedback;
+mod lanes;
 mod measure_actors;
 mod measure_lines;
 mod mini_indicator;
@@ -155,7 +157,7 @@ pub(crate) use notes::{
     hold_overlaps_visible_window, lane_hold_window_bounds_by_note_row_from_cursor,
     lane_window_bounds_by_note_row_from_cursor, mine_hides_after_resolution, scroll_travel,
 };
-pub(crate) use noteskin_model::{model_tint, noteskin_model_flat_draw_cached};
+pub(crate) use noteskin_model::{model_tint, push_cached_model_draw};
 
 #[cfg(test)]
 use notes::{find_first_displayed_beat, find_last_displayed_beat, note_itg_row};
@@ -187,7 +189,7 @@ use transforms::{
     appearance_needs_rows, beat_wave_offset, drunk_x_extra, itg_actor_rotation_z, mod_divisor,
     fill_gameplay_lane_effects, gameplay_visual_effect_params, lane_note_transform_cache,
     move_col_extra, note_x_extra, quantize_step, signed_effect_active, sm_scale, tipsy_y_extra,
-    tornado_x_extra, visual_arrow_effect_zoom, visual_confusion_rotation_deg, visual_effect_params_for_col,
+    tornado_x_extra, visual_arrow_effect_zoom, visual_confusion_rotation_deg,
     visual_pulse_inner_zoom, visual_pulse_zoom_for_y, visual_tiny_zoom,
 };
 #[cfg(test)]
@@ -243,11 +245,10 @@ mod tests {
         signed_effect_active, sm_scale, smoothstep01, song_time_ns_delta_seconds,
         song_time_ns_to_seconds, tap_judgment_rows, tap_part_for_note_type, tap_replacement_head,
         timing_window_from_num, tiny_spacing_scale, tipsy_y_extra, tornado_x_extra,
-        visual_arrow_effect_zoom, visual_confusion_rotation_deg, visual_effect_params_for_col,
-        visual_hold_body_needs_z_buffer, visual_hold_head_rotation_z_cached,
-        visual_pulse_inner_zoom, visual_pulse_zoom_for_y, visual_tiny_zoom,
-        visual_use_legacy_hold_sprites, zmod_broken_run_counter_text, zmod_broken_run_end,
-        zmod_combo_glow_color, zmod_combo_glow_pair, zmod_combo_quint_active,
+        visual_arrow_effect_zoom, visual_confusion_rotation_deg, visual_hold_body_needs_z_buffer,
+        visual_hold_head_rotation_z_cached, visual_pulse_inner_zoom, visual_pulse_zoom_for_y,
+        visual_tiny_zoom, visual_use_legacy_hold_sprites, zmod_broken_run_counter_text,
+        zmod_broken_run_end, zmod_combo_glow_color, zmod_combo_glow_pair, zmod_combo_quint_active,
         zmod_combo_rainbow_color, zmod_combo_solid_color, zmod_indicator_default_color,
         zmod_indicator_detailed_color, zmod_layout_ys, zmod_measure_counter_text,
         zmod_mini_indicator_output, zmod_mini_indicator_zoom, zmod_pacemaker_color,
@@ -307,7 +308,7 @@ mod tests {
         note_world_z_cached(
             y,
             super::note_depth_frame_cache(offset, period, 0.0, 480.0),
-            lane_note_transform_cache(
+            &lane_note_transform_cache(
                 0.0,
                 VisualEffectParams {
                     bumpy,
@@ -325,9 +326,9 @@ mod tests {
     ) -> f32 {
         let cache = lane_note_transform_cache(song_beat, params);
         if is_hold_head {
-            visual_hold_head_rotation_z_cached(note_beat, cache)
+            visual_hold_head_rotation_z_cached(note_beat, &cache)
         } else {
-            visual_note_rotation_z_cached(note_beat, cache)
+            visual_note_rotation_z_cached(note_beat, &cache)
         }
     }
     use deadsync_rules::note::{HoldData, MineResult, Note, NoteCountStat};
@@ -1392,11 +1393,11 @@ mod tests {
 
     #[test]
     fn visual_hold_z_buffer_ignores_column_bumpy_like_itg() {
-        assert!(!visual_hold_body_needs_z_buffer(VisualEffectParams {
+        assert!(!visual_hold_body_needs_z_buffer(&VisualEffectParams {
             bumpy: 0.0,
             ..VisualEffectParams::default()
         }));
-        assert!(visual_hold_body_needs_z_buffer(VisualEffectParams {
+        assert!(visual_hold_body_needs_z_buffer(&VisualEffectParams {
             bumpy: 1.0,
             ..VisualEffectParams::default()
         }));
@@ -1450,37 +1451,35 @@ mod tests {
     }
 
     #[test]
-    fn visual_effect_params_for_col_applies_column_mods() {
-        let params = visual_effect_params_for_col(
-            VisualEffectParams {
-                tiny: 0.25,
-                confusion_offset: 0.5,
-                confusion_x_offset: 0.25,
-                confusion_y_offset: -0.5,
-                bumpy: 0.75,
-                ..VisualEffectParams::default()
-            },
-            1,
-            &[9.0, -0.5],
-            &[9.0, f32::NAN],
-            &[9.0, 1.0],
-            &[9.0, -0.25],
-            &[9.0, 0.25],
-        );
+    fn lane_effect_params_apply_column_mods() {
+        let mut visual = VisualEffects {
+            tiny: 0.25,
+            confusion_offset: 0.5,
+            confusion_x_offset: 0.25,
+            confusion_y_offset: -0.5,
+            bumpy: 0.75,
+            ..VisualEffects::default()
+        };
+        visual.tiny_cols[..2].copy_from_slice(&[9.0, -0.5]);
+        visual.confusion_offset_cols[..3].copy_from_slice(&[9.0, f32::NAN, 0.25]);
+        visual.confusion_x_offset_cols[..2].copy_from_slice(&[9.0, 1.0]);
+        visual.confusion_y_offset_cols[..3].copy_from_slice(&[9.0, -0.25, f32::INFINITY]);
+        visual.bumpy_cols[..2].copy_from_slice(&[9.0, 0.25]);
+
+        let params = gameplay_visual_effect_params(&visual, 1);
+        assert_eq!(params.local_col, 1);
         assert!((params.tiny + 0.25).abs() <= 1e-6);
         assert!((params.confusion_offset - 0.5).abs() <= 1e-6);
         assert!((params.confusion_x_offset - 1.25).abs() <= 1e-6);
         assert!((params.confusion_y_offset + 0.75).abs() <= 1e-6);
         assert!((params.bumpy - 1.0).abs() <= 1e-6);
 
-        let params = visual_effect_params_for_col(
-            params, 2, &[0.0], &[0.0, 0.0, 0.25], &[0.0], &[0.0, 0.0, f32::INFINITY], &[0.0],
-        );
-        assert!((params.tiny + 0.25).abs() <= 1e-6);
+        let params = gameplay_visual_effect_params(&visual, 2);
+        assert!((params.tiny - 0.25).abs() <= 1e-6);
         assert!((params.confusion_offset - 0.75).abs() <= 1e-6);
-        assert!((params.confusion_x_offset - 1.25).abs() <= 1e-6);
-        assert!((params.confusion_y_offset + 0.75).abs() <= 1e-6);
-        assert!((params.bumpy - 1.0).abs() <= 1e-6);
+        assert!((params.confusion_x_offset - 0.25).abs() <= 1e-6);
+        assert!((params.confusion_y_offset + 0.5).abs() <= 1e-6);
+        assert!((params.bumpy - 0.75).abs() <= 1e-6);
     }
 
     #[test]
@@ -1507,13 +1506,13 @@ mod tests {
             pulse_inner: -2.0,
             ..VisualEffectParams::default()
         };
-        assert!((visual_pulse_inner_zoom(params) - 0.01).abs() <= 1e-6);
+        assert!((visual_pulse_inner_zoom(&params) - 0.01).abs() <= 1e-6);
 
         let params = VisualEffectParams {
             pulse_inner: 1.0,
             ..VisualEffectParams::default()
         };
-        assert!((visual_pulse_inner_zoom(params) - 1.5).abs() <= 1e-6);
+        assert!((visual_pulse_inner_zoom(&params) - 1.5).abs() <= 1e-6);
     }
 
     #[test]
@@ -1605,7 +1604,7 @@ mod tests {
                     &[0.0; 8],
                     &[TornadoBounds::default(); 8],
                     &[32.0; 8],
-                    params,
+                    &params,
                     0.5,
                     &mut [0.0; 8],
                 ));
@@ -1621,7 +1620,7 @@ mod tests {
                             &[0.0; 8],
                             &[TornadoBounds::default(); 8],
                             &[0.5; 8],
-                            params,
+                            &params,
                             1.0,
                         ),
                         expected
@@ -1637,7 +1636,7 @@ mod tests {
                             &[TornadoBounds::default(); 8],
                             &[],
                             &[32.0; 8],
-                            params,
+                            &params,
                             0.5,
                         ),
                         expected
@@ -1651,7 +1650,7 @@ mod tests {
                 ..NoteXParams::default()
             };
             assert_eq!(
-                note_x_extra(0, 128.0, 0.0, 0.0, &columns, &[], &[], params),
+                note_x_extra(0, 128.0, 0.0, 0.0, &columns, &[], &[], &params),
                 0.0
             );
             assert!(super::fill_static_note_x_offsets(
@@ -1660,7 +1659,7 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                params,
+                &params,
                 1.0,
                 &mut [0.0; 8],
             ));
@@ -1779,7 +1778,7 @@ mod tests {
                     &[0.0],
                     &[TornadoBounds::default()],
                     &[0.5],
-                    params,
+                    &params,
                     1.0,
                 );
                 let cached = super::note_x_offset_cached(
@@ -1792,7 +1791,7 @@ mod tests {
                     &[TornadoBounds::default()],
                     &[],
                     &[32.0],
-                    params,
+                    &params,
                     0.5,
                 );
                 let expected_x = (-96.0 + expected) * 0.5 + 32.0;
@@ -1817,7 +1816,7 @@ mod tests {
                     let z = note_world_z_cached(
                         travel,
                         super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                        lane_note_transform_cache(0.0, z_params),
+                        &lane_note_transform_cache(0.0, z_params),
                     );
                     if expected.is_nan() {
                         assert!(z.is_nan());
@@ -1827,7 +1826,7 @@ mod tests {
                         assert!((z - expected).abs() <= 0.00002);
                     }
                     // Native NeedZBuffer omits TanBumpy, despite its depth.
-                    assert!(!visual_hold_body_needs_z_buffer(z_params));
+                    assert!(!visual_hold_body_needs_z_buffer(&z_params));
                 }
             }
         }
@@ -1847,7 +1846,7 @@ mod tests {
                 &[0.0],
                 &[TornadoBounds::default()],
                 &[0.0],
-                params,
+                &params,
                 1.0,
                 &mut [0.0]
             ));
@@ -2027,7 +2026,7 @@ mod tests {
                 let z = note_world_z_cached(
                     travel,
                     super::note_depth_frame_cache(0.0, 0.0, time, height),
-                    lane_note_transform_cache(0.0, z_params),
+                    &lane_note_transform_cache(0.0, z_params),
                 );
                 let x = note_x_offset(
                     col,
@@ -2038,7 +2037,7 @@ mod tests {
                     &[0.0; 16],
                     &[TornadoBounds::default(); 16],
                     &[0.5; 16],
-                    params,
+                    &params,
                     1.0,
                 );
                 let cached = super::note_x_offset_cached(
@@ -2051,7 +2050,7 @@ mod tests {
                     &[TornadoBounds::default(); 16],
                     &[],
                     &[32.0; 16],
-                    params,
+                    &params,
                     0.5,
                 );
                 if expected.is_infinite() {
@@ -2066,7 +2065,7 @@ mod tests {
                     assert_eq!(x, cached);
                 }
                 // Native NeedZBuffer deliberately omits DrunkZ/TanDrunkZ.
-                assert!(!visual_hold_body_needs_z_buffer(z_params));
+                assert!(!visual_hold_body_needs_z_buffer(&z_params));
             }
         }
         let params = VisualEffectParams {
@@ -2077,7 +2076,7 @@ mod tests {
             note_world_z_cached(
                 0.0,
                 super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                lane_note_transform_cache(0.0, params)
+                &lane_note_transform_cache(0.0, params)
             ),
             0.0
         );
@@ -2092,7 +2091,7 @@ mod tests {
             &[0.0],
             &[TornadoBounds::default()],
             &[0.0],
-            params,
+            &params,
             1.0,
             &mut [0.0]
         ));
@@ -2127,7 +2126,7 @@ mod tests {
             let expected = (-96.0 + expected) * 0.5 + 32.0;
             assert_eq!(
                 note_x_offset(
-                    0, y, 0.0, 0.0, &columns, &inverse, &tornado, &[0.5; 4], params, 1.0
+                    0, y, 0.0, 0.0, &columns, &inverse, &tornado, &[0.5; 4], &params, 1.0
                 ),
                 expected
             );
@@ -2142,7 +2141,7 @@ mod tests {
                     &tornado,
                     &[],
                     &[32.0; 4],
-                    params,
+                    &params,
                     0.5
                 ),
                 expected
@@ -2153,7 +2152,7 @@ mod tests {
                 &inverse,
                 &tornado,
                 &[0.0; 4],
-                params,
+                &params,
                 1.0,
                 &mut [0.0; 4]
             ));
@@ -2181,12 +2180,20 @@ mod tests {
             let expected_x = (-96.0 + expected) * 0.5 + 32.0;
             for actual_x in [
                 note_x_offset(
-                    0, y, 0.0, 0.0, &columns, &inverse, &tornado,
-                    &[0.5; 4], x_params, 1.0,
+                    0, y, 0.0, 0.0, &columns, &inverse, &tornado, &[0.5; 4], &x_params, 1.0,
                 ),
                 super::note_x_offset_cached(
-                    0, y, 0.0, 0.0, &columns, &inverse, &tornado,
-                    &[], &[32.0; 4], x_params, 0.5,
+                    0,
+                    y,
+                    0.0,
+                    0.0,
+                    &columns,
+                    &inverse,
+                    &tornado,
+                    &[],
+                    &[32.0; 4],
+                    &x_params,
+                    0.5,
                 ),
             ] {
                 assert!(
@@ -2195,8 +2202,14 @@ mod tests {
                 );
             }
             assert!(!super::fill_static_note_x_offsets(
-                4, &columns, &inverse, &tornado, &[0.0; 4],
-                x_params, 1.0, &mut [0.0; 4],
+                4,
+                &columns,
+                &inverse,
+                &tornado,
+                &[0.0; 4],
+                &x_params,
+                1.0,
+                &mut [0.0; 4],
             ));
             let params = VisualEffectParams {
                 zigzag_z: amount,
@@ -2208,13 +2221,13 @@ mod tests {
             let actual = note_world_z_cached(
                 y,
                 super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                lane_note_transform_cache(0.0, params),
+                &lane_note_transform_cache(0.0, params),
             );
             assert!(
                 (actual - expected).abs() < 0.00002,
                 "y={y}: {actual} vs {expected}"
             );
-            assert!(visual_hold_body_needs_z_buffer(params));
+            assert!(visual_hold_body_needs_z_buffer(&params));
         }
     }
 
@@ -2254,7 +2267,7 @@ mod tests {
                 ..NoteXParams::default()
             };
             let x = note_x_offset(
-                0, travel, 0.0, 0.0, &columns, &inverse, &tornado, &[0.5; 4], params, 1.0,
+                0, travel, 0.0, 0.0, &columns, &inverse, &tornado, &[0.5; 4], &params, 1.0,
             );
             assert_eq!(x, (-96.0 + expected) * 0.5 + 32.0);
             assert_eq!(
@@ -2268,7 +2281,7 @@ mod tests {
                     &tornado,
                     &[],
                     &[32.0; 4],
-                    params,
+                    &params,
                     0.5,
                 ),
                 x
@@ -2284,11 +2297,11 @@ mod tests {
                 note_world_z_cached(
                     travel,
                     super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                    lane_note_transform_cache(0.0, z_params),
+                    &lane_note_transform_cache(0.0, z_params),
                 ),
                 expected
             );
-            assert!(visual_hold_body_needs_z_buffer(z_params));
+            assert!(visual_hold_body_needs_z_buffer(&z_params));
         }
         let params = NoteXParams {
             square: 0.000000025,
@@ -2300,11 +2313,11 @@ mod tests {
             &inverse,
             &tornado,
             &[0.0; 4],
-            params,
+            &params,
             1.0,
             &mut [0.0; 4],
         ));
-        assert!(visual_hold_body_needs_z_buffer(VisualEffectParams {
+        assert!(visual_hold_body_needs_z_buffer(&VisualEffectParams {
             square_z: params.square,
             ..VisualEffectParams::default()
         }));
@@ -2324,7 +2337,7 @@ mod tests {
             note_world_z_cached(
                 128.0,
                 super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                lane_note_transform_cache(0.0, params),
+                &lane_note_transform_cache(0.0, params),
             ),
             cached_bumpy_z(128.0, 0.75, 0.0, 0.0) - 10.0 - 16.0
         );
@@ -2353,7 +2366,7 @@ mod tests {
                 ..NoteXParams::default()
             };
             let x = note_x_offset(
-                0, travel, 0.0, 0.0, &columns, &inverse, &tornado, &[0.5; 4], x_params, 1.0,
+                0, travel, 0.0, 0.0, &columns, &inverse, &tornado, &[0.5; 4], &x_params, 1.0,
             );
             let cached = super::note_x_offset_cached(
                 0,
@@ -2365,7 +2378,7 @@ mod tests {
                 &tornado,
                 &[],
                 &[32.0; 4],
-                x_params,
+                &x_params,
                 0.5,
             );
             assert_eq!(x, (-96.0 + expected) * 0.5 + 32.0);
@@ -2379,18 +2392,18 @@ mod tests {
                 note_world_z_cached(
                     travel,
                     super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                    lane_note_transform_cache(0.0, z_params)
+                    &lane_note_transform_cache(0.0, z_params)
                 ),
                 expected
             );
-            assert!(visual_hold_body_needs_z_buffer(z_params));
+            assert!(visual_hold_body_needs_z_buffer(&z_params));
             assert!(!super::fill_static_note_x_offsets(
                 4,
                 &columns,
                 &inverse,
                 &tornado,
                 &[32.0; 4],
-                x_params,
+                &x_params,
                 0.5,
                 &mut [0.0; 4]
             ));
@@ -2403,7 +2416,7 @@ mod tests {
         let z = note_world_z_cached(
             128.0,
             super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-            lane_note_transform_cache(0.0, params),
+            &lane_note_transform_cache(0.0, params),
         );
         assert_eq!(z, cached_bumpy_z(128.0, 0.75, 0.0, 0.0) - 10.0);
         let invalid = VisualEffectParams {
@@ -2414,11 +2427,11 @@ mod tests {
             note_world_z_cached(
                 128.0,
                 super::note_depth_frame_cache(0.0, 0.0, 0.0, 480.0),
-                lane_note_transform_cache(0.0, invalid)
+                &lane_note_transform_cache(0.0, invalid)
             ),
             0.0
         );
-        assert!(!visual_hold_body_needs_z_buffer(invalid));
+        assert!(!visual_hold_body_needs_z_buffer(&invalid));
     }
 
     #[test]
@@ -2462,11 +2475,11 @@ mod tests {
             &invert,
             &tornado,
             &move_x,
-            params,
+            &params,
             1.0,
         );
         let base = col_offsets[1]
-            + note_x_extra(1, 0.0, 1.0, 0.0, &col_offsets, &invert, &tornado, params);
+            + note_x_extra(1, 0.0, 1.0, 0.0, &col_offsets, &invert, &tornado, &params);
         assert!((offset - (base * 0.5 + 32.0)).abs() <= 1e-6);
     }
 
@@ -2496,7 +2509,7 @@ mod tests {
                         &invert[..num_cols],
                         &tornado[..num_cols],
                         &move_x_offsets[..num_cols],
-                        params,
+                        &params,
                         tiny_spacing_scale(tiny),
                         &mut offsets,
                     ));
@@ -2510,7 +2523,7 @@ mod tests {
                             &invert[..num_cols],
                             &tornado[..num_cols],
                             &move_x,
-                            params,
+                            &params,
                             tiny,
                         );
                         assert_eq!(
@@ -2544,7 +2557,7 @@ mod tests {
                 &[],
                 &[],
                 &move_x_offsets,
-                params,
+                &params,
                 1.0,
                 &mut offsets,
             ));
@@ -2574,7 +2587,7 @@ mod tests {
             &[],
             &[0.0; 4],
             -16.0,
-            params,
+            &params,
             1.0,
             tipsy_y_extra(2, 0.37, 1.0, 0.0, 0.0),
         );
@@ -2588,7 +2601,7 @@ mod tests {
                 &invert,
                 &tornado,
                 &[0.0; 4],
-                params,
+                &params,
                 0.0,
             );
         let expected_y = 240.0 + tipsy_y_extra(2, 0.37, 1.0, 0.0, 0.0) - 16.0;
@@ -2665,7 +2678,7 @@ mod tests {
                             &tornado_cache[..num_cols],
                             &move_x_offsets[..num_cols],
                             move_y_offsets[local_col],
-                            params,
+                            &params,
                             tiny_spacing_scale(tiny),
                             tipsy_offsets[local_col],
                         );
@@ -2680,7 +2693,7 @@ mod tests {
                                     &invert[..num_cols],
                                     &tornado[..num_cols],
                                     &move_x,
-                                    params,
+                                    &params,
                                     tiny,
                                 ),
                             115.125
@@ -2714,7 +2727,7 @@ mod tests {
             &invert,
             &tornado,
             &move_x,
-            params,
+            &params,
             0.5,
         );
         let expected = 320.0
@@ -2727,7 +2740,7 @@ mod tests {
                 &invert,
                 &tornado,
                 &move_x,
-                params,
+                &params,
                 0.5,
             );
         assert!((x - expected).abs() <= 1e-6);
@@ -2746,7 +2759,7 @@ mod tests {
             &invert,
             &tornado,
             &[0.0; 4],
-            base,
+            &base,
             0.0,
         );
         let right = hold_indicator_column_x(
@@ -2758,7 +2771,7 @@ mod tests {
             &invert,
             &tornado,
             &[0.0; 4],
-            base,
+            &base,
             0.0,
         );
         assert!((left - 65.4).abs() <= 1e-5);
@@ -2774,7 +2787,7 @@ mod tests {
             &invert,
             &tornado,
             &[0.0; 4],
-            flipped,
+            &flipped,
             0.0,
         );
         assert!((flipped_left - 180.6).abs() <= 1e-5);
@@ -2786,7 +2799,7 @@ mod tests {
             confusion_offset: std::f32::consts::FRAC_PI_2,
             ..VisualEffectParams::default()
         };
-        assert!((visual_confusion_rotation_deg(0.0, params) + 90.0).abs() <= 1e-6);
+        assert!((visual_confusion_rotation_deg(0.0, &params) + 90.0).abs() <= 1e-6);
     }
 
     #[test]
@@ -2802,7 +2815,7 @@ mod tests {
         assert_eq!(move_col_extra(&visual.move_x_cols, 1), 32.0);
         assert_eq!(move_col_extra(&visual.move_y_cols, 1), -16.0);
         assert!(
-            (visual_confusion_rotation_deg(0.0, gameplay_visual_effect_params(&visual, 1)) + 90.0)
+            (visual_confusion_rotation_deg(0.0, &gameplay_visual_effect_params(&visual, 1)) + 90.0)
                 .abs()
                 <= 1e-6
         );
@@ -2915,9 +2928,9 @@ mod tests {
         };
         let hold_rotation = cached_note_rotation(6.75, 3.5, true, params);
         let tap_rotation = cached_note_rotation(6.75, 3.5, false, params);
-        let expected = visual_confusion_rotation_deg(3.5, params);
+        let expected = visual_confusion_rotation_deg(3.5, &params);
         let cached =
-            visual_hold_head_rotation_z_cached(6.75, lane_note_transform_cache(3.5, params));
+            visual_hold_head_rotation_z_cached(6.75, &lane_note_transform_cache(3.5, params));
 
         assert!((hold_rotation - expected).abs() <= 1e-6);
         assert_eq!(cached.to_bits(), hold_rotation.to_bits());
@@ -3022,7 +3035,9 @@ mod tests {
             for enabled in [false, true] {
                 visual.dizzy_holds = enabled;
                 let params = super::gameplay_visual_effect_params(&visual, 9);
-                assert!((visual_confusion_rotation_deg(song, params) + expected[0]).abs() < 0.0001);
+                assert!(
+                    (visual_confusion_rotation_deg(song, &params) + expected[0]).abs() < 0.0001
+                );
                 let tap = cached_note_rotation(note, song, false, params);
                 let head = cached_note_rotation(note, song, true, params);
                 assert!((tap + expected[1]).abs() < 0.0001, "tap {note}, {song}");
@@ -3217,7 +3232,7 @@ mod tests {
                     &cols,
                     &[0.0; 4],
                     &[TornadoBounds::default(); 4],
-                    params,
+                    &params,
                 );
                 assert!((actual - expected).abs() < 0.0001, "column {col}: {actual}");
             }
@@ -3272,7 +3287,7 @@ mod tests {
                 0,
                 0.0,
                 0.0,
-                NoteXParams {
+                &NoteXParams {
                     screen_height: 480.0,
                     drunk: 0.0,
                     ..NoteXParams::default()
@@ -3285,7 +3300,7 @@ mod tests {
                 0,
                 0.0,
                 0.0,
-                NoteXParams {
+                &NoteXParams {
                     screen_height: 480.0,
                     drunk: f32::NAN,
                     ..NoteXParams::default()
@@ -3298,7 +3313,7 @@ mod tests {
                 0,
                 0.0,
                 0.0,
-                NoteXParams {
+                &NoteXParams {
                     screen_height: 480.0,
                     drunk: -1.0,
                     ..NoteXParams::default()
@@ -3347,10 +3362,10 @@ mod tests {
             // Tiny pulls tracks together, then MoveX translates each lane.
             let expected = value("x") * 0.5 + 32.0;
             let direct = note_x_offset(
-                col, travel, 0.0, 0.0, columns, &[0.0; 4], &bounds, &[0.5; 4], params, 1.0,
+                col, travel, 0.0, 0.0, columns, &[0.0; 4], &bounds, &[0.5; 4], &params, 1.0,
             );
             let cached = super::note_x_offset_cached(
-                col, travel, 0.0, 0.0, columns, &[0.0; 4], &bounds, &caches, &[32.0; 4], params,
+                col, travel, 0.0, 0.0, columns, &[0.0; 4], &bounds, &caches, &[32.0; 4], &params,
                 0.5,
             );
             assert!((direct - expected).abs() < 0.00005, "{v}: direct={direct}");
@@ -3362,7 +3377,7 @@ mod tests {
                     &[0.0; 4],
                     &bounds,
                     &[32.0; 4],
-                    NoteXParams {
+                    &NoteXParams {
                         tornado: 0.0,
                         ..params
                     },
@@ -3407,7 +3422,7 @@ mod tests {
             &col_offsets,
             &invert,
             &tornado,
-            NoteXParams {
+            &NoteXParams {
                 screen_height: 480.0,
                 flip: 1.0,
                 tornado: 0.0,
@@ -3433,7 +3448,7 @@ mod tests {
             &col_offsets,
             &invert,
             &tornado,
-            NoteXParams {
+            &NoteXParams {
                 screen_height: 480.0,
                 tornado: 0.0,
                 drunk: -1.0,

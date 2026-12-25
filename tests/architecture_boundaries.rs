@@ -13683,7 +13683,7 @@ fn canonical_notefield_keeps_internal_composition_helpers_crate_private() {
         ("transforms.rs", "fn visual_arrow_effect_zoom"),
         ("transforms.rs", "fn visual_dizzy_rotation_deg"),
         ("transforms.rs", "fn visual_note_rotation_z"),
-        ("transforms.rs", "fn visual_effect_params_for_col"),
+        ("transforms.rs", "fn select_effect_lane"),
         ("transforms.rs", "fn smoothstep01"),
         ("transforms.rs", "fn compute_invert_distances"),
         ("transforms.rs", "fn compute_tornado_bounds"),

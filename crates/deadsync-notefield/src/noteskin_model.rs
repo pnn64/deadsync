@@ -1,6 +1,9 @@
+use crate::draw_list::push_draw;
 use crate::note_animation::NoteAnimationSamples;
 use crate::note_layers::NoteLayerPlan;
 use crate::notes::LaneWindowCursor;
+use deadlib_math::Fma;
+use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3, Vec4};
 use deadlib_present::actors::{Actor, FlatDraw, FlatTexturedMesh, MeshEnvironment, SizeSpec};
 use deadlib_present::compose::flat_mesh_supports_affine_placement;
 use deadlib_render_core::{BlendMode, CullMode, TMeshCacheKey, TexturedMeshVertex};
@@ -9,7 +12,6 @@ use deadsync_noteskin::{
     ModelDrawState, ModelMesh, ModelTweenCursor, NoteskinRuntime, NoteskinSlot,
     model_vertex_for_sprite,
 };
-use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3, Vec4};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -742,7 +744,7 @@ pub(crate) fn scaled_note_layer_size(
 
 #[inline]
 pub(crate) fn rotated_model_note_offset([x, y]: [f32; 2], [sin_r, cos_r]: [f32; 2]) -> [f32; 2] {
-    [y.mul_add(-sin_r, x * cos_r), y.mul_add(cos_r, x * sin_r)]
+    [y.fma(-sin_r, x * cos_r), y.fma(cos_r, x * sin_r)]
 }
 
 #[inline(always)]
@@ -756,10 +758,7 @@ const fn model_blend(draw: ModelDrawState, blend: BlendMode) -> BlendMode {
 
 #[inline(always)]
 fn model_draw_transform(model_size: [f32; 2], affine: Matrix4) -> Matrix4 {
-    let focal = model_size[0]
-        .max(model_size[1])
-        .mul_add(6.0, 0.0)
-        .max(180.0);
+    let focal = model_size[0].max(model_size[1]).fma(6.0, 0.0).max(180.0);
     let inv_focal = focal.recip();
     Matrix4::from_cols(
         Vec4::new(
@@ -784,7 +783,7 @@ fn model_draw_transform(model_size: [f32; 2], affine: Matrix4) -> Matrix4 {
             affine.w_axis.x,
             -affine.w_axis.y,
             0.0,
-            affine.w_axis.z.mul_add(-inv_focal, 1.0),
+            affine.w_axis.z.fma(-inv_focal, 1.0),
         ),
     )
 }
@@ -868,14 +867,14 @@ fn sm_rotation_xyz(rot_x_deg: f32, rot_y_deg: f32, rot_z_deg: f32) -> Matrix4 {
     Matrix4::from_cols(
         Vec4::new(
             cos_z * cos_y,
-            sin_z.mul_add(cos_x, cos_z * sin_y * sin_x),
-            sin_z.mul_add(-sin_x, cos_z * sin_y * cos_x),
+            sin_z.fma(cos_x, cos_z * sin_y * sin_x),
+            sin_z.fma(-sin_x, cos_z * sin_y * cos_x),
             0.0,
         ),
         Vec4::new(
             -sin_z * cos_y,
-            cos_z.mul_add(cos_x, -sin_z * sin_y * sin_x),
-            cos_z.mul_add(-sin_x, -sin_z * sin_y * cos_x),
+            cos_z.fma(cos_x, -sin_z * sin_y * sin_x),
+            cos_z.fma(-sin_x, -sin_z * sin_y * cos_x),
             0.0,
         ),
         Vec4::new(-sin_y, cos_y * sin_x, cos_y * cos_x, 0.0),
@@ -979,47 +978,53 @@ fn actor_from_vertices<S: NoteskinSlot>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn flat_from_vertices(
-    properties: FlatModelProperties,
+fn push_flat_mesh(
+    draws: &mut Vec<FlatDraw>,
+    properties: &FlatModelProperties,
     texture: Arc<str>,
     xy: [f32; 2],
-    tint: [f32; 4],
+    tint: &[f32; 4],
     vertices: Arc<[TexturedMeshVertex]>,
     geom_cache_key: TMeshCacheKey,
-    transform: (Matrix4, bool),
-    environment: Option<deadlib_present::actors::MeshEnvironment>,
+    transform: &(Matrix4, bool),
     uv_scale: [f32; 2],
     uv_offset: [f32; 2],
     uv_tex_shift: [f32; 2],
     blend: BlendMode,
     z: i16,
-) -> FlatTexturedMesh {
-    let (local_transform, direct_affine_placement) = transform;
-    FlatTexturedMesh {
-        vertex_color_encoding: Default::default(),
-        environment,
-        offset: xy,
-        world_z: 0.0,
-        local_transform,
-        direct_affine_placement,
-        texture: texture.into(),
-        tint,
-        glow: [1.0, 1.0, 1.0, 0.0],
-        vertices: deadlib_present::actors::FlatMeshVertices::Shared(vertices),
-        geom_cache_key,
-        uv_scale,
-        uv_offset,
-        uv_tex_shift,
-        depth_test: properties.depth,
-        depth_write: properties.depth,
-        depth_test_on_fail: false,
-        clear_depth: false,
-        clear_depth_after: false,
-        cull_mode: properties.cull_mode,
-        blend,
-        z,
-    }
+    world_z: f32,
+) {
+    let (local_transform, direct_affine_placement) = *transform;
+    push_draw(draws, || {
+        FlatDraw::TexturedMesh(FlatTexturedMesh {
+            vertex_color_encoding: Default::default(),
+            // Few materials map an environment, and its state is most of the mesh.
+            // `set_last_environment` fills it in place for those that do.
+            environment: None,
+            offset: xy,
+            world_z,
+            local_transform,
+            direct_affine_placement,
+            texture: texture.into(),
+            tint: *tint,
+            glow: [1.0, 1.0, 1.0, 0.0],
+            vertices: deadlib_present::actors::FlatMeshVertices::Shared(vertices),
+            geom_cache_key,
+            uv_scale,
+            uv_offset,
+            uv_tex_shift,
+            depth_test: properties.depth,
+            depth_write: properties.depth,
+            depth_test_on_fail: false,
+            clear_depth: false,
+            clear_depth_after: false,
+            cull_mode: properties.cull_mode,
+            blend,
+            z,
+        })
+    });
 }
 
 #[inline(always)]
@@ -1168,43 +1173,63 @@ pub(crate) fn compose_plain_model_note<S: NoteskinSlot>(
         .note_animation
         .note_uv(slot, phase, elapsed, translation);
     let (uv_scale, uv_offset, uv_tex_shift) = slot.model_uv_params(uv);
-    let environment = material.has_environment.then(|| {
-        mesh_environment(
-            template.transform.0,
-            material.additive,
-            uv_scale,
-            uv_tex_shift,
-        )
-    });
     if cache.collect_hit_stats {
         cache.stats.hits = cache.stats.hits.saturating_add(1);
         cache.frame_stats.hits = cache.frame_stats.hits.saturating_add(1);
     }
-    let mut mesh = flat_from_vertices(
-        state.properties,
+    push_flat_mesh(
+        draws,
+        &state.properties,
         material.diffuse,
         [
             center[0] + template.offset[0],
             center[1] + template.offset[1],
         ],
-        template.tint,
+        &template.tint,
         Arc::clone(&geometry.vertices),
         geometry.key,
-        template.transform,
-        environment,
+        &template.transform,
         uv_scale,
         uv_offset,
         uv_tex_shift,
         template.blend,
         z,
+        world_z,
     );
-    mesh.world_z = world_z;
-    draws.push(FlatDraw::TexturedMesh(mesh));
+    if material.has_environment {
+        set_last_environment(
+            draws,
+            template.transform.0,
+            material.additive,
+            uv_scale,
+            uv_tex_shift,
+        );
+    }
     true
 }
 
+#[inline(never)]
+fn set_last_environment(
+    draws: &mut [FlatDraw],
+    transform: Matrix4,
+    additive: Option<(Arc<str>, [f32; 4])>,
+    uv_scale: [f32; 2],
+    uv_tex_shift: [f32; 2],
+) {
+    if let Some(FlatDraw::TexturedMesh(mesh)) = draws.last_mut() {
+        mesh.environment = Some(mesh_environment(
+            transform,
+            additive,
+            uv_scale,
+            uv_tex_shift,
+        ));
+    }
+}
+
+/// Append a slot's Model, or return false when the slot draws no Model.
 #[inline(always)]
-pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
+pub(crate) fn push_cached_model_draw<S: NoteskinSlot>(
+    draws: &mut Vec<FlatDraw>,
     slot: &S,
     draw: ModelDrawState,
     xy: [f32; 2],
@@ -1214,13 +1239,16 @@ pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
     color: [f32; 4],
     blend: BlendMode,
     z: i16,
+    world_z: f32,
     cache: &mut ModelMeshCache,
     slot_index: Option<SlotCacheIndex>,
     slot_pose_is_unmodified: bool,
-) -> Option<FlatTexturedMesh> {
-    let model = slot.model()?;
+) -> bool {
+    let Some(model) = slot.model() else {
+        return false;
+    };
     if !draw.visible || model.vertices.is_empty() {
-        return None;
+        return false;
     }
 
     let tint = deadsync_noteskin::model_unlit_color(model.material, model_tint(color, draw));
@@ -1245,24 +1273,71 @@ pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
         )
     };
     let (uv_scale, uv_offset, uv_tex_shift) = slot.model_uv_params(uv_rect);
-    let environment = material.has_environment.then(|| {
-        mesh_environment(transform.0, material.additive, uv_scale, uv_tex_shift)
-    });
-    Some(flat_from_vertices(
-        properties,
+    push_flat_mesh(
+        draws,
+        &properties,
         material.diffuse,
         xy,
-        tint,
+        &tint,
         vertices,
         geom_cache_key,
-        transform,
-        environment,
+        &transform,
         uv_scale,
         uv_offset,
         uv_tex_shift,
         model_blend(draw, blend),
         z,
-    ))
+        world_z,
+    );
+    if material.has_environment {
+        set_last_environment(
+            draws,
+            transform.0,
+            material.additive,
+            uv_scale,
+            uv_tex_shift,
+        );
+    }
+    true
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn noteskin_model_flat_draw_cached<S: NoteskinSlot>(
+    slot: &S,
+    draw: ModelDrawState,
+    xy: [f32; 2],
+    size: [f32; 2],
+    uv_rect: [f32; 4],
+    rotation_deg: f32,
+    color: [f32; 4],
+    blend: BlendMode,
+    z: i16,
+    cache: &mut ModelMeshCache,
+    slot_index: Option<SlotCacheIndex>,
+    slot_pose_is_unmodified: bool,
+) -> Option<FlatTexturedMesh> {
+    let mut draws = Vec::new();
+    push_cached_model_draw(
+        &mut draws,
+        slot,
+        draw,
+        xy,
+        size,
+        uv_rect,
+        rotation_deg,
+        color,
+        blend,
+        z,
+        0.0,
+        cache,
+        slot_index,
+        slot_pose_is_unmodified,
+    )
+    .then(|| match draws.pop() {
+        Some(FlatDraw::TexturedMesh(mesh)) => mesh,
+        other => panic!("expected one mesh, got {other:?}"),
+    })
 }
 
 pub fn noteskin_model_actor_from_draw_depth_sorted_affine_cached_geometry<S: NoteskinSlot>(

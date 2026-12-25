@@ -1,7 +1,9 @@
+use crate::draw_list::push_draw;
 use crate::{
     NoteXParams, TornadoBounds, beat_factor, compute_active_note_geometry, fill_lane_col_offsets,
     held_miss_zoom, hold_indicator_column_x, player_metric_y,
 };
+use deadlib_math::Fma;
 use deadlib_present::actors::{FlatDraw, FlatSprite, SpriteSource};
 use deadlib_render_core::BlendMode;
 use deadsync_core::hud_style::{HoldFeedbackStyle, JudgmentFeedbackStyle, TapFeedbackTween};
@@ -190,13 +192,13 @@ fn tap_judgment_scale(
         };
     let scale = if elapsed < settle_duration {
         let t = elapsed / settle_duration;
-        let ease = (1.0 - t).mul_add(-(1.0 - t), 1.0);
-        start_scale.map(|start| (resting_scale - start).mul_add(ease, start))
+        let ease = (1.0 - t).fma(-(1.0 - t), 1.0);
+        start_scale.map(|start| (resting_scale - start).fma(ease, start))
     } else if elapsed < shrink_start {
         [resting_scale; 2]
     } else {
         let t = (elapsed - shrink_start) / shrink_duration;
-        [resting_scale * t.mul_add(-t, 1.0); 2]
+        [resting_scale * t.fma(-t, 1.0); 2]
     };
     Some(scale.map(|axis| axis * zoom_mod))
 }
@@ -386,7 +388,7 @@ fn indicator_x(
         invert,
         tornado,
         &request.visual.move_x_cols,
-        NoteXParams {
+        &NoteXParams {
             screen_height: request.screen_height,
             tornado: request.visual.tornado,
             tornado_period: request.visual.tornado_period,
@@ -465,24 +467,26 @@ fn append_sprite(
     uv_rect: [f32; 4],
     tint: [f32; 4],
 ) {
-    draws.push(FlatDraw::Sprite(FlatSprite {
-        vertex_color_encoding: Default::default(),
-        center,
-        world_z: 0.0,
-        size,
-        source,
-        tint,
-        glow: [1.0, 1.0, 1.0, 0.0],
-        uv_rect,
-        flip_x: false,
-        flip_y: false,
-        fade: [0.0; 4],
-        blend: BlendMode::Alpha,
-        rot_x_deg: 0.0,
-        rot_y_deg: 0.0,
-        rot_z_deg,
-        z,
-    }));
+    push_draw(draws, || {
+        FlatDraw::Sprite(FlatSprite {
+            vertex_color_encoding: Default::default(),
+            center,
+            world_z: 0.0,
+            size,
+            source,
+            tint,
+            glow: [1.0, 1.0, 1.0, 0.0],
+            uv_rect,
+            flip_x: false,
+            flip_y: false,
+            fade: [0.0; 4],
+            blend: BlendMode::Alpha,
+            rot_x_deg: 0.0,
+            rot_y_deg: 0.0,
+            rot_z_deg,
+            z,
+        })
+    });
 }
 
 #[inline(always)]
@@ -1210,7 +1214,7 @@ mod tests {
             &invert,
             &tornado,
             &request.visual.move_x_cols,
-            params,
+            &params,
             request.visual.tiny,
         );
         let swapped = hold_indicator_column_x(
@@ -1222,7 +1226,7 @@ mod tests {
             &invert,
             &tornado,
             &request.visual.move_x_cols,
-            params,
+            &params,
             request.visual.tiny,
         );
 

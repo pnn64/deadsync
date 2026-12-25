@@ -1,4 +1,4 @@
-use crate::{Mat4, Vec3, Vec4};
+use crate::{Fma, Mat4, Vec3, Vec4};
 
 #[test]
 fn column_storage_matches_renderer_uploads() {
@@ -44,4 +44,103 @@ fn precise_change_of_basis_preserves_perspective_depth() {
         (actual - expected).abs().max_element() < 0.003,
         "{actual:?} vs {expected:?}"
     );
+}
+
+#[test]
+fn fma_rounds_once_like_the_runtime() {
+    let same = |x: f32, a: f32, b: f32| {
+        let (actual, expected) = (x.fma(a, b), x.mul_add(a, b));
+        assert!(
+            actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan()),
+            "{x:e} * {a:e} + {b:e}: {actual:e}, expected {expected:e}"
+        );
+    };
+    let tiny = f32::from_bits(1);
+    // These products lie exactly between two f32 values and the addend moves
+    // them off it by less than an f64 can hold, first down and then up. Rounding
+    // the f64 sum would pick the even neighbor, which is the wrong one.
+    let ulp = f32::EPSILON;
+    same(1.0 + ulp, 1.5, -tiny);
+    same(1.0 + 3.0 * ulp, 1.5, tiny);
+    // The same products without an addend are true ties.
+    same(1.0 + ulp, 1.5, 0.0);
+    same(1.0 + 3.0 * ulp, 1.5, 0.0);
+    // Subnormal results have the same trap at half the smallest step: this
+    // product is just below it, so the sum must round down to the addend.
+    let half = 2.0_f32.powi(-75);
+    let addend = f32::from_bits(0x0040_0001);
+    assert_eq!(
+        (half * (1.0 + ulp))
+            .fma(half * (1.0 - ulp), addend)
+            .to_bits(),
+        addend.to_bits()
+    );
+
+    let special = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        3.0,
+        tiny,
+        -tiny,
+        1.0e-30,
+        f32::EPSILON,
+        f32::MIN_POSITIVE,
+        f32::MAX,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    for x in special {
+        for a in special {
+            for b in special {
+                same(x, a, b);
+            }
+        }
+    }
+
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for case in 0..200_000 {
+        let (wide, extra) = (next(), next());
+        let (low, high) = (wide as u32, (wide >> 32) as u32);
+        let bits = f32::from_bits;
+        match case % 5 {
+            // Any bit pattern.
+            0 => same(bits(low), bits(high), bits(extra as u32)),
+            // Fixed-point values, which often tie exactly.
+            1 => same(
+                f32::from(low as i16) / 256.0,
+                f32::from(high as i16) / 1024.0,
+                f32::from(extra as i16) / 64.0,
+            ),
+            // Short mantissas with an addend many exponents away.
+            2 => {
+                let (x, a) = (
+                    bits(0x3f80_0000 | (low & 0x7ff) << 12),
+                    bits(0x3f80_0000 | (high & 0x7ff) << 12),
+                );
+                same(x, a, x * a * ((extra % 60) as f32 - 30.0).exp2());
+            }
+            // Cancellation.
+            3 => {
+                let (x, a) = (bits(low), bits(high));
+                let near = (x * a).to_bits().wrapping_add((extra % 5) as u32);
+                same(x, a, -bits(near.wrapping_sub(2)));
+            }
+            // Results around and below the smallest normal value.
+            _ => same(
+                bits(low & 0x9fff_ffff),
+                bits(high & 0x9fff_ffff | 0x2000_0000),
+                bits(extra as u32 & 0x80ff_ffff),
+            ),
+        }
+    }
 }
