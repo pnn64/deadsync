@@ -933,8 +933,30 @@ impl GameplayReceptorFeedbackState {
         self.target_step_pressed = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn tick(
+        &mut self,
+        noteskin_effects: &GameplayNoteskinEffects,
+        num_cols: usize,
+        num_players: usize,
+        cols_per_player: usize,
+        input_lane_counts: &[u16; MAX_COLS],
+        delta_time: f32,
+    ) {
+        if self.glow_active != 0 || self.bop_active != 0 {
+            self.tick_active(
+                noteskin_effects,
+                num_cols,
+                num_players,
+                cols_per_player,
+                input_lane_counts,
+                delta_time,
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn tick_active(
         &mut self,
         noteskin_effects: &GameplayNoteskinEffects,
         num_cols: usize,

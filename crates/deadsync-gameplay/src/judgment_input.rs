@@ -442,6 +442,7 @@ pub fn gameplay_input_log_enabled() -> bool {
     deadlib_log::log_enabled!(deadlib_log::Level::Debug)
 }
 
+#[inline(always)]
 pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
     state: &mut GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta>,
     trace_enabled: bool,
@@ -450,10 +451,20 @@ pub fn process_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
 ) where
     Profile: GameplayProfileData,
 {
-    if state.pending_input_is_empty() {
-        return;
+    if !state.pending_input_is_empty() {
+        process_pending_input_edges(state, trace_enabled, phase_timings, song_clock);
     }
+}
 
+#[inline(never)]
+fn process_pending_input_edges<Profile, OverlayActor, CapturedActor, StateDelta>(
+    state: &mut GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta>,
+    trace_enabled: bool,
+    phase_timings: &mut GameplayUpdatePhaseTimings,
+    song_clock: SongClockSnapshot,
+) where
+    Profile: GameplayProfileData,
+{
     let input_log = gameplay_input_log_enabled();
     let mut pending_edges = std::mem::take(&mut state.pending_input.edges);
     let batch_len = pending_edges.len();

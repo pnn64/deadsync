@@ -1219,6 +1219,7 @@ where
             song_lua_fail_types: [None; MAX_PLAYERS],
             song_lua_player_options: [None; MAX_PLAYERS],
             settled_notefield_options: [None; MAX_PLAYERS],
+            options_moved: false,
             #[cfg(any(test, feature = "test-support"))]
             replay_player_option_clock_deltas: None,
             attacks: {

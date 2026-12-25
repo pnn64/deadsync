@@ -60,23 +60,55 @@ pub fn approach_attack_value(
     delta_time: f32,
     unit_scale: f32,
 ) {
+    approach_set_value(current, target, base, speed, delta_time, unit_scale);
+}
+
+/// Moves one option toward its target, or back to `base` without one.
+///
+/// Returns whether it is at rest: with the same target, another step of any
+/// length leaves it as it is.
+#[inline(never)]
+fn approach_set_value(
+    current: &mut Option<f32>,
+    target: Option<f32>,
+    base: f32,
+    speed: Option<f32>,
+    delta_time: f32,
+    unit_scale: f32,
+) -> bool {
     let target = target.filter(|value| value.is_finite());
     let speed = speed.filter(|value| value.is_finite());
     if target.is_some() && speed.is_none() {
         // Direct Lua snapshots already contain Current, not an approach target.
         *current = target;
-        return;
+        return true;
     }
     // PlayerState rebuilds Song options when an attack expires. Current keeps
     // approaching the Stage value at its default speed instead of disappearing.
     let step = delta_time.max(0.0) * speed.unwrap_or(1.0).max(0.0) * unit_scale;
     let mut value = current.filter(|value| value.is_finite()).unwrap_or(base);
-    approach_f32(&mut value, target.unwrap_or(base), step);
-    *current = if target.is_none() && value == base {
+    let goal = target.unwrap_or(base);
+    approach_f32(&mut value, goal, step);
+    let arrived = value == goal;
+    *current = if target.is_none() && arrived {
         None
     } else {
         Some(value)
     };
+    arrived
+}
+
+/// `approach_set_value` for an option that is usually unset and at rest.
+#[inline(always)]
+fn approach_option(
+    current: &mut Option<f32>,
+    target: Option<f32>,
+    base: f32,
+    speed: Option<f32>,
+    delta_time: f32,
+) -> bool {
+    (current.is_none() && target.is_none())
+        || approach_set_value(current, target, base, speed, delta_time, 1.0)
 }
 
 #[inline(always)]
@@ -86,8 +118,8 @@ pub fn approach_attack_mini_percent_to_target(
     base: f32,
     speed: Option<f32>,
     delta_time: f32,
-) {
-    approach_attack_value(current, target, base, speed, delta_time, 100.0);
+) -> bool {
+    approach_set_value(current, target, base, speed, delta_time, 100.0)
 }
 
 #[inline(always)]
@@ -156,6 +188,7 @@ const VISUAL_MASK_BIT_TORNADO: u16 = 1u16 << 6;
 const VISUAL_MASK_BIT_TIPSY: u16 = 1u16 << 7;
 const VISUAL_MASK_BIT_BUMPY: u16 = 1u16 << 8;
 const VISUAL_MASK_BIT_BEAT: u16 = 1u16 << 9;
+const VISUAL_MASK_BITS: u16 = (VISUAL_MASK_BIT_BEAT << 1) - 1;
 const APPEARANCE_MASK_BIT_HIDDEN: u8 = 1u8 << 0;
 const APPEARANCE_MASK_BIT_SUDDEN: u8 = 1u8 << 1;
 const APPEARANCE_MASK_BIT_STEALTH: u8 = 1u8 << 2;
@@ -188,7 +221,55 @@ impl AccelOverrides {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Visits every amount in `VisualOverrides`: the plain options, in groups that
+/// are tested together, then the per-column options.
+///
+/// A chart changes a few of these at a time, so callers skip a whole group when
+/// nothing in it is set instead of handling over 250 options one by one.
+macro_rules! visual_override_fields {
+    ($visit:ident) => {
+        $visit! {
+            [drunk drunk_offset drunk_speed drunk_period dizzy twirl roll parabola_x]
+            [attenuate_x parabola_y attenuate_y mod_timer_mult mod_timer_offset bumpy_x
+                bumpy_x_offset bumpy_x_period]
+            [tan_bumpy tan_bumpy_offset tan_bumpy_period tan_bumpy_x tan_bumpy_x_offset
+                tan_bumpy_x_period drunk_z drunk_z_offset]
+            [drunk_z_speed drunk_z_period tan_drunk tan_drunk_offset tan_drunk_speed
+                tan_drunk_period tan_drunk_z tan_drunk_z_offset]
+            [tan_drunk_z_speed tan_drunk_z_period draw_size draw_size_back square digital
+                square_offset digital_steps]
+            [digital_offset square_period digital_period square_z zigzag zigzag_z
+                square_z_offset zigzag_offset]
+            [zigzag_z_offset square_z_period zigzag_period zigzag_z_period xmode bounce
+                bounce_period bounce_offset]
+            [tornado_period tornado_offset parabola_z attenuate_z confusion confusion_offset
+                confusion_x_offset flip]
+            [invert tornado tipsy tipsy_offset tipsy_speed tiny bumpy bumpy_offset]
+            [bumpy_period pulse_inner pulse_outer pulse_period beat_period shrink_linear
+                shrink_mult bounce_z]
+            [bounce_z_offset bounce_z_period digital_z digital_z_offset digital_z_period
+                digital_z_steps tornado_z tornado_z_offset]
+            [tornado_z_period sawtooth sawtooth_period sawtooth_z sawtooth_z_period
+                confusion_x confusion_y confusion_y_offset]
+            [beat_offset beat_mult beat_y beat_y_offset beat_y_mult beat_y_period beat_z
+                beat_z_offset]
+            [beat_z_mult beat_z_period pulse_offset beat random_speed]
+            ;
+            confusion_offset_cols confusion_x_offset_cols confusion_y_offset_cols
+            bumpy_cols tiny_cols move_x_cols
+            move_y_cols move_z_cols
+        }
+    };
+}
+
+#[inline(always)]
+fn any_column_set(columns: &[Option<f32>; MAX_COLS]) -> bool {
+    columns
+        .iter()
+        .fold(false, |set, column| set | column.is_some())
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct VisualOverrides {
     pub mod_timer_type: Option<ModTimerType>,
     pub dizzy_holds: Option<bool>,
@@ -441,130 +522,67 @@ impl Default for VisualOverrides {
     }
 }
 
+// A field missing from `visual_override_fields` would never move, so the list
+// has to account for the whole struct; the rest is its four switches.
+const _: () = {
+    macro_rules! count {
+        ($([$($field:ident)*])* ; $($column:ident)*) => {
+            [$($(stringify!($field),)*)*].len() + [$(stringify!($column),)*].len() * MAX_COLS
+        };
+    }
+    let amounts = visual_override_fields!(count);
+    assert!(size_of::<VisualOverrides>() == amounts * size_of::<Option<f32>>() + 4);
+};
+
+impl PartialEq for VisualOverrides {
+    fn eq(&self, other: &Self) -> bool {
+        if self.mod_timer_type != other.mod_timer_type
+            || self.dizzy_holds != other.dizzy_holds
+            || self.z_buffer != other.z_buffer
+            || self.cosecant != other.cosecant
+        {
+            return false;
+        }
+        // Most groups are unset on both sides, which needs no comparison.
+        macro_rules! compare {
+            ($([$($field:ident)*])* ; $($column:ident)*) => {
+                $(if false $(| self.$field.is_some() | other.$field.is_some())* {
+                    if $(self.$field != other.$field)||* {
+                        return false;
+                    }
+                })*
+                $(if (any_column_set(&self.$column) | any_column_set(&other.$column))
+                    && self.$column != other.$column
+                {
+                    return false;
+                })*
+            };
+        }
+        visual_override_fields!(compare);
+        true
+    }
+}
+
 impl VisualOverrides {
     #[inline(always)]
     pub fn any(self) -> bool {
-        self.mod_timer_type.is_some()
-            || self.dizzy_holds.is_some()
-            || self.z_buffer.is_some()
-            || self.cosecant.is_some()
-            || self.drunk.is_some()
-            || self.drunk_offset.is_some()
-            || self.drunk_speed.is_some()
-            || self.drunk_period.is_some()
-            || self.dizzy.is_some()
-            || self.twirl.is_some()
-            || self.roll.is_some()
-            || self.parabola_x.is_some()
-            || self.attenuate_x.is_some()
-            || self.parabola_y.is_some()
-            || self.attenuate_y.is_some()
-            || self.mod_timer_mult.is_some()
-            || self.mod_timer_offset.is_some()
-            || self.bumpy_x.is_some()
-            || self.bumpy_x_offset.is_some()
-            || self.bumpy_x_period.is_some()
-            || self.tan_bumpy.is_some()
-            || self.tan_bumpy_offset.is_some()
-            || self.tan_bumpy_period.is_some()
-            || self.tan_bumpy_x.is_some()
-            || self.tan_bumpy_x_offset.is_some()
-            || self.tan_bumpy_x_period.is_some()
-            || self.drunk_z.is_some()
-            || self.drunk_z_offset.is_some()
-            || self.drunk_z_speed.is_some()
-            || self.drunk_z_period.is_some()
-            || self.tan_drunk.is_some()
-            || self.tan_drunk_offset.is_some()
-            || self.tan_drunk_speed.is_some()
-            || self.tan_drunk_period.is_some()
-            || self.tan_drunk_z.is_some()
-            || self.tan_drunk_z_offset.is_some()
-            || self.tan_drunk_z_speed.is_some()
-            || self.tan_drunk_z_period.is_some()
-            || self.draw_size.is_some()
-            || self.draw_size_back.is_some()
-            || self.square.is_some()
-            || self.digital.is_some()
-            || self.square_offset.is_some()
-            || self.digital_steps.is_some()
-            || self.digital_offset.is_some()
-            || self.square_period.is_some()
-            || self.digital_period.is_some()
-            || self.square_z.is_some()
-            || self.zigzag.is_some()
-            || self.zigzag_z.is_some()
-            || self.square_z_offset.is_some()
-            || self.zigzag_offset.is_some()
-            || self.zigzag_z_offset.is_some()
-            || self.square_z_period.is_some()
-            || self.zigzag_period.is_some()
-            || self.zigzag_z_period.is_some()
-            || self.xmode.is_some()
-            || self.bounce.is_some()
-            || self.bounce_period.is_some()
-            || self.bounce_offset.is_some()
-            || self.tornado_period.is_some()
-            || self.tornado_offset.is_some()
-            || self.parabola_z.is_some()
-            || self.attenuate_z.is_some()
-            || self.confusion.is_some()
-            || self.confusion_offset.is_some()
-            || self.confusion_x_offset.is_some()
-            || self.confusion_offset_cols.iter().any(Option::is_some)
-            || self.confusion_x_offset_cols.iter().any(Option::is_some)
-            || self.confusion_y_offset_cols.iter().any(Option::is_some)
-            || self.flip.is_some()
-            || self.invert.is_some()
-            || self.tornado.is_some()
-            || self.tipsy.is_some()
-            || self.tipsy_offset.is_some()
-            || self.tipsy_speed.is_some()
-            || self.tiny.is_some()
-            || self.bumpy.is_some()
-            || self.bumpy_offset.is_some()
-            || self.bumpy_period.is_some()
-            || self.bumpy_cols.iter().any(Option::is_some)
-            || self.tiny_cols.iter().any(Option::is_some)
-            || self.move_x_cols.iter().any(Option::is_some)
-            || self.move_y_cols.iter().any(Option::is_some)
-            || self.move_z_cols.iter().any(Option::is_some)
-            || self.pulse_inner.is_some()
-            || self.pulse_outer.is_some()
-            || self.pulse_period.is_some()
-            || self.beat_period.is_some()
-            || self.shrink_linear.is_some()
-            || self.shrink_mult.is_some()
-            || self.bounce_z.is_some()
-            || self.bounce_z_offset.is_some()
-            || self.bounce_z_period.is_some()
-            || self.digital_z.is_some()
-            || self.digital_z_offset.is_some()
-            || self.digital_z_period.is_some()
-            || self.digital_z_steps.is_some()
-            || self.tornado_z.is_some()
-            || self.tornado_z_offset.is_some()
-            || self.tornado_z_period.is_some()
-            || self.sawtooth.is_some()
-            || self.sawtooth_period.is_some()
-            || self.sawtooth_z.is_some()
-            || self.sawtooth_z_period.is_some()
-            || self.confusion_x.is_some()
-            || self.confusion_y.is_some()
-            || self.confusion_y_offset.is_some()
-            || self.beat_offset.is_some()
-            || self.beat_mult.is_some()
-            || self.beat_y.is_some()
-            || self.beat_y_offset.is_some()
-            || self.beat_y_mult.is_some()
-            || self.beat_y_period.is_some()
-            || self.beat_z.is_some()
-            || self.beat_z_offset.is_some()
-            || self.beat_z_mult.is_some()
-            || self.beat_z_period.is_some()
-            || self.pulse_offset.is_some()
-            || self.beat.is_some()
-            || self.random_speed.is_some()
+        self.any_set()
+    }
+
+    #[inline(always)]
+    fn any_set(&self) -> bool {
+        let switches = self.mod_timer_type.is_some()
+            | self.dizzy_holds.is_some()
+            | self.z_buffer.is_some()
+            | self.cosecant.is_some();
+        macro_rules! any {
+            ($([$($field:ident)*])* ; $($column:ident)*) => {
+                switches
+                    $(|| (false $(| self.$field.is_some())*))*
+                    $(|| any_column_set(&self.$column))*
+            };
+        }
+        visual_override_fields!(any)
     }
 }
 
@@ -620,24 +638,32 @@ impl VisibilityOverrides {
 
 fn approach_visibility_overrides(
     current: &mut VisibilityOverrides,
-    target: VisibilityOverrides,
-    speed: VisibilityOverrides,
+    target: &VisibilityOverrides,
+    speed: &VisibilityOverrides,
     delta_time: f32,
-) {
-    for (value, target, speed) in [
-        (&mut current.dark, target.dark, speed.dark),
-        (&mut current.blind, target.blind, speed.blind),
-        (&mut current.cover, target.cover, speed.cover),
-    ] {
-        approach_attack_value(value, target, 0.0, speed, delta_time, 1.0);
-    }
-    approach_attack_cols(
-        &mut current.dark_cols,
-        target.dark_cols,
-        [0.0; MAX_COLS],
-        speed.dark_cols,
+) -> bool {
+    let mut rest = approach_option(&mut current.dark, target.dark, 0.0, speed.dark, delta_time);
+    rest &= approach_option(
+        &mut current.blind,
+        target.blind,
+        0.0,
+        speed.blind,
         delta_time,
     );
+    rest &= approach_option(
+        &mut current.cover,
+        target.cover,
+        0.0,
+        speed.cover,
+        delta_time,
+    );
+    rest & approach_attack_cols(
+        &mut current.dark_cols,
+        &target.dark_cols,
+        &[0.0; MAX_COLS],
+        &speed.dark_cols,
+        delta_time,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1003,6 +1029,39 @@ impl VisualEffects {
     }
 }
 
+/// `VisualEffects::to_mask_bits` of the effects that `attack` leaves active over
+/// a profile's `base_mask`, without resolving the amounts that have no bit.
+fn overridden_visual_mask(base_mask: u16, attack: &VisualOverrides) -> u16 {
+    let mut mask = base_mask & VISUAL_MASK_BITS;
+    for (bit, amount) in [
+        (VISUAL_MASK_BIT_DRUNK, attack.drunk),
+        (VISUAL_MASK_BIT_DIZZY, attack.dizzy),
+        (VISUAL_MASK_BIT_CONFUSION, attack.confusion),
+        (VISUAL_MASK_BIT_FLIP, attack.flip),
+        (VISUAL_MASK_BIT_INVERT, attack.invert),
+        (VISUAL_MASK_BIT_TORNADO, attack.tornado),
+        (VISUAL_MASK_BIT_TIPSY, attack.tipsy),
+        (VISUAL_MASK_BIT_BUMPY, attack.bumpy),
+        (VISUAL_MASK_BIT_BEAT, attack.beat),
+    ] {
+        if let Some(amount) = amount.filter(|amount| amount.is_finite()) {
+            mask &= !bit;
+            if VisualEffects::signed_active(amount) {
+                mask |= bit;
+            }
+        }
+    }
+    let bumpy_column = attack
+        .bumpy_cols
+        .iter()
+        .flatten()
+        .any(|&amount| VisualEffects::signed_active(amount));
+    if bumpy_column {
+        mask |= VISUAL_MASK_BIT_BUMPY;
+    }
+    mask
+}
+
 const OUTRO_ATTACK_CLEAR_RATE: f32 = 1.0;
 const OUTRO_ATTACK_CLEAR_EPSILON: f32 = 0.0001;
 
@@ -1196,14 +1255,25 @@ pub fn approach_visual_overrides_to_base(
 #[inline(always)]
 fn approach_attack_cols(
     current: &mut [Option<f32>; MAX_COLS],
-    target: [Option<f32>; MAX_COLS],
-    base: [f32; MAX_COLS],
-    speed: [Option<f32>; MAX_COLS],
+    target: &[Option<f32>; MAX_COLS],
+    base: &[f32; MAX_COLS],
+    speed: &[Option<f32>; MAX_COLS],
     delta_time: f32,
-) {
-    for (((current, target), base), speed) in current.iter_mut().zip(target).zip(base).zip(speed) {
-        approach_attack_value(current, target, base, speed, delta_time, 1.0);
+) -> bool {
+    if !(any_column_set(current) | any_column_set(target)) {
+        return true;
     }
+    let mut rest = true;
+    for col in 0..MAX_COLS {
+        rest &= approach_option(
+            &mut current[col],
+            target[col],
+            base[col],
+            speed[col],
+            delta_time,
+        );
+    }
+    rest
 }
 
 pub fn approach_visual_overrides_to_target(
@@ -1213,938 +1283,44 @@ pub fn approach_visual_overrides_to_target(
     base: VisualEffects,
     delta_time: f32,
 ) {
+    approach_visual_overrides(current, &target, &speed, &base, delta_time);
+}
+
+/// Returns whether every option is at rest, as `approach_set_value` does.
+fn approach_visual_overrides(
+    current: &mut VisualOverrides,
+    target: &VisualOverrides,
+    speed: &VisualOverrides,
+    base: &VisualEffects,
+    delta_time: f32,
+) -> bool {
     current.mod_timer_type = target.mod_timer_type;
     current.dizzy_holds = target.dizzy_holds;
     current.z_buffer = target.z_buffer;
     current.cosecant = target.cosecant;
-    approach_attack_value(
-        &mut current.drunk,
-        target.drunk,
-        base.drunk,
-        speed.drunk,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.drunk_offset,
-        target.drunk_offset,
-        base.drunk_offset,
-        speed.drunk_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.drunk_speed,
-        target.drunk_speed,
-        base.drunk_speed,
-        speed.drunk_speed,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.drunk_period,
-        target.drunk_period,
-        base.drunk_period,
-        speed.drunk_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.dizzy,
-        target.dizzy,
-        base.dizzy,
-        speed.dizzy,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.twirl,
-        target.twirl,
-        base.twirl,
-        speed.twirl,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.roll,
-        target.roll,
-        base.roll,
-        speed.roll,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.parabola_x,
-        target.parabola_x,
-        base.parabola_x,
-        speed.parabola_x,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.attenuate_x,
-        target.attenuate_x,
-        base.attenuate_x,
-        speed.attenuate_x,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.parabola_y,
-        target.parabola_y,
-        base.parabola_y,
-        speed.parabola_y,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.attenuate_y,
-        target.attenuate_y,
-        base.attenuate_y,
-        speed.attenuate_y,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.mod_timer_mult,
-        target.mod_timer_mult,
-        base.mod_timer_mult,
-        speed.mod_timer_mult,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.mod_timer_offset,
-        target.mod_timer_offset,
-        base.mod_timer_offset,
-        speed.mod_timer_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bumpy_x,
-        target.bumpy_x,
-        base.bumpy_x,
-        speed.bumpy_x,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bumpy_x_offset,
-        target.bumpy_x_offset,
-        base.bumpy_x_offset,
-        speed.bumpy_x_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bumpy_x_period,
-        target.bumpy_x_period,
-        base.bumpy_x_period,
-        speed.bumpy_x_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_bumpy,
-        target.tan_bumpy,
-        base.tan_bumpy,
-        speed.tan_bumpy,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_bumpy_offset,
-        target.tan_bumpy_offset,
-        base.tan_bumpy_offset,
-        speed.tan_bumpy_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_bumpy_period,
-        target.tan_bumpy_period,
-        base.tan_bumpy_period,
-        speed.tan_bumpy_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_bumpy_x,
-        target.tan_bumpy_x,
-        base.tan_bumpy_x,
-        speed.tan_bumpy_x,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_bumpy_x_offset,
-        target.tan_bumpy_x_offset,
-        base.tan_bumpy_x_offset,
-        speed.tan_bumpy_x_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_bumpy_x_period,
-        target.tan_bumpy_x_period,
-        base.tan_bumpy_x_period,
-        speed.tan_bumpy_x_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.drunk_z,
-        target.drunk_z,
-        base.drunk_z,
-        speed.drunk_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.drunk_z_offset,
-        target.drunk_z_offset,
-        base.drunk_z_offset,
-        speed.drunk_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.drunk_z_speed,
-        target.drunk_z_speed,
-        base.drunk_z_speed,
-        speed.drunk_z_speed,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.drunk_z_period,
-        target.drunk_z_period,
-        base.drunk_z_period,
-        speed.drunk_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk,
-        target.tan_drunk,
-        base.tan_drunk,
-        speed.tan_drunk,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk_offset,
-        target.tan_drunk_offset,
-        base.tan_drunk_offset,
-        speed.tan_drunk_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk_speed,
-        target.tan_drunk_speed,
-        base.tan_drunk_speed,
-        speed.tan_drunk_speed,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk_period,
-        target.tan_drunk_period,
-        base.tan_drunk_period,
-        speed.tan_drunk_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk_z,
-        target.tan_drunk_z,
-        base.tan_drunk_z,
-        speed.tan_drunk_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk_z_offset,
-        target.tan_drunk_z_offset,
-        base.tan_drunk_z_offset,
-        speed.tan_drunk_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk_z_speed,
-        target.tan_drunk_z_speed,
-        base.tan_drunk_z_speed,
-        speed.tan_drunk_z_speed,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tan_drunk_z_period,
-        target.tan_drunk_z_period,
-        base.tan_drunk_z_period,
-        speed.tan_drunk_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.draw_size,
-        target.draw_size,
-        base.draw_size,
-        speed.draw_size,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.draw_size_back,
-        target.draw_size_back,
-        base.draw_size_back,
-        speed.draw_size_back,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.square,
-        target.square,
-        base.square,
-        speed.square,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital,
-        target.digital,
-        base.digital,
-        speed.digital,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.square_offset,
-        target.square_offset,
-        base.square_offset,
-        speed.square_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital_steps,
-        target.digital_steps,
-        base.digital_steps,
-        speed.digital_steps,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital_offset,
-        target.digital_offset,
-        base.digital_offset,
-        speed.digital_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.square_period,
-        target.square_period,
-        base.square_period,
-        speed.square_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital_period,
-        target.digital_period,
-        base.digital_period,
-        speed.digital_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.square_z,
-        target.square_z,
-        base.square_z,
-        speed.square_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.zigzag,
-        target.zigzag,
-        base.zigzag,
-        speed.zigzag,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.zigzag_z,
-        target.zigzag_z,
-        base.zigzag_z,
-        speed.zigzag_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.square_z_offset,
-        target.square_z_offset,
-        base.square_z_offset,
-        speed.square_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.zigzag_offset,
-        target.zigzag_offset,
-        base.zigzag_offset,
-        speed.zigzag_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.zigzag_z_offset,
-        target.zigzag_z_offset,
-        base.zigzag_z_offset,
-        speed.zigzag_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.square_z_period,
-        target.square_z_period,
-        base.square_z_period,
-        speed.square_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.zigzag_period,
-        target.zigzag_period,
-        base.zigzag_period,
-        speed.zigzag_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.zigzag_z_period,
-        target.zigzag_z_period,
-        base.zigzag_z_period,
-        speed.zigzag_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.xmode,
-        target.xmode,
-        base.xmode,
-        speed.xmode,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bounce,
-        target.bounce,
-        base.bounce,
-        speed.bounce,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bounce_period,
-        target.bounce_period,
-        base.bounce_period,
-        speed.bounce_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bounce_offset,
-        target.bounce_offset,
-        base.bounce_offset,
-        speed.bounce_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tornado_period,
-        target.tornado_period,
-        base.tornado_period,
-        speed.tornado_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tornado_offset,
-        target.tornado_offset,
-        base.tornado_offset,
-        speed.tornado_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.parabola_z,
-        target.parabola_z,
-        base.parabola_z,
-        speed.parabola_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.attenuate_z,
-        target.attenuate_z,
-        base.attenuate_z,
-        speed.attenuate_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.confusion,
-        target.confusion,
-        base.confusion,
-        speed.confusion,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.confusion_offset,
-        target.confusion_offset,
-        base.confusion_offset,
-        speed.confusion_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.confusion_x_offset,
-        target.confusion_x_offset,
-        base.confusion_x_offset,
-        speed.confusion_x_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_cols(
-        &mut current.confusion_offset_cols,
-        target.confusion_offset_cols,
-        base.confusion_offset_cols,
-        speed.confusion_offset_cols,
-        delta_time,
-    );
-    approach_attack_cols(
-        &mut current.confusion_x_offset_cols,
-        target.confusion_x_offset_cols,
-        base.confusion_x_offset_cols,
-        speed.confusion_x_offset_cols,
-        delta_time,
-    );
-    approach_attack_cols(
-        &mut current.confusion_y_offset_cols,
-        target.confusion_y_offset_cols,
-        base.confusion_y_offset_cols,
-        speed.confusion_y_offset_cols,
-        delta_time,
-    );
-    approach_attack_value(
-        &mut current.flip,
-        target.flip,
-        base.flip,
-        speed.flip,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.invert,
-        target.invert,
-        base.invert,
-        speed.invert,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tornado,
-        target.tornado,
-        base.tornado,
-        speed.tornado,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tipsy,
-        target.tipsy,
-        base.tipsy,
-        speed.tipsy,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tipsy_offset,
-        target.tipsy_offset,
-        base.tipsy_offset,
-        speed.tipsy_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tipsy_speed,
-        target.tipsy_speed,
-        base.tipsy_speed,
-        speed.tipsy_speed,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tiny,
-        target.tiny,
-        base.tiny,
-        speed.tiny,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bumpy,
-        target.bumpy,
-        base.bumpy,
-        speed.bumpy,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bumpy_offset,
-        target.bumpy_offset,
-        base.bumpy_offset,
-        speed.bumpy_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bumpy_period,
-        target.bumpy_period,
-        base.bumpy_period,
-        speed.bumpy_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_cols(
-        &mut current.bumpy_cols,
-        target.bumpy_cols,
-        base.bumpy_cols,
-        speed.bumpy_cols,
-        delta_time,
-    );
-    approach_attack_cols(
-        &mut current.tiny_cols,
-        target.tiny_cols,
-        base.tiny_cols,
-        speed.tiny_cols,
-        delta_time,
-    );
-    approach_attack_cols(
-        &mut current.move_x_cols,
-        target.move_x_cols,
-        base.move_x_cols,
-        speed.move_x_cols,
-        delta_time,
-    );
-    approach_attack_cols(
-        &mut current.move_y_cols,
-        target.move_y_cols,
-        base.move_y_cols,
-        speed.move_y_cols,
-        delta_time,
-    );
-    approach_attack_cols(
-        &mut current.move_z_cols,
-        target.move_z_cols,
-        base.move_z_cols,
-        speed.move_z_cols,
-        delta_time,
-    );
-    approach_attack_value(
-        &mut current.pulse_inner,
-        target.pulse_inner,
-        base.pulse_inner,
-        speed.pulse_inner,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.pulse_outer,
-        target.pulse_outer,
-        base.pulse_outer,
-        speed.pulse_outer,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.pulse_period,
-        target.pulse_period,
-        base.pulse_period,
-        speed.pulse_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_period,
-        target.beat_period,
-        base.beat_period,
-        speed.beat_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.shrink_linear,
-        target.shrink_linear,
-        base.shrink_linear,
-        speed.shrink_linear,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.shrink_mult,
-        target.shrink_mult,
-        base.shrink_mult,
-        speed.shrink_mult,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bounce_z,
-        target.bounce_z,
-        base.bounce_z,
-        speed.bounce_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bounce_z_offset,
-        target.bounce_z_offset,
-        base.bounce_z_offset,
-        speed.bounce_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.bounce_z_period,
-        target.bounce_z_period,
-        base.bounce_z_period,
-        speed.bounce_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital_z,
-        target.digital_z,
-        base.digital_z,
-        speed.digital_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital_z_offset,
-        target.digital_z_offset,
-        base.digital_z_offset,
-        speed.digital_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital_z_period,
-        target.digital_z_period,
-        base.digital_z_period,
-        speed.digital_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.digital_z_steps,
-        target.digital_z_steps,
-        base.digital_z_steps,
-        speed.digital_z_steps,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tornado_z,
-        target.tornado_z,
-        base.tornado_z,
-        speed.tornado_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tornado_z_offset,
-        target.tornado_z_offset,
-        base.tornado_z_offset,
-        speed.tornado_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.tornado_z_period,
-        target.tornado_z_period,
-        base.tornado_z_period,
-        speed.tornado_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.sawtooth,
-        target.sawtooth,
-        base.sawtooth,
-        speed.sawtooth,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.sawtooth_period,
-        target.sawtooth_period,
-        base.sawtooth_period,
-        speed.sawtooth_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.sawtooth_z,
-        target.sawtooth_z,
-        base.sawtooth_z,
-        speed.sawtooth_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.sawtooth_z_period,
-        target.sawtooth_z_period,
-        base.sawtooth_z_period,
-        speed.sawtooth_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.confusion_x,
-        target.confusion_x,
-        base.confusion_x,
-        speed.confusion_x,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.confusion_y,
-        target.confusion_y,
-        base.confusion_y,
-        speed.confusion_y,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.confusion_y_offset,
-        target.confusion_y_offset,
-        base.confusion_y_offset,
-        speed.confusion_y_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_offset,
-        target.beat_offset,
-        base.beat_offset,
-        speed.beat_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_mult,
-        target.beat_mult,
-        base.beat_mult,
-        speed.beat_mult,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_y,
-        target.beat_y,
-        base.beat_y,
-        speed.beat_y,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_y_offset,
-        target.beat_y_offset,
-        base.beat_y_offset,
-        speed.beat_y_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_y_mult,
-        target.beat_y_mult,
-        base.beat_y_mult,
-        speed.beat_y_mult,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_y_period,
-        target.beat_y_period,
-        base.beat_y_period,
-        speed.beat_y_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_z,
-        target.beat_z,
-        base.beat_z,
-        speed.beat_z,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_z_offset,
-        target.beat_z_offset,
-        base.beat_z_offset,
-        speed.beat_z_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_z_mult,
-        target.beat_z_mult,
-        base.beat_z_mult,
-        speed.beat_z_mult,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat_z_period,
-        target.beat_z_period,
-        base.beat_z_period,
-        speed.beat_z_period,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.pulse_offset,
-        target.pulse_offset,
-        base.pulse_offset,
-        speed.pulse_offset,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.beat,
-        target.beat,
-        base.beat,
-        speed.beat,
-        delta_time,
-        1.0,
-    );
-    approach_attack_value(
-        &mut current.random_speed,
-        target.random_speed,
-        base.random_speed,
-        speed.random_speed,
-        delta_time,
-        1.0,
-    );
+    let mut rest = true;
+    macro_rules! approach {
+        ($([$($field:ident)*])* ; $($column:ident)*) => {
+            $(if false $(| current.$field.is_some() | target.$field.is_some())* {
+                $(rest &= approach_option(
+                    &mut current.$field,
+                    target.$field,
+                    base.$field,
+                    speed.$field,
+                    delta_time,
+                );)*
+            })*
+            $(rest &= approach_attack_cols(
+                &mut current.$column,
+                &target.$column,
+                &base.$column,
+                &speed.$column,
+                delta_time,
+            );)*
+        };
+    }
+    visual_override_fields!(approach);
+    rest
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2248,55 +1424,48 @@ pub fn apply_appearance_target(
     }
 }
 
-#[inline(always)]
 pub fn approach_appearance_effects(
     current: &mut AppearanceEffects,
     target: AppearanceEffects,
     speed: AppearanceEffects,
     delta_time: f32,
 ) {
-    let delta_time = delta_time.max(0.0);
-    approach_f32(
-        &mut current.hidden,
-        target.hidden,
-        delta_time * speed.hidden,
-    );
-    approach_f32(
-        &mut current.hidden_offset,
-        target.hidden_offset,
-        delta_time * speed.hidden_offset,
-    );
-    approach_f32(
-        &mut current.sudden,
-        target.sudden,
-        delta_time * speed.sudden,
-    );
-    approach_f32(
-        &mut current.sudden_offset,
-        target.sudden_offset,
-        delta_time * speed.sudden_offset,
-    );
-    approach_f32(
-        &mut current.stealth,
-        target.stealth,
-        delta_time * speed.stealth,
-    );
-    for col in 0..MAX_COLS {
-        approach_f32(
-            &mut current.stealth_cols[col],
-            target.stealth_cols[col],
-            delta_time * speed.stealth_cols[col],
-        );
-    }
+    approach_appearance(current, &target, &speed, delta_time);
+}
+
+/// Returns whether every amount equals its target.
+fn approach_appearance(
+    current: &mut AppearanceEffects,
+    target: &AppearanceEffects,
+    speed: &AppearanceEffects,
+    delta_time: f32,
+) -> bool {
     // PlayerOptions::Approach copies boolean options immediately.
     current.stealth_type = target.stealth_type;
     current.stealth_past_receptors = target.stealth_past_receptors;
-    approach_f32(&mut current.blink, target.blink, delta_time * speed.blink);
-    approach_f32(
-        &mut current.random_vanish,
-        target.random_vanish,
-        delta_time * speed.random_vanish,
-    );
+    let delta_time = delta_time.max(0.0);
+    let mut rest = true;
+    macro_rules! approach {
+        ($($field:ident)*) => {
+            $(if current.$field != target.$field {
+                approach_f32(
+                    &mut current.$field,
+                    target.$field,
+                    delta_time * speed.$field,
+                );
+                rest &= current.$field == target.$field;
+            })*
+        };
+    }
+    approach!(hidden hidden_offset sudden sudden_offset stealth blink random_vanish);
+    let columns = current.stealth_cols.iter_mut();
+    for ((current, &target), &speed) in columns.zip(&target.stealth_cols).zip(&speed.stealth_cols) {
+        if *current != target {
+            approach_f32(current, target, delta_time * speed);
+            rest &= *current == target;
+        }
+    }
+    rest
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2351,40 +1520,23 @@ pub fn advance_expand_phase(
 
 fn approach_accel_overrides(
     current: &mut AccelOverrides,
-    target: AccelOverrides,
-    speed: AccelOverrides,
-    base: AccelEffects,
+    target: &AccelOverrides,
+    speed: &AccelOverrides,
+    base: &AccelEffects,
     delta: f32,
-) {
-    for (current, target, speed, base) in [
-        (&mut current.boost, target.boost, speed.boost, base.boost),
-        (&mut current.brake, target.brake, speed.brake, base.brake),
-        (&mut current.wave, target.wave, speed.wave, base.wave),
-        (
-            &mut current.wave_period,
-            target.wave_period,
-            speed.wave_period,
-            base.wave_period,
-        ),
-        (
-            &mut current.expand,
-            target.expand,
-            speed.expand,
-            base.expand,
-        ),
-        (
-            &mut current.expand_period,
-            target.expand_period,
-            speed.expand_period,
-            base.expand_period,
-        ),
-        (
-            &mut current.boomerang,
-            target.boomerang,
-            speed.boomerang,
-            base.boomerang,
-        ),
-    ] {
-        approach_attack_value(current, target, base, speed, delta, 1.0);
+) -> bool {
+    let mut rest = true;
+    macro_rules! approach {
+        ($($field:ident)*) => {
+            $(rest &= approach_option(
+                &mut current.$field,
+                target.$field,
+                base.$field,
+                speed.$field,
+                delta,
+            );)*
+        };
     }
+    approach!(boost brake wave wave_period expand expand_period boomerang);
+    rest
 }

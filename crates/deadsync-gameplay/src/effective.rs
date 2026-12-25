@@ -60,12 +60,9 @@ where
     if player_idx >= state.setup.num_players || player_idx >= MAX_PLAYERS {
         return 0;
     }
-    state
-        .effective_visual_effects_for_player_with_mask(
-            player_idx,
-            state.profiles_runtime.profiles[player_idx].visual_mask_bits(),
-        )
-        .to_mask_bits()
+    let (base_cleared, visual) = state.current_visual_overrides(player_idx);
+    let profile_mask = state.profiles_runtime.profiles[player_idx].visual_mask_bits();
+    overridden_visual_mask(if base_cleared { 0 } else { profile_mask }, visual)
 }
 
 #[inline(always)]

@@ -2603,6 +2603,251 @@ mod tests {
         assert_eq!(output.player_transform.rotation_z, Some(45.0));
     }
 
+    fn attack_runtime_with_options(state: ActiveAttackRefreshState) -> GameplayAttackRuntimeState {
+        let mut runtime = GameplayAttackRuntimeState::default();
+        runtime.accel[0] = state.active_attack_accel;
+        runtime.attack_flags[0] = state.active_attack_flags;
+        runtime.current_appearance[0] = state.attack_current_appearance;
+        runtime.visual[0] = state.active_attack_visual;
+        runtime.visibility[0] = state.active_attack_visibility;
+        runtime.scroll[0] = state.active_attack_scroll;
+        runtime.perspective[0] = state.active_attack_perspective;
+        runtime.mini_percent[0] = state.active_attack_mini_percent;
+        runtime.outro_visual[0] = state.outro_attack_visual;
+        runtime
+    }
+
+    fn attack_runtime_options(runtime: &GameplayAttackRuntimeState) -> ActiveAttackRefreshState {
+        ActiveAttackRefreshState {
+            active_attack_accel: runtime.accel[0],
+            active_attack_flags: runtime.attack_flags[0],
+            attack_current_appearance: runtime.current_appearance[0],
+            active_attack_visual: runtime.visual[0],
+            active_attack_visibility: runtime.visibility[0],
+            active_attack_scroll: runtime.scroll[0],
+            active_attack_perspective: runtime.perspective[0],
+            active_attack_mini_percent: runtime.mini_percent[0],
+            outro_attack_visual: runtime.outro_visual[0],
+        }
+    }
+
+    /// Refreshes the first player and returns every option. The player transform
+    /// is left out because the runtime returns it resolved.
+    fn refresh_attack_runtime(
+        runtime: &mut GameplayAttackRuntimeState,
+        input: ActiveAttackRefreshInput<'_>,
+    ) -> ActiveAttackRefreshOutput {
+        let _ = runtime.refresh_player_at_times(
+            0,
+            input.now,
+            input.native_attack_second,
+            input.delta_time,
+            input.base_appearance,
+            || AttackBaseEffects {
+                accel: input.base_accel,
+                attack_flags: input.base_attack_flags,
+                visual: input.base_visual,
+                scroll: input.base_scroll,
+                perspective: input.base_perspective,
+                mini_percent: input.base_mini_percent,
+            },
+            SongLuaPlayerTransform::default(),
+        );
+        ActiveAttackRefreshOutput {
+            attack_target_appearance: runtime.target_appearance[0],
+            attack_speed_appearance: runtime.speed_appearance[0],
+            attack_current_appearance: runtime.current_appearance[0],
+            active_attack_clear_all: runtime.clear_all[0],
+            active_attack_chart: runtime.chart[0],
+            active_attack_accel: runtime.accel[0],
+            active_fail_type: runtime.fail_type[0],
+            active_attack_flags: runtime.attack_flags[0],
+            active_attack_visual: runtime.visual[0],
+            active_attack_appearance: runtime.appearance[0],
+            active_attack_visibility: runtime.visibility[0],
+            active_attack_scroll: runtime.scroll[0],
+            active_attack_perspective: runtime.perspective[0],
+            active_attack_scroll_speed: runtime.scroll_speed[0],
+            active_attack_mini_percent: runtime.mini_percent[0],
+            outro_attack_visual: runtime.outro_visual[0],
+            player_transform: SongLuaPlayerTransformValues::default(),
+        }
+    }
+
+    // The runtime collects its windows at boundaries and stops approaching once
+    // everything has arrived. The stateless refresh does both every frame.
+    #[test]
+    fn attack_runtime_matches_a_refresh_from_scratch_on_every_frame() {
+        let native =
+            |start, end, mods: &str| attack_mask_window(start, end, parse_attack_mods(mods));
+        let lua = |start, end, mods: &str| {
+            build_song_lua_constant_attack_mask_window(start, end, mods).expect(mods)
+        };
+        let mut delta_mini = native(14.0, 17.0, "*20 25% mini");
+        delta_mini.mini_mode = MiniAttackMode::Delta;
+        let masks = vec![
+            native(1.0, 4.0, "*8 60% drunk, *8 40% tipsy, 50% hidden"),
+            lua(2.0, 3.0, "*4 30% movex1, *4 50% drunk, *20 2.5x"),
+            native(3.5, 6.0, "*1000 reverse, *1000 30% flip, *3 50% mini"),
+            lua(5.0, 8.0, "clearall, *6 40% beat, *6 100% dark"),
+            native(7.0, 9.0, "*5 40% bumpy2, *5 hallway, *5 30% boost"),
+            lua(10.0, 11.0, "*9 40% tornado, *9 25% mini, *9 20% stealth"),
+            lua(12.0, 13.0, "*1000 0% tornado, *1000 0% beat"),
+            delta_mini,
+        ];
+        let eases = vec![
+            song_lua_ease_mask_window(SongLuaEaseMaskTarget::VisualFlip, 6.5, 7.5, 7.5, 0.0, 0.8),
+            song_lua_ease_mask_window(SongLuaEaseMaskTarget::PlayerX, 9.2, 9.6, 9.6, 0.0, 40.0),
+        ];
+        let mut runtime = GameplayAttackRuntimeState::new(
+            [masks.clone(), Vec::new()],
+            [eases.clone(), Vec::new()],
+        );
+        let mut seed = 0x2f6e_2b1d_u32;
+        let mut random = |limit: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % limit
+        };
+        let mut input = ActiveAttackRefreshInput {
+            now: -1.0,
+            native_attack_second: -1.0,
+            delta_time: 0.0,
+            attacks_cleared_for_outro: false,
+            base_appearance: AppearanceEffects::default(),
+            base_visual: VisualEffects::from_mask_bits(VISUAL_MASK_BIT_DIZZY),
+            base_accel: AccelEffects::default(),
+            base_attack_flags: AttackFlags::default(),
+            base_scroll: ScrollEffects::default(),
+            base_perspective: PerspectiveEffects {
+                tilt: 0.25,
+                skew: 0.0,
+            },
+            base_mini_percent: 20.0,
+            attack_windows: &masks,
+            song_lua_ease_windows: &eases,
+        };
+        let mut held = 0;
+        for frame in 0..12_000 {
+            input.delta_time = [0.0, 0.004, 0.008, 0.02][random(4) as usize];
+            input.native_attack_second = input.now;
+            input.now += input.delta_time;
+            match random(900) {
+                0 => input.now = random(18) as f32,
+                1 => input.now = f32::NAN,
+                2 => input.base_appearance.sudden = random(3) as f32 * 0.5,
+                3 => input.base_mini_percent = random(3) as f32 * 10.0,
+                4 => {
+                    runtime.invalidate_requests();
+                    runtime.visual[0].tiny = Some(0.7);
+                }
+                _ if !(input.now < 19.0) => input.now = 0.0,
+                _ => {}
+            }
+            let mut expected =
+                refresh_active_attack_player(input, attack_runtime_options(&runtime));
+            expected.player_transform = SongLuaPlayerTransformValues::default();
+            held += usize::from(runtime.window_requests[0].as_ref().unwrap().at_rest);
+            let actual = refresh_attack_runtime(&mut runtime, input);
+            assert_eq!(actual, expected, "frame {frame} at {}", input.now);
+        }
+        assert!(
+            (3_000..11_000).contains(&held),
+            "{held} frames started at rest"
+        );
+    }
+
+    #[test]
+    fn every_visual_override_is_compared_merged_and_approached() {
+        let none = VisualOverrides::default();
+        assert!(!none.any());
+        assert_eq!(none, VisualOverrides::default());
+        macro_rules! check {
+            ($([$($field:ident)*])* ; $($column:ident)*) => {
+                $($(check!(@one $field, |set: &mut VisualOverrides| &mut set.$field,
+                    |effects: &VisualEffects| effects.$field);)*)*
+                $(for col in 0..MAX_COLS {
+                    check!(@one $column, |set: &mut VisualOverrides| &mut set.$column[col],
+                        |effects: &VisualEffects| effects.$column[col]);
+                })*
+            };
+            (@one $name:ident, $option:expr, $effect:expr) => {{
+                fn pick<T, U>(pick: impl Fn(&mut T) -> &mut U) -> impl Fn(&mut T) -> &mut U {
+                    pick
+                }
+                let option = pick($option);
+                let name = stringify!($name);
+                let mut target = none;
+                *option(&mut target) = Some(0.5);
+                assert!(target.any(), "{name}");
+                assert_eq!(target, target, "{name}");
+                assert_ne!(target, none, "{name}");
+                assert_ne!(none, target, "{name}");
+                let mut other = target;
+                *option(&mut other) = Some(0.25);
+                assert_ne!(target, other, "{name}");
+                let merged = merge_attack_visual_effects(VisualEffects::default(), target);
+                assert_eq!($effect(&merged), 0.5, "{name}");
+
+                let mut speed = none;
+                *option(&mut speed) = Some(1.0);
+                let mut current = none;
+                let base = VisualEffects::default();
+                let mut step = |target: &VisualOverrides, expected: Option<f32>, rest: bool| {
+                    let actual =
+                        approach_visual_overrides(&mut current, target, &speed, &base, 0.25);
+                    assert_eq!((*option(&mut current), actual), (expected, rest), "{name}");
+                };
+                step(&target, Some(0.25), false);
+                step(&target, Some(0.5), true);
+                step(&target, Some(0.5), true);
+                step(&none, Some(0.25), false);
+                step(&none, None, true);
+            }};
+        }
+        visual_override_fields!(check);
+    }
+
+    #[test]
+    fn overridden_visual_mask_matches_the_resolved_effects() {
+        let amounts = [
+            None,
+            Some(0.0),
+            Some(-0.0),
+            Some(f32::EPSILON),
+            Some(-0.5),
+            Some(1.0),
+            Some(f32::NAN),
+            Some(f32::NEG_INFINITY),
+        ];
+        let mut seed = 0x51ce_0a77_u32;
+        for round in 0..20_000 {
+            let mut pick = || {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                amounts[(seed >> 24) as usize % amounts.len()]
+            };
+            let mut attack = VisualOverrides {
+                drunk: pick(),
+                dizzy: pick(),
+                confusion: pick(),
+                flip: pick(),
+                invert: pick(),
+                tornado: pick(),
+                tipsy: pick(),
+                bumpy: pick(),
+                beat: pick(),
+                tiny: pick(),
+                ..VisualOverrides::default()
+            };
+            attack.bumpy_cols[round % MAX_COLS] = pick();
+            let profile_mask = (round * 7) as u16;
+            assert_eq!(
+                overridden_visual_mask(profile_mask, &attack),
+                effective_attack_visual_effects(false, profile_mask, attack).to_mask_bits(),
+                "{profile_mask:#b} {attack:?}",
+            );
+        }
+    }
+
     #[test]
     fn idle_attack_refresh_fast_path_matches_full_refresh() {
         let base_appearance = AppearanceEffects {
@@ -2691,9 +2936,10 @@ mod tests {
                     attack_windows: &[],
                     song_lua_ease_windows: &[],
                 };
+                let mut runtime = attack_runtime_with_options(state);
                 assert_eq!(
+                    refresh_attack_runtime(&mut runtime, input),
                     refresh_active_attack_player(input, state),
-                    refresh_active_attack_player_full(input, state, None, None, (input.now, None)),
                 );
             }
         }

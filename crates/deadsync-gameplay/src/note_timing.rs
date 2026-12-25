@@ -577,8 +577,30 @@ impl GameplayTimeToBeatCaches {
         self.crossed_rows[player] = CrossedRowsTimingCache::for_timing(timing);
     }
 
-    #[inline]
+    #[inline(always)]
     fn crossed_row_when_due(
+        &mut self,
+        player: usize,
+        timing: &Arc<TimingData>,
+        music_seconds: f32,
+        stick: f32,
+        next_row: i32,
+    ) -> Option<i32> {
+        if let Some(cache) = &self.crossed_rows[player]
+            && let Some(deadline) = &cache.quiet
+            && std::ptr::eq(cache.timing.as_ptr(), Arc::as_ptr(timing))
+            && deadline.next_row == next_row
+            && deadline.stick_bits == stick.to_bits()
+            && music_seconds >= deadline.from_music_seconds
+            && music_seconds - stick <= deadline.through_shifted_seconds
+        {
+            return None;
+        }
+        self.find_crossed_row(player, timing, music_seconds, stick, next_row)
+    }
+
+    #[inline(never)]
+    fn find_crossed_row(
         &mut self,
         player: usize,
         timing: &Arc<TimingData>,
@@ -598,16 +620,7 @@ impl GameplayTimeToBeatCaches {
         }
         let shifted_seconds = music_seconds - stick;
         let stick_bits = stick.to_bits();
-        if let Some(cache) = &mut self.crossed_rows[player]
-            && let Some(deadline) = cache.quiet
-        {
-            if deadline.next_row == next_row
-                && deadline.stick_bits == stick_bits
-                && music_seconds >= deadline.from_music_seconds
-                && shifted_seconds <= deadline.through_shifted_seconds
-            {
-                return None;
-            }
+        if let Some(cache) = &mut self.crossed_rows[player] {
             cache.quiet = None;
         }
 

@@ -1660,6 +1660,51 @@ mod runtime_regression_tests {
     }
 
     #[test]
+    fn notefield_motion_rests_with_the_attack_options() {
+        let mut state = regression_state();
+        state.attacks_mut().mask_windows[0] = vec![
+            build_song_lua_constant_attack_mask_window(0.0, 10.0, "*2 50% mini, *1000 reverse")
+                .expect("mini attack"),
+        ];
+        let window = std::mem::take(&mut state.attacks_mut().mask_windows);
+        *state.attacks_mut() = GameplayAttackRuntimeState::new(window, Default::default());
+        let bpm = state.clock.song_position.current_bpm;
+        let mut refresh = |state: &mut _, now: f32, delta: f32| {
+            GameplayRuntimeState::refresh_player_attacks(state, 0, now, delta);
+            let moved = state.live_notefield_refresh_needed(bpm);
+            state.refresh_live_notefield_options(bpm);
+            moved
+        };
+        assert!(refresh(&mut state, 1.0, 0.125));
+        assert!((state.field_zoom_for_player(0) - 0.875).abs() <= f32::EPSILON);
+        assert!(refresh(&mut state, 1.125, 0.125));
+        assert!((state.field_zoom_for_player(0) - 0.75).abs() <= f32::EPSILON);
+        assert!(
+            !refresh(&mut state, 1.25, 0.125),
+            "every option has arrived"
+        );
+        assert!(state.notefield_reverse_scroll(0));
+
+        // An edit from outside moves the options again, from where it put them.
+        state.attacks_mut().mini_percent[0] = Some(0.0);
+        assert!(refresh(&mut state, 1.375, 0.125));
+        assert_eq!(state.attacks().mini_percent[0], Some(25.0));
+        assert!((state.field_zoom_for_player(0) - 0.875).abs() <= f32::EPSILON);
+
+        let options = SongLuaPlayerOptions::default();
+        assert!(state.publish_song_lua_player_options(0, &options));
+        assert!(state.live_notefield_refresh_needed(bpm));
+        state.refresh_live_notefield_options(bpm);
+        assert!(!state.notefield_reverse_scroll(0));
+        assert!(!state.publish_song_lua_player_options(0, &options));
+        assert!(
+            refresh(&mut state, 1.5, 0.125),
+            "the attack below still moves"
+        );
+        assert!(!refresh(&mut state, 1.625, 0.125));
+    }
+
+    #[test]
     fn settled_notefield_options_follow_profile_practice_and_lua_updates() {
         let mut state = regression_state();
         assert!(state.mods.settled_notefield_options[0].is_some());

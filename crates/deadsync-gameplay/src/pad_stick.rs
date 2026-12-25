@@ -143,7 +143,7 @@ where
         let music_seconds = song_time_ns_to_seconds(music_time_ns);
         for player in 0..self.setup.num_players.min(MAX_PLAYERS) {
             let (start, end) = self.note_range_for_player(player);
-            let mut cursor = self.chart_runtime.mine_scan.crossed_note_cursor[player].max(start);
+            let cursor = self.chart_runtime.mine_scan.crossed_note_cursor[player].max(start);
             if cursor >= end {
                 continue;
             }
@@ -161,70 +161,83 @@ where
             else {
                 continue;
             };
-            while cursor < end {
-                let note_row = self
-                    .note_itg_rows()
-                    .get(cursor)
-                    .copied()
-                    .unwrap_or_else(|| beat_to_note_row(self.chart_runtime.notes[cursor].beat));
-                if note_row > crossed_row {
-                    break;
+            self.cross_due_rows(player, cursor, end, crossed_row, music_time_ns);
+        }
+    }
+
+    /// Steps over the notes through `crossed_row`, which most frames have none of.
+    #[inline(never)]
+    fn cross_due_rows(
+        &mut self,
+        player: usize,
+        mut cursor: usize,
+        end: usize,
+        crossed_row: i32,
+        music_time_ns: SongTimeNs,
+    ) {
+        while cursor < end {
+            let note_row = self
+                .note_itg_rows()
+                .get(cursor)
+                .copied()
+                .unwrap_or_else(|| beat_to_note_row(self.chart_runtime.notes[cursor].beat));
+            if note_row > crossed_row {
+                break;
+            }
+            let note = &self.chart_runtime.notes[cursor];
+            let note_index = cursor;
+            let column = note.column;
+            let note_type = note.note_type;
+            cursor += 1;
+            // Publish before callbacks, which may update the preference.
+            self.chart_runtime.mine_scan.crossed_note_cursor[player] = cursor;
+            let hold_head = matches!(note_type, NoteType::Hold | NoteType::Roll);
+            let pump = self.setup.session.play_style.is_pump();
+            if hold_head {
+                let life = if pump {
+                    PUMP_INITIAL_HOLD_LIFE
+                } else {
+                    INITIAL_HOLD_LIFE
+                };
+                if let Some(hold) = self.chart_runtime.notes[note_index].hold.as_mut() {
+                    hold.life = life;
                 }
-                let note = &self.chart_runtime.notes[cursor];
-                let note_index = cursor;
-                let column = note.column;
-                let note_type = note.note_type;
-                cursor += 1;
-                // Publish before callbacks, which may update the preference.
-                self.chart_runtime.mine_scan.crossed_note_cursor[player] = cursor;
-                let hold_head = matches!(note_type, NoteType::Hold | NoteType::Roll);
-                let pump = self.setup.session.play_style.is_pump();
-                if hold_head {
-                    let life = if pump {
-                        PUMP_INITIAL_HOLD_LIFE
-                    } else {
-                        INITIAL_HOLD_LIFE
-                    };
-                    if let Some(hold) = self.chart_runtime.notes[note_index].hold.as_mut() {
-                        hold.life = life;
-                    }
-                    if let Some(active) = self.hold_runtime.active_holds[column].as_mut()
-                        && active.note_index == note_index
-                    {
-                        active.life = life;
-                    }
+                if let Some(active) = self.hold_runtime.active_holds[column].as_mut()
+                    && active.note_index == note_index
+                {
+                    active.life = life;
                 }
-                if self.live_autoplay_enabled() {
-                    self.set_autoplay_cursor(player, cursor);
-                    self.judge_autoplay_crossed_note(note_index, music_time_ns);
-                    continue;
+            }
+            if self.live_autoplay_enabled() {
+                self.set_autoplay_cursor(player, cursor);
+                self.judge_autoplay_crossed_note(note_index, music_time_ns);
+                continue;
+            }
+            if !(note_type == NoteType::Mine || (hold_head && pump)) {
+                continue;
+            }
+            let stick = self.pad_stick_seconds();
+            if stick > 0.0 {
+                // GetSecsHeld uses the last reported raw timestamp; it does
+                // not test the current down bit (released entries can live
+                // through InputFilter's debounce/snapshot cleanup).
+                let age = if self.progress.replay.mode {
+                    self.replay_input_age_seconds(column, music_time_ns)
+                } else {
+                    self.control.input_state.input_age_seconds[column]
+                };
+                if age >= stick {
+                    self.judge_pad_stick_step(column, music_time_ns, stick);
                 }
-                if !(note_type == NoteType::Mine || (hold_head && pump)) {
-                    continue;
-                }
-                let stick = self.pad_stick_seconds();
-                if stick > 0.0 {
-                    // GetSecsHeld uses the last reported raw timestamp; it does
-                    // not test the current down bit (released entries can live
-                    // through InputFilter's debounce/snapshot cleanup).
-                    let age = if self.progress.replay.mode {
-                        self.replay_input_age_seconds(column, music_time_ns)
-                    } else {
-                        self.control.input_state.input_age_seconds[column]
-                    };
-                    if age >= stick {
-                        self.judge_pad_stick_step(column, music_time_ns, stick);
+            } else if self.pad_stick_pressed_lane_mask() & input_lane_bit(column) != 0 {
+                if note_type == NoteType::Mine {
+                    self.refresh_roll_life_on_step(column, music_time_ns);
+                    if !self.hit_mine(column, note_index, 0) {
+                        self.trigger_receptor_step_pulse(column);
                     }
-                } else if self.pad_stick_pressed_lane_mask() & input_lane_bit(column) != 0 {
-                    if note_type == NoteType::Mine {
-                        self.refresh_roll_life_on_step(column, music_time_ns);
-                        if !self.hit_mine(column, note_index, 0) {
-                            self.trigger_receptor_step_pulse(column);
-                        }
-                        self.dispatch_step_callback(column);
-                    } else {
-                        self.judge_pad_stick_step(column, music_time_ns, 0.0);
-                    }
+                    self.dispatch_step_callback(column);
+                } else {
+                    self.judge_pad_stick_step(column, music_time_ns, 0.0);
                 }
             }
         }

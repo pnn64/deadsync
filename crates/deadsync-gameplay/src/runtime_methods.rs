@@ -203,16 +203,18 @@ where
             );
         }
         self.display.notefield_motion.mark_refreshed(current_bpm);
+        self.mods.options_moved = false;
     }
 
     #[inline(always)]
     fn live_notefield_refresh_needed(&self, current_bpm: f32) -> bool {
-        let dynamic_motion = self.mods.attacks.cleared_for_outro
-            || (0..self.setup.num_players).any(|player| {
-                self.mods.song_lua_player_options[player].is_some()
-                    || !self.mods.attacks.mask_windows[player].is_empty()
-                    || !self.mods.attacks.song_lua_ease_windows[player].is_empty()
-            });
+        let dynamic_motion = self.mods.options_moved
+            && (self.mods.attacks.cleared_for_outro
+                || (0..self.setup.num_players).any(|player| {
+                    self.mods.song_lua_player_options[player].is_some()
+                        || !self.mods.attacks.mask_windows[player].is_empty()
+                        || !self.mods.attacks.song_lua_ease_windows[player].is_empty()
+                }));
         self.display
             .notefield_motion
             .refresh_needed(current_bpm, dynamic_motion)

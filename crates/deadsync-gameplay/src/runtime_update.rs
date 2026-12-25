@@ -782,10 +782,26 @@ where
             next_t,
             self.display.density_graph.life_update_rate,
         );
-        if catch_up_steps == 0 {
-            return;
+        if catch_up_steps != 0 {
+            self.sample_density_life(
+                current_music_time,
+                catch_up_steps,
+                trace_enabled,
+                phase_timings,
+            );
         }
+    }
 
+    /// Runs at the graph's own update rate, which is far below the frame rate.
+    #[inline(never)]
+    fn sample_density_life(
+        &mut self,
+        current_music_time: f32,
+        catch_up_steps: u32,
+        trace_enabled: bool,
+        phase_timings: &mut GameplayUpdatePhaseTimings,
+    ) {
+        let graph_h = self.display.density_graph.graph_h;
         let sample_started = if trace_enabled {
             Some(Instant::now())
         } else {
@@ -1305,6 +1321,7 @@ where
     pub fn attacks_mut(&mut self) -> &mut GameplayAttackRuntimeState {
         self.mods.settled_notefield_options.fill(None);
         self.display.notefield_motion.mark_refresh_dirty();
+        self.mods.attacks.invalidate_requests();
         &mut self.mods.attacks
     }
 
@@ -1337,6 +1354,7 @@ where
             return false;
         }
         self.mods.settled_notefield_options[player] = None;
+        self.mods.options_moved = true;
         *published = Some(*options);
         true
     }
@@ -1365,29 +1383,7 @@ where
         }
 
         if self.mods.settled_notefield_options[player].is_none() {
-            let profile = &self.profiles_runtime.profiles[player];
-            let player_transform = self.mods.song_lua_player_transforms[player];
-            if let Some(transform) = self.mods.attacks.refresh_player_at_times(
-                player,
-                now,
-                native_attack_second,
-                delta_time,
-                base_appearance_effects(profile),
-                || AttackBaseEffects {
-                    accel: AccelEffects::from_mask_bits(profile.accel_mask_bits()),
-                    attack_flags: AttackFlags::from_mode(profile.attack_mode()),
-                    visual: base_visual_effects(profile),
-                    scroll: profile.scroll_effects(),
-                    perspective: profile.perspective_effects(),
-                    mini_percent: profile.mini_percent(),
-                },
-                player_transform,
-            ) {
-                self.mods.song_lua_player_transforms[player] = transform;
-            } else if self.mods.song_lua_player_options[player].is_none() {
-                self.mods.settled_notefield_options[player] =
-                    Some(self.resolve_notefield_player_options(player));
-            }
+            self.refresh_player_options(player, now, native_attack_second, delta_time);
         }
         // Routine participants share the master player's life meter.
         let life_source = if self.setup.session.play_style.is_routine() { 0 } else { player };
@@ -1402,39 +1398,93 @@ where
         }
     }
 
+    /// Kept out of the frame path, which seldom has anything to refresh.
+    #[inline(never)]
+    fn refresh_player_options(
+        &mut self,
+        player: usize,
+        now: f32,
+        native_attack_second: f32,
+        delta_time: f32,
+    ) {
+        let profile = &self.profiles_runtime.profiles[player];
+        let player_transform = self.mods.song_lua_player_transforms[player];
+        let refresh = self.mods.attacks.refresh_options(
+            player,
+            now,
+            native_attack_second,
+            delta_time,
+            base_appearance_effects(profile),
+            || AttackBaseEffects {
+                accel: AccelEffects::from_mask_bits(profile.accel_mask_bits()),
+                attack_flags: AttackFlags::from_mode(profile.attack_mode()),
+                visual: base_visual_effects(profile),
+                scroll: profile.scroll_effects(),
+                perspective: profile.perspective_effects(),
+                mini_percent: profile.mini_percent(),
+            },
+            player_transform,
+        );
+        match refresh {
+            OptionRefresh::Settled => {
+                if self.mods.song_lua_player_options[player].is_none() {
+                    self.mods.settled_notefield_options[player] =
+                        Some(self.resolve_notefield_player_options(player));
+                }
+            }
+            OptionRefresh::Held => {
+                self.mods.song_lua_player_transforms[player] = Default::default();
+            }
+            OptionRefresh::Moved(transform) => {
+                self.mods.song_lua_player_transforms[player] = transform;
+                self.mods.options_moved = true;
+            }
+        }
+    }
+
     #[inline]
     pub fn notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
         if player >= self.setup.num_players || player >= MAX_PLAYERS {
             return NotefieldPlayerOptions::default();
         }
-        self.mods.settled_notefield_options[player]
-            .unwrap_or_else(|| self.resolve_notefield_player_options(player))
+        // A direct match copies the options once, `unwrap_or_else` twice.
+        match &self.mods.settled_notefield_options[player] {
+            Some(options) => *options,
+            None => self.resolve_notefield_player_options(player),
+        }
     }
 
     fn resolve_notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
         let profile = &self.profiles_runtime.profiles[player];
-        NotefieldPlayerOptions {
-            accel: self.effective_accel_effects_for_player_with_mask(
-                player,
-                profile.accel_mask_bits(),
-            ),
-            scroll: self.effective_scroll_effects_for_player_with_base(
-                player,
-                profile.scroll_effects(),
-            ),
+        let (base_cleared, visual) = self.current_visual_overrides(player);
+        let mut options = NotefieldPlayerOptions {
+            accel: self
+                .effective_accel_effects_for_player_with_mask(player, profile.accel_mask_bits()),
+            scroll: self
+                .effective_scroll_effects_for_player_with_base(player, profile.scroll_effects()),
             perspective: self.effective_perspective_effects_for_player_with_base(
                 player,
                 profile.perspective_effects(),
             ),
-            visual: self.effective_visual_effects_for_player_with_mask(
-                player,
-                profile.visual_mask_bits(),
-            ),
+            visual: attack_base_visual_effects(base_cleared, profile.visual_mask_bits()),
             appearance: self.effective_appearance_effects_for_player(player),
             visibility: self.effective_visibility_effects_for_player(player),
-            mini_percent: self.effective_mini_percent_for_player_with_base(
-                player,
-                profile.mini_percent(),
+            mini_percent: self
+                .effective_mini_percent_for_player_with_base(player, profile.mini_percent()),
+        };
+        override_visual_effects(&mut options.visual, visual);
+        options
+    }
+
+    /// The visual options in effect for `player`, and whether they start from
+    /// native defaults instead of the profile.
+    #[inline(always)]
+    fn current_visual_overrides(&self, player: usize) -> (bool, &VisualOverrides) {
+        match &self.mods.song_lua_player_options[player] {
+            Some(options) => (false, &options.visual),
+            None => (
+                self.player_attack_base_cleared(player),
+                &self.mods.attacks.visual[player],
             ),
         }
     }
@@ -1472,14 +1522,10 @@ where
         if player_idx >= self.setup.num_players {
             return VisualEffects::default();
         }
-        if let Some(options) = &self.mods.song_lua_player_options[player_idx] {
-            return effective_attack_visual_effects(false, profile_mask_bits, options.visual);
-        }
-        effective_attack_visual_effects(
-            self.player_attack_base_cleared(player_idx),
-            profile_mask_bits,
-            self.mods.attacks.visual[player_idx],
-        )
+        let (base_cleared, visual) = self.current_visual_overrides(player_idx);
+        let mut effects = attack_base_visual_effects(base_cleared, profile_mask_bits);
+        override_visual_effects(&mut effects, visual);
+        effects
     }
 
     #[inline(always)]
