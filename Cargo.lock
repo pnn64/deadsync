@@ -815,6 +815,7 @@ dependencies = [
  "deadlib-hash",
  "deadlib-image-io",
  "deadlib-log",
+ "deadlib-os",
  "deadlib-text",
  "deadsync-chart",
  "deadsync-core",

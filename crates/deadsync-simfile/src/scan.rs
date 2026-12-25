@@ -1,6 +1,7 @@
 use deadsync_chart::{SongData, SongPack, SyncPref};
 use rssp::pack::{PackScan as RsspPackScan, SongScan as RsspSongScan};
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -337,6 +338,37 @@ pub fn scan_and_load_songs_with_progress_counts_runtime<
     init_worker: InitWorker,
     process_song: Process,
     group_is_never_cached: NeverCache,
+    event: impl FnMut(RuntimeScanAdapterEvent),
+) where
+    Progress: FnMut(usize, usize, &str, &str),
+    Worker: Send,
+    InitWorker: Fn() -> Worker + Sync,
+    Process:
+        Fn(&mut Worker, PathBuf, bool, bool, f32) -> Result<(SongData, bool), String> + Send + Sync,
+    NeverCache: Fn(&str) -> bool,
+{
+    scan_and_load_library(
+        env,
+        mode,
+        progress,
+        init_worker,
+        process_song,
+        group_is_never_cached,
+        |_| None,
+        event,
+    );
+}
+
+/// `subfolders` returns after loading the names of the folders that the loader
+/// saw in a song's folder. The scan then need not list it again.
+pub(crate) fn scan_and_load_library<Progress, Worker, InitWorker, Process, NeverCache>(
+    env: RuntimeSongScanEnv,
+    mode: SongScanMode,
+    progress: &mut Progress,
+    init_worker: InitWorker,
+    process_song: Process,
+    group_is_never_cached: NeverCache,
+    subfolders: impl Fn(&Path) -> Option<Vec<OsString>>,
     mut event: impl FnMut(RuntimeScanAdapterEvent),
 ) where
     Progress: FnMut(usize, usize, &str, &str),
@@ -358,6 +390,7 @@ pub fn scan_and_load_songs_with_progress_counts_runtime<
         init_worker,
         process_song,
         group_is_never_cached,
+        subfolders,
         |scan_event| event(RuntimeScanAdapterEvent::Song(scan_event)),
     );
 }
@@ -504,18 +537,80 @@ pub fn runtime_song_scan_log_entry(event: RuntimeSongScanEvent) -> RuntimeScanLo
     }
 }
 
+/// What a scan came across besides packs, in the order it was found.
+enum ScanFinding {
+    Failure(ScanFailure),
+    /// A song's folder, still to be searched for simfiles further down.
+    SongFolder(PathBuf),
+    /// Closes the song folders of the pack in this folder.
+    PackEnd(PathBuf),
+}
+
+/// Searches the song folders for nested simfiles, which only get reported.
+/// `subfolders` returns the names of the folders in one of them, if known.
+fn finish_scan_findings(
+    findings: Vec<ScanFinding>,
+    subfolders: impl Fn(&Path) -> Option<Vec<OsString>>,
+) -> Vec<ScanFailure> {
+    let mut failures = Vec::new();
+    let mut ignored_nested = 0;
+    let mut first_nested: Option<PathBuf> = None;
+    for finding in findings {
+        match finding {
+            ScanFinding::Failure(failure) => failures.push(failure),
+            ScanFinding::SongFolder(path) => match scan_nested_song_dir(&path, subfolders(&path)) {
+                Ok((count, first)) => {
+                    ignored_nested += count;
+                    if first_nested.is_none() {
+                        first_nested = first;
+                    }
+                }
+                Err(error) => failures.push(ScanFailure { path, error }),
+            },
+            ScanFinding::PackEnd(path) => {
+                let ignored = std::mem::take(&mut ignored_nested);
+                if let Some(first_nested) = first_nested.take() {
+                    failures.push(ScanFailure {
+                        path,
+                        error: format!(
+                            "ignored {ignored} nested simfile(s) below directories already recognized as songs; first nested simfile: '{}'",
+                            first_nested.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    failures
+}
+
 #[must_use]
 pub fn scan_song_roots(song_roots: &[PathBuf]) -> (Vec<PackScan>, Vec<ScanFailure>) {
-    let mut packs = Vec::new();
+    // Folders are cheaper to list again soon after they were listed.
     let mut failures = Vec::new();
+    let mut finish = |findings: &mut Vec<_>| {
+        failures.extend(finish_scan_findings(std::mem::take(findings), |_| None));
+    };
+    let (packs, mut findings) = find_packs(song_roots, &mut finish);
+    finish(&mut findings);
+    (packs, failures)
+}
+
+/// `pack_done` may take the findings after each folder of a root.
+fn find_packs(
+    song_roots: &[PathBuf],
+    mut pack_done: impl FnMut(&mut Vec<ScanFinding>),
+) -> (Vec<PackScan>, Vec<ScanFinding>) {
+    let mut packs = Vec::new();
+    let mut findings = Vec::new();
     for songs_root in song_roots {
         let top_level = match child_dirs(songs_root) {
             Ok(dirs) => dirs,
             Err(error) => {
-                failures.push(ScanFailure {
+                findings.push(ScanFinding::Failure(ScanFailure {
                     path: songs_root.clone(),
                     error: error.to_string(),
-                });
+                }));
                 continue;
             }
         };
@@ -523,7 +618,7 @@ pub fn scan_song_roots(song_roots: &[PathBuf]) -> (Vec<PackScan>, Vec<ScanFailur
             let flat = match scan_pack(&path) {
                 Ok(pack) => pack,
                 Err(error) => {
-                    failures.push(ScanFailure { path, error });
+                    findings.push(ScanFinding::Failure(ScanFailure { path, error }));
                     continue;
                 }
             };
@@ -531,7 +626,7 @@ pub fn scan_song_roots(song_roots: &[PathBuf]) -> (Vec<PackScan>, Vec<ScanFailur
                 .as_ref()
                 .map(|pack| pack.songs.as_slice())
                 .unwrap_or_default();
-            let mut nested = scan_nested_packs(&path, direct_songs, &mut failures);
+            let mut nested = scan_nested_packs(&path, direct_songs, &mut findings);
             if let Some(pack) = flat {
                 // A folder with songs of its own is a pack, as it is to
                 // ITGmania, which reads every folder in it as a song. A
@@ -541,23 +636,26 @@ pub fn scan_song_roots(song_roots: &[PathBuf]) -> (Vec<PackScan>, Vec<ScanFailur
                 // the pack every song it has.
                 if let Some(first) = nested.first() {
                     let songs: usize = nested.iter().map(|pack| pack.songs.len()).sum();
-                    failures.push(ScanFailure {
+                    findings.push(ScanFinding::Failure(ScanFailure {
                         path: path.clone(),
                         error: format!(
                             "ignored {songs} song(s) in {} folder(s) of songs inside a pack with songs of its own; first: '{}'",
                             nested.len(),
                             first.dir.display()
                         ),
-                    });
+                    }));
                 }
                 packs.push(pack);
             } else {
                 packs.append(&mut nested);
             }
+            pack_done(&mut findings);
         }
     }
+    let mut failures = Vec::new();
     reject_series_collisions(&mut packs, &mut failures);
-    (merge_pack_scans(packs), failures)
+    findings.extend(failures.into_iter().map(ScanFinding::Failure));
+    (merge_pack_scans(packs), findings)
 }
 
 fn child_dirs(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
@@ -609,7 +707,7 @@ fn scan_pack(path: &Path) -> Result<Option<PackScan>, String> {
 fn scan_nested_packs(
     series_dir: &Path,
     direct_songs: &[SongScan],
-    failures: &mut Vec<ScanFailure>,
+    findings: &mut Vec<ScanFinding>,
 ) -> Vec<PackScan> {
     // Both lists contain immediate children of `series_dir`, so exact file
     // names are sufficient and avoid hashing or repeatedly comparing prefixes.
@@ -618,14 +716,14 @@ fn scan_nested_packs(
         .map(|song| song.dir.file_name())
         .collect::<Vec<_>>();
     direct_names.sort_unstable();
-    scan_nested_packs_with(series_dir, failures, |path| {
+    scan_nested_packs_with(series_dir, findings, |path| {
         direct_names.binary_search(&path.file_name()).is_ok()
     })
 }
 
 fn scan_nested_packs_with(
     series_dir: &Path,
-    failures: &mut Vec<ScanFailure>,
+    findings: &mut Vec<ScanFinding>,
     mut is_direct_song: impl FnMut(&Path) -> bool,
 ) -> Vec<PackScan> {
     let series = series_dir
@@ -638,27 +736,17 @@ fn scan_nested_packs_with(
     let nested_dirs = match child_dirs(series_dir) {
         Ok(dirs) => dirs,
         Err(error) => {
-            failures.push(ScanFailure {
+            findings.push(ScanFinding::Failure(ScanFailure {
                 path: series_dir.to_path_buf(),
                 error: error.to_string(),
-            });
+            }));
             return Vec::new();
         }
     };
     let mut packs = Vec::new();
-    let mut ignored_nested = 0;
-    let mut first_nested = None;
     for path in nested_dirs {
         if is_direct_song(&path) {
-            match scan_nested_song_dir(&path) {
-                Ok((count, first)) => {
-                    ignored_nested += count;
-                    if first_nested.is_none() {
-                        first_nested = first;
-                    }
-                }
-                Err(error) => failures.push(ScanFailure { path, error }),
-            }
+            findings.push(ScanFinding::SongFolder(path));
             continue;
         }
         match scan_pack(&path) {
@@ -667,22 +755,19 @@ fn scan_nested_packs_with(
                 packs.push(pack);
             }
             Ok(None) => {}
-            Err(error) => failures.push(ScanFailure { path, error }),
+            Err(error) => findings.push(ScanFinding::Failure(ScanFailure { path, error })),
         }
     }
-    if let Some(first_nested) = first_nested {
-        failures.push(ScanFailure {
-            path: series_dir.to_path_buf(),
-            error: format!(
-                "ignored {ignored_nested} nested simfile(s) below directories already recognized as songs; first nested simfile: '{}'",
-                first_nested.display()
-            ),
-        });
-    }
+    findings.push(ScanFinding::PackEnd(series_dir.to_path_buf()));
     packs
 }
 
-fn scan_nested_song_dir(song_dir: &Path) -> Result<(usize, Option<PathBuf>), String> {
+/// Counts the simfiles in the folders of a song. `subfolders` are their names,
+/// if known.
+fn scan_nested_song_dir(
+    song_dir: &Path,
+    subfolders: Option<Vec<OsString>>,
+) -> Result<(usize, Option<PathBuf>), String> {
     if song_dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -690,24 +775,19 @@ fn scan_nested_song_dir(song_dir: &Path) -> Result<(usize, Option<PathBuf>), Str
     {
         return Err(format!("{:?}", rssp::pack::ScanError::InvalidUtf8Path));
     }
-    let entries = fs::read_dir(song_dir).map_err(|error| format!("{error:?}"))?;
+    let subfolders = match subfolders {
+        Some(names) => names,
+        None => subfolder_names(song_dir).map_err(|error| format!("{error:?}"))?,
+    };
     let mut count = 0usize;
     let mut first = None;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        if file_name.to_string_lossy().starts_with("._") {
+    for name in subfolders {
+        if name.to_string_lossy().starts_with("._") {
             continue;
         }
-        let path = song_dir.join(file_name);
-        let is_dir = entry.file_type().map_or_else(
-            |_| path.is_dir(),
-            |file_type| file_type.is_dir() || (file_type.is_symlink() && path.is_dir()),
-        );
-        if !is_dir {
-            continue;
-        }
-        let nested = rssp::pack::scan_song_dir(&path, rssp::pack::ScanOpt::default())
-            .map_err(|error| format!("{error:?}"))?;
+        let nested =
+            rssp::pack::scan_song_dir(&song_dir.join(name), rssp::pack::ScanOpt::default())
+                .map_err(|error| format!("{error:?}"))?;
         if let Some(nested) = nested {
             count += 1;
             if first.is_none() {
@@ -716,6 +796,19 @@ fn scan_nested_song_dir(song_dir: &Path) -> Result<(usize, Option<PathBuf>), Str
         }
     }
     Ok((count, first))
+}
+
+fn subfolder_names(dir: &Path) -> std::io::Result<Vec<OsString>> {
+    let folders = fs::read_dir(dir)?.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let is_dir = || dir.join(&name).is_dir();
+        let is_folder = match entry.file_type() {
+            Ok(kind) => kind.is_dir() || (kind.is_symlink() && is_dir()),
+            Err(_) => is_dir(),
+        };
+        is_folder.then_some(name)
+    });
+    Ok(folders.collect())
 }
 
 fn reject_series_collisions(packs: &mut Vec<PackScan>, failures: &mut Vec<ScanFailure>) {
@@ -1232,6 +1325,7 @@ fn load_runtime_pack_scans<Progress, Worker, InitWorker, Process, NeverCache>(
     init_worker: InitWorker,
     process_song: Process,
     group_is_never_cached: NeverCache,
+    scan_failures: impl FnOnce() -> Vec<ScanFailure>,
     event: &mut impl FnMut(RuntimeSongScanEvent),
 ) -> (Vec<SongPack>, SongLoadStats)
 where
@@ -1275,6 +1369,7 @@ where
             },
         },
     );
+    emit_scan_failures("songs dir", &scan_failures(), event);
     for pending in pending_events.into_inner() {
         event(pending);
     }
@@ -1293,6 +1388,7 @@ pub fn scan_and_load_songs_runtime<Progress, Worker, InitWorker, Process, NeverC
     init_worker: InitWorker,
     process_song: Process,
     group_is_never_cached: NeverCache,
+    subfolders: impl Fn(&Path) -> Option<Vec<OsString>>,
     mut event: impl FnMut(RuntimeSongScanEvent),
 ) where
     Progress: FnMut(usize, usize, &str, &str),
@@ -1314,8 +1410,7 @@ pub fn scan_and_load_songs_runtime<Progress, Worker, InitWorker, Process, NeverC
         return;
     }
 
-    let (packs, failures) = scan_song_roots(&input.song_roots);
-    emit_scan_failures("songs dir", &failures, &mut event);
+    let (packs, findings) = find_packs(&input.song_roots, |_| {});
     let (loaded_packs, stats) = load_runtime_pack_scans(
         packs,
         &input,
@@ -1323,6 +1418,7 @@ pub fn scan_and_load_songs_runtime<Progress, Worker, InitWorker, Process, NeverC
         init_worker,
         process_song,
         group_is_never_cached,
+        || finish_scan_findings(findings, subfolders),
         &mut event,
     );
     let songs_loaded = count_loaded_songs(&loaded_packs);
@@ -1380,6 +1476,7 @@ pub fn reload_song_dirs_runtime<Progress, Worker, InitWorker, Process, NeverCach
         init_worker,
         process_song,
         group_is_never_cached,
+        Vec::new,
         &mut event,
     );
     let reloaded_pack_count = reloaded_packs.len();
@@ -2332,6 +2429,56 @@ mod tests {
         assert!(failures[0].error.contains("ignored 1 nested simfile"));
         assert!(failures[0].error.contains("E05.ssc"));
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn known_subfolders_give_the_same_nested_findings() {
+        let root = test_dir("scan-known-subfolders");
+        for name in [
+            "A/One/a.sm",
+            "A/One/copy/a.sm",
+            "A/One/._copy/a.sm",
+            "A/One/older/a.ssc",
+            "A/One/gfx/bg.png",
+            "A/Two/a.sm",
+            "A/Three/a.sm",
+            "A/Three/copy/deep/a.sm",
+            "B/One/a.sm",
+            "B/One/copy/a.sm",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"#TITLE:Song;").unwrap();
+        }
+        let asked = RefCell::new(Vec::new());
+        let known = |dir: &Path| {
+            asked.borrow_mut().push(dir.to_path_buf());
+            subfolder_names(dir).ok()
+        };
+
+        let roots = std::slice::from_ref(&root);
+        let (packs, expected) = scan_song_roots(roots);
+        let (found, findings) = find_packs(roots, |_| {});
+        let failures = finish_scan_findings(findings, known);
+
+        assert_eq!(packs.len(), 2);
+        assert_eq!(found.len(), 2);
+        let text = |failures: &[ScanFailure]| {
+            let lines = failures
+                .iter()
+                .map(|one| (one.path.clone(), one.error.clone()));
+            lines.collect::<Vec<_>>()
+        };
+        assert_eq!(text(&failures), text(&expected));
+        assert_eq!(failures.len(), 2);
+        assert!(failures[0].error.contains("ignored 2 nested simfile"));
+        assert!(failures[1].error.contains("ignored 1 nested simfile"));
+        let songs = ["A/One", "A/Three", "A/Two", "B/One"].map(|name| root.join(name));
+        assert_eq!(*asked.borrow(), songs);
+
+        let (_, findings) = find_packs(roots, |_| {});
+        assert!(finish_scan_findings(findings, |_| Some(Vec::new())).is_empty());
         let _ = fs::remove_dir_all(root);
     }
 

@@ -12,8 +12,7 @@ use crate::scan::{
     RuntimeCourseScanEnv, RuntimeScanAdapterEvent, RuntimeScanLogEntry, RuntimeScanLogLevel,
     RuntimeSongScanEnv, SongLoadOptions, SongScanMode, SongScanRootEvent,
     reload_song_dirs_with_progress_counts_runtime, runtime_song_scan_log_entry,
-    scan_and_load_courses_with_progress_counts_runtime,
-    scan_and_load_songs_with_progress_counts_runtime,
+    scan_and_load_courses_with_progress_counts_runtime, scan_and_load_library,
 };
 use crate::song::{ParseSongOptions, SongAnalyzer, SongParseScratch};
 use deadsync_chart::{
@@ -75,14 +74,14 @@ pub fn scan_and_load_songs_with_progress_counts<F>(
     let env = song_scan_env(root_path, additional_song_roots, load_options);
     let cache_dir = env.cache_dir.clone();
     let parse_options = parse_song_options();
-    let analyzer = SongAnalyzer::new(&parse_options);
+    let analyzer = SongAnalyzer::for_library(&parse_options);
     let capture_debug_logs = deadlib_log::log_enabled!(deadlib_log::Level::Debug);
-    scan_and_load_songs_with_progress_counts_runtime(
+    scan_and_load_library(
         env,
         mode,
         progress,
         SongParseScratch::default,
-        move |scratch, path, fastload, cachesongs, offset| {
+        |scratch, path, fastload, cachesongs, offset| {
             let config = RuntimeSongConfig {
                 fastload,
                 cachesongs,
@@ -92,6 +91,7 @@ pub fn scan_and_load_songs_with_progress_counts<F>(
             load_song_for_scan(path, config, &cache_dir, &parse_options, &analyzer, scratch)
         },
         group_is_never_cached,
+        |song_dir| analyzer.subfolders(song_dir),
         emit_scan_adapter_log,
     );
 }
@@ -109,7 +109,7 @@ pub fn reload_song_dirs_with_progress_counts<F>(
     let env = song_scan_env(root_path, additional_song_roots, load_options);
     let cache_dir = env.cache_dir.clone();
     let parse_options = parse_song_options();
-    let analyzer = SongAnalyzer::new(&parse_options);
+    let analyzer = SongAnalyzer::for_library(&parse_options);
     let capture_debug_logs = deadlib_log::log_enabled!(deadlib_log::Level::Debug);
     reload_song_dirs_with_progress_counts_runtime(
         env,

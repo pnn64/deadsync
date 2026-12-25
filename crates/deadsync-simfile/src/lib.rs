@@ -7,6 +7,7 @@ pub mod changes;
 pub mod course;
 pub mod course_selection;
 pub mod event_intro;
+mod folder;
 pub mod golf;
 pub mod matrix;
 pub mod media;

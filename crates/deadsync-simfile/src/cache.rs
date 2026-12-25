@@ -1,6 +1,7 @@
 use crate::song::SONG_ANALYSIS_MONO_THRESHOLD;
 use bincode::Encode;
 use deadlib_hash::xxh64;
+use deadlib_os::listing::{Entry, EntryKind, FileStamp, Listing};
 use deadsync_chart::{
     ArrowStats, ChartData, ChartDisplayBpm, GameplayChartData, MatrixRatingInput,
     SongBackgroundChange, SongBackgroundChangeTarget, SongBackgroundLuaChange, SongData,
@@ -18,8 +19,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
+use crate::folder::{FolderEntries, SongFolder};
 use crate::song::{
     ParseSongOptions, SongAnalyzer, SongParseScratch, parse_song_data_file, parse_song_data_file_in,
 };
@@ -29,6 +31,11 @@ pub const SONG_CACHE_VERSION: u8 = 80;
 pub const SONG_CACHE_MAGIC: [u8; 8] = *b"DSCACHE1";
 const MAX_SONG_CACHE_HEADER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_UNCHECKED_CACHE_HEADER_BYTES: u64 = 1024 * 1024;
+/// The magic and the header's length.
+const SONG_CACHE_PREFIX_BYTES: usize = 16;
+/// Holds the header of most songs. Reading on into the chart payloads costs
+/// much less than a second read.
+const FIRST_SONG_CACHE_READ_BYTES: usize = 16 * 1024;
 
 #[derive(Debug)]
 pub enum SongCacheWriteError {
@@ -2108,17 +2115,18 @@ pub fn load_song_cache_file(
     cache_path: &Path,
     verify_freshness: bool,
 ) -> Option<SongData> {
-    let mut header = Vec::new();
-    load_song_cache_file_in(path, cache_path, verify_freshness, &mut header)
+    let mut entries = FolderEntries::default();
+    let mut folder = SongFolder::new(path, verify_freshness, &mut entries);
+    load_song_cache_file_in(&mut folder, cache_path, verify_freshness, &mut Vec::new())
 }
 
 fn load_song_cache_file_in(
-    path: &Path,
+    folder: &mut SongFolder<'_>,
     cache_path: &Path,
     verify_freshness: bool,
     header: &mut Vec<u8>,
 ) -> Option<SongData> {
-    let cached_song = load_cached_song_in(path, cache_path, verify_freshness, header)?;
+    let cached_song = load_cached_song_in(folder, cache_path, verify_freshness, header)?;
     Some(build_song_meta_from_cache(cached_song.data))
 }
 
@@ -2434,8 +2442,10 @@ where
     } else {
         Vec::new()
     };
+    let (entries, cache_header) = scratch.cache_read_buffers();
+    let mut folder = SongFolder::new(simfile_path, options.verify_cache_freshness, entries);
     let cache_path = if options.fastload || options.cachesongs {
-        runtime_song_cache_path(options.cache_dir, simfile_path, &mut log_entries)
+        runtime_song_cache_path(options.cache_dir, &mut folder, analyzer, &mut log_entries)
     } else {
         None
     };
@@ -2443,10 +2453,10 @@ where
     if (options.fastload || options.cachesongs)
         && let Some(cache_path) = cache_path.as_deref()
         && let Some(song) = load_song_cache_file_in(
-            simfile_path,
+            &mut folder,
             cache_path,
             options.verify_cache_freshness,
-            scratch.cache_header(),
+            cache_header,
         )
     {
         if options.capture_debug_logs {
@@ -2461,6 +2471,8 @@ where
             log_entries,
         });
     }
+    // Do not hold the song's folder open while its simfile is parsed.
+    drop(folder);
 
     if options.capture_debug_logs {
         log_entries.push(runtime_song_parse_log_entry(simfile_path, options.fastload));
@@ -2502,14 +2514,16 @@ where
 
 fn runtime_song_cache_path(
     cache_dir: &Path,
-    simfile_path: &Path,
+    folder: &mut SongFolder<'_>,
+    analyzer: &SongAnalyzer,
     log_entries: &mut Vec<RuntimeSongLoadLogEntry>,
 ) -> Option<PathBuf> {
-    match song_cache_path(cache_dir, simfile_path) {
-        Ok(path) => Some(path),
+    match folder.canonical_simfile(analyzer.packs()) {
+        Ok(path) => Some(cache_hash_path(cache_dir, path_hash(path))),
         Err(error) => {
             log_entries.push(RuntimeSongLoadLogEntry::warn(format!(
-                "Could not generate cache path for {simfile_path:?}: {error}. Caching disabled for this file."
+                "Could not generate cache path for {:?}: {error}. Caching disabled for this file.",
+                folder.simfile()
             )));
             None
         }
@@ -2864,16 +2878,11 @@ fn path_hash(path: &Path) -> u64 {
 }
 
 fn file_metadata_hash(path: &Path) -> Result<u64, std::io::Error> {
-    Ok(metadata_hash(&fs::metadata(path)?))
+    Ok(stamp_hash(FileStamp::from(&fs::metadata(path)?)))
 }
 
-fn metadata_hash(meta: &fs::Metadata) -> u64 {
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_secs());
-    modified.wrapping_add(meta.len())
+const fn stamp_hash(stamp: FileStamp) -> u64 {
+    stamp.modified.wrapping_add(stamp.len)
 }
 
 fn get_song_directory_hash(simfile_path: &Path) -> Result<u64, std::io::Error> {
@@ -2885,95 +2894,125 @@ fn get_song_directory_hash(simfile_path: &Path) -> Result<u64, std::io::Error> {
     })?;
     let dir = parent.canonicalize()?;
     let mut hash = path_hash(&dir);
-    for entry in fs::read_dir(&dir)? {
+    let mut listing = Listing::open(&dir)?;
+    let mut name = String::new();
+    while let Some(entry) = listing.next_entry() {
         let entry = entry?;
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("._"))
-        {
-            continue;
-        }
-        // Windows enumeration supplies regular-file metadata. Directory lengths
-        // can differ from path metadata, and links must follow their targets;
-        // preserve the original query for both and for unavailable metadata.
-        let entry_hash = match entry.metadata() {
-            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => metadata_hash(&meta),
-            _ => file_metadata_hash(&entry.path())?,
-        };
-        hash = hash.wrapping_add(entry_hash);
+        name.clear();
+        entry.push_name(&mut name);
+        hash = hash.wrapping_add(directory_entry_hash(&dir, &name, &entry)?);
     }
     Ok(hash)
 }
 
-fn cached_path_exists(path_opt: Option<&str>) -> bool {
-    match path_opt.map(str::trim) {
-        None => true,
-        Some("") => false,
-        Some(path) => Path::new(path).is_file(),
+/// One entry's part of the hash that tells whether a song folder changed. A
+/// name that is not Unicode is empty.
+pub(crate) fn directory_entry_hash(
+    dir: &Path,
+    name: &str,
+    entry: &Entry<'_>,
+) -> Result<u64, std::io::Error> {
+    if name.starts_with("._") {
+        return Ok(0);
+    }
+    // Windows enumeration supplies regular-file metadata. Directory lengths
+    // can differ from path metadata, and links must follow their targets;
+    // preserve the original query for both and for unavailable metadata.
+    let is_file = entry.kind() == EntryKind::File;
+    match is_file.then(|| entry.stamp()) {
+        Some(Ok(stamp)) => Ok(stamp_hash(stamp)),
+        _ => file_metadata_hash(&dir.join(entry.file_name())),
     }
 }
 
-fn cached_song_paths_exist(song: &CachedSong) -> bool {
-    let data = &song.data;
-    data.background_changes
+/// Every file the cached song refers to.
+fn cached_song_files(data: &CachedSongMeta) -> impl Iterator<Item = &str> + Clone {
+    let changes = data
+        .background_changes
         .iter()
-        .chain(data.background_layer2_changes.iter())
-        .all(|change| {
-            let target_ok = match &change.target {
-                SerializableSongBackgroundChangeTarget::File(path) => {
-                    cached_path_exists(Some(path))
-                }
-                SerializableSongBackgroundChangeTarget::Animation(_) => true,
-                SerializableSongBackgroundChangeTarget::NoSongBg
-                | SerializableSongBackgroundChangeTarget::Random => true,
+        .chain(&data.background_layer2_changes)
+        .flat_map(|change| {
+            let target = match &change.target {
+                SerializableSongBackgroundChangeTarget::File(path) => Some(path.as_str()),
+                SerializableSongBackgroundChangeTarget::Animation(_)
+                | SerializableSongBackgroundChangeTarget::NoSongBg
+                | SerializableSongBackgroundChangeTarget::Random => None,
             };
-            target_ok && cached_path_exists(change.file2.as_deref())
-        })
-        && data
-            .foreground_changes
-            .iter()
-            .all(|change| cached_path_exists(Some(&change.path)))
-        && data
-            .foreground_lua_changes
-            .iter()
-            .all(|change| cached_path_exists(Some(&change.path)))
-        && data
-            .background_lua_changes
-            .iter()
-            .all(|change| cached_path_exists(Some(&change.path)))
-        && data.charts.iter().all(|chart| {
-            // Most charts inherit the song's music. Its path is checked
-            // below, so only distinct overrides need another file query.
-            chart.music_path.as_deref() == data.music_path.as_deref()
-                || cached_path_exists(chart.music_path.as_deref())
-        })
-        && cached_path_exists(data.banner_path.as_deref())
-        && cached_path_exists(data.background_path.as_deref())
-        && cached_path_exists(data.cdtitle_path.as_deref())
-        && cached_path_exists(data.music_path.as_deref())
+            target.into_iter().chain(change.file2.as_deref())
+        });
+    let foreground = data.foreground_changes.iter().map(|change| &*change.path);
+    let foreground_lua = data
+        .foreground_lua_changes
+        .iter()
+        .map(|change| &*change.path);
+    let background_lua = data
+        .background_lua_changes
+        .iter()
+        .map(|change| &*change.path);
+    // Most charts inherit the song's music, which is listed once.
+    let chart_music = data
+        .charts
+        .iter()
+        .map(|chart| chart.music_path.as_deref())
+        .filter(|&path| path != data.music_path.as_deref())
+        .flatten();
+    let song = [
+        &data.banner_path,
+        &data.background_path,
+        &data.cdtitle_path,
+        &data.music_path,
+    ];
+    changes
+        .chain(foreground)
+        .chain(foreground_lua)
+        .chain(background_lua)
+        .chain(chart_music)
+        .chain(song.into_iter().filter_map(|path| path.as_deref()))
+}
+
+fn cached_song_files_exist(data: &CachedSongMeta, folder: &mut SongFolder<'_>) -> bool {
+    let mut files = cached_song_files(data).map(str::trim);
+    folder.expect(files.clone());
+    files.all(|path| !path.is_empty() && folder.has_file(path))
 }
 
 #[cfg(test)]
 fn load_cached_song_base(cache_path: &Path) -> Option<(CachedSong, u64)> {
-    let mut header = Vec::new();
-    load_cached_song_base_in(cache_path, &mut header)
+    let mut entries = FolderEntries::default();
+    let mut folder = SongFolder::new(Path::new(""), false, &mut entries);
+    load_cached_song_base_in(&mut folder, cache_path, &mut Vec::new())
 }
 
-fn load_cached_song_base_in(cache_path: &Path, header: &mut Vec<u8>) -> Option<(CachedSong, u64)> {
+fn load_cached_song_base_in(
+    folder: &mut SongFolder<'_>,
+    cache_path: &Path,
+    buffer: &mut Vec<u8>,
+) -> Option<(CachedSong, u64)> {
     let mut file = fs::File::open(cache_path).ok()?;
-    read_cached_song_base(&mut file, header)
+    read_cached_song_base(folder, &mut file, buffer)
 }
 
-fn read_cached_song_base(file: &mut fs::File, header: &mut Vec<u8>) -> Option<(CachedSong, u64)> {
-    let mut prefix = [0u8; 16];
-    if file.read_exact(&mut prefix).is_err() {
+fn read_cached_song_base(
+    folder: &mut SongFolder<'_>,
+    file: &mut fs::File,
+    buffer: &mut Vec<u8>,
+) -> Option<(CachedSong, u64)> {
+    let header = read_song_cache_header(file, buffer)?;
+    let payload_start = (SONG_CACHE_PREFIX_BYTES + header.len()) as u64;
+    Some((decode_cached_song_header(folder, header)?, payload_start))
+}
+
+/// Reads a cache file up to the end of its header. The first read usually gets
+/// all of it.
+fn read_song_cache_header<'b>(file: &mut fs::File, buffer: &'b mut Vec<u8>) -> Option<&'b [u8]> {
+    if buffer.len() < FIRST_SONG_CACHE_READ_BYTES {
+        buffer.resize(FIRST_SONG_CACHE_READ_BYTES, 0);
+    }
+    let mut filled = read_at_least(file, buffer, 0, SONG_CACHE_PREFIX_BYTES)?;
+    if buffer[..8] != SONG_CACHE_MAGIC {
         return None;
     }
-    if prefix[..8] != SONG_CACHE_MAGIC {
-        return None;
-    }
-    let header_len = u64::from_le_bytes(prefix[8..16].try_into().ok()?);
+    let header_len = u64::from_le_bytes(buffer[8..16].try_into().ok()?);
     if header_len == 0 || header_len > MAX_SONG_CACHE_HEADER_BYTES as u64 {
         return None;
     }
@@ -2982,17 +3021,37 @@ fn read_cached_song_base(file: &mut fs::File, header: &mut Vec<u8>) -> Option<(C
     {
         return None;
     }
-    let header_len_usize = usize::try_from(header_len).ok()?;
-    header.clear();
-    header.resize(header_len_usize, 0);
-    if file.read_exact(header).is_err() {
-        return None;
+    let end = SONG_CACHE_PREFIX_BYTES + usize::try_from(header_len).ok()?;
+    if end > filled {
+        if end > buffer.len() {
+            buffer.resize(end, 0);
+        }
+        filled = read_at_least(file, buffer, filled, end)?;
     }
-    let cached_song = decode_cached_song_header(header)?;
-    Some((cached_song, 16 + header_len))
+    debug_assert!(filled >= end);
+    Some(&buffer[SONG_CACHE_PREFIX_BYTES..end])
 }
 
-fn decode_cached_song_header(header: &[u8]) -> Option<CachedSong> {
+/// Reads until `buffer` holds `wanted` bytes, taking what else the last read
+/// returned. `None` when the file ends before that.
+fn read_at_least(
+    file: &mut fs::File,
+    buffer: &mut [u8],
+    mut filled: usize,
+    wanted: usize,
+) -> Option<usize> {
+    while filled < wanted {
+        match file.read(&mut buffer[filled..]) {
+            Ok(0) => return None,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
+}
+
+fn decode_cached_song_header(folder: &mut SongFolder<'_>, header: &[u8]) -> Option<CachedSong> {
     // `cache_version` is the first encoded field. Reject incompatible layouts
     // before bincode can interpret their variable-length fields.
     if header.first().copied() != Some(SONG_CACHE_VERSION) {
@@ -3008,7 +3067,7 @@ fn decode_cached_song_header(header: &[u8]) -> Option<CachedSong> {
     if cached_song.cache_version != SONG_CACHE_VERSION
         || cached_song.rssp_version != rssp::RSSP_VERSION
         || cached_song.mono_threshold != SONG_ANALYSIS_MONO_THRESHOLD
-        || !cached_song_paths_exist(&cached_song)
+        || !cached_song_files_exist(&cached_song.data, folder)
     {
         return None;
     }
@@ -3017,19 +3076,20 @@ fn decode_cached_song_header(header: &[u8]) -> Option<CachedSong> {
 
 #[cfg(test)]
 fn load_cached_song(path: &Path, cache_path: &Path, verify_freshness: bool) -> Option<CachedSong> {
-    let mut header = Vec::new();
-    load_cached_song_in(path, cache_path, verify_freshness, &mut header)
+    let mut entries = FolderEntries::default();
+    let mut folder = SongFolder::new(path, verify_freshness, &mut entries);
+    load_cached_song_in(&mut folder, cache_path, verify_freshness, &mut Vec::new())
 }
 
 fn load_cached_song_in(
-    path: &Path,
+    folder: &mut SongFolder<'_>,
     cache_path: &Path,
     verify_freshness: bool,
     header: &mut Vec<u8>,
 ) -> Option<CachedSong> {
-    let (cached_song, _) = load_cached_song_base_in(cache_path, header)?;
+    let (cached_song, _) = load_cached_song_base_in(folder, cache_path, header)?;
     if verify_freshness {
-        validate_directory_hash(path, &cached_song)?;
+        validate_directory_hash(folder, &cached_song)?;
     }
     Some(cached_song)
 }
@@ -3043,15 +3103,19 @@ fn load_cached_song_for_gameplay(
     // reads. The decoded header and payloads own their data independently.
     let mut file = fs::File::open(cache_path).ok()?;
     let mut buffer = Vec::new();
-    let (cached_song, payload_start) = read_cached_song_base(&mut file, &mut buffer)?;
+    let mut entries = FolderEntries::default();
+    let mut folder = SongFolder::new(path, verify_freshness, &mut entries);
+    let (cached_song, payload_start) = read_cached_song_base(&mut folder, &mut file, &mut buffer)?;
     if verify_freshness {
-        validate_directory_hash(path, &cached_song)?;
+        validate_directory_hash(&mut folder, &cached_song)?;
     }
     Some((cached_song, payload_start, file, buffer))
 }
 
-fn validate_directory_hash(path: &Path, cached_song: &CachedSong) -> Option<()> {
-    (cached_song.directory_hash == get_song_directory_hash(path).ok()?).then_some(())
+fn validate_directory_hash(folder: &mut SongFolder<'_>, cached_song: &CachedSong) -> Option<()> {
+    let entries = folder.freshness()?;
+    let hash = path_hash(&folder.canonical_dir().ok()?).wrapping_add(entries);
+    (cached_song.directory_hash == hash).then_some(())
 }
 
 fn read_cached_chart_payload(
@@ -3910,8 +3974,65 @@ mod tests {
         file.write_all(&[SONG_CACHE_VERSION, 0, 1]).unwrap();
         drop(file);
 
-        let mut header = Vec::new();
-        assert!(load_cached_song_base_in(&cache_path, &mut header).is_none());
+        assert!(load_cached_song_base(&cache_path).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_song_cache_header_is_read_to_its_end() {
+        let root = test_dir("cache-header-sizes");
+        let cache_path = root.join("cache.bin");
+        let first = FIRST_SONG_CACHE_READ_BYTES - SONG_CACHE_PREFIX_BYTES;
+        let mut buffer = Vec::new();
+        for len in [1, 100, first - 1, first, first + 1, 3 * first, 5] {
+            let header = (0..len).map(|index| index as u8).collect::<Vec<_>>();
+            for payload in [0, 7, 40_000] {
+                let mut bytes = SONG_CACHE_MAGIC.to_vec();
+                bytes.extend_from_slice(&(len as u64).to_le_bytes());
+                bytes.extend_from_slice(&header);
+                bytes.resize(bytes.len() + payload, 0xaa);
+                fs::write(&cache_path, &bytes).unwrap();
+                let mut file = fs::File::open(&cache_path).unwrap();
+                assert_eq!(
+                    read_song_cache_header(&mut file, &mut buffer),
+                    Some(&header[..])
+                );
+            }
+            for cut in [0, 7, 15, 16, SONG_CACHE_PREFIX_BYTES + len - 1] {
+                let mut bytes = SONG_CACHE_MAGIC.to_vec();
+                bytes.extend_from_slice(&(len as u64).to_le_bytes());
+                bytes.extend_from_slice(&header);
+                bytes.truncate(cut);
+                fs::write(&cache_path, &bytes).unwrap();
+                let mut file = fs::File::open(&cache_path).unwrap();
+                assert_eq!(read_song_cache_header(&mut file, &mut buffer), None);
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_listing_gives_the_same_directory_hash() {
+        let root = test_dir("listed-directory-hash");
+        let song = root.join("Pack").join("Song");
+        let simfile = song.join("song.ssc");
+        fs::create_dir_all(song.join("folder")).unwrap();
+        for index in 0..100 {
+            fs::write(song.join(format!("{index}.png")), vec![0; index]).unwrap();
+        }
+        for name in ["song.ssc", "._song.ssc", "folder/inner.png"] {
+            fs::write(song.join(name), name).unwrap();
+        }
+        let mut entries = FolderEntries::default();
+        let options = ParseSongOptions::new(Vec::new(), Vec::new(), Vec::new());
+        let library = SongAnalyzer::for_library(&options);
+        for packs in [None, library.packs()] {
+            let mut folder = SongFolder::new(&simfile, true, &mut entries);
+            folder.canonical_simfile(packs).unwrap();
+            let listed = folder.freshness().unwrap();
+            let hash = path_hash(&folder.canonical_dir().unwrap()).wrapping_add(listed);
+            assert_eq!(hash, get_song_directory_hash(&simfile).unwrap());
+        }
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3925,9 +4046,11 @@ mod tests {
             .unwrap();
         drop(file);
 
-        let mut header = Vec::new();
-        assert!(load_cached_song_base_in(&cache_path, &mut header).is_none());
-        assert_eq!(header.capacity(), 0);
+        let mut entries = FolderEntries::default();
+        let mut folder = SongFolder::new(Path::new(""), false, &mut entries);
+        let mut buffer = Vec::new();
+        assert!(load_cached_song_base_in(&mut folder, &cache_path, &mut buffer).is_none());
+        assert_eq!(buffer.len(), FIRST_SONG_CACHE_READ_BYTES);
         let _ = fs::remove_dir_all(root);
     }
 

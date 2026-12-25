@@ -6,6 +6,7 @@ use crate::cache::{
     cache_background_changes, parse_chart_display_bpm, update_precise_song_bounds,
 };
 use crate::changes::resolve_song_changes;
+use crate::folder::{FolderEntries, PackFolders};
 use crate::media::resolve_song_asset_path_like_itg;
 use crate::stats::build_stamina_counts;
 use crate::timing::{parse_cached_combos, parse_cached_tickcounts, parse_cached_time_signatures};
@@ -16,6 +17,7 @@ use rssp::{
     SimfileSummary, analyze_sections_with_notes,
 };
 use std::cmp::Ordering;
+use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
 use std::fs::File;
@@ -50,6 +52,8 @@ impl ParseSongOptions {
 /// Read-only RSSP configuration prepared once for a batch of songs.
 pub struct SongAnalyzer {
     prepared: PreparedAnalysis,
+    /// Set for a library load, where most songs share their pack with others.
+    packs: Option<PackFolders>,
 }
 
 impl SongAnalyzer {
@@ -60,7 +64,28 @@ impl SongAnalyzer {
                 mono_threshold: options.mono_threshold,
                 ..AnalysisOptions::default()
             }),
+            packs: None,
         }
+    }
+
+    /// An analyzer for loading whole packs. It keeps what it learns about their
+    /// folders, so it belongs to one load.
+    #[must_use]
+    pub fn for_library(options: &ParseSongOptions) -> Self {
+        Self {
+            packs: Some(PackFolders::default()),
+            ..Self::new(options)
+        }
+    }
+
+    pub(crate) const fn packs(&self) -> Option<&PackFolders> {
+        self.packs.as_ref()
+    }
+
+    /// The names of the folders in a song's folder, if a song this loaded
+    /// showed them.
+    pub(crate) fn subfolders(&self, song_dir: &Path) -> Option<Vec<OsString>> {
+        self.packs()?.subfolders(song_dir)
     }
 }
 
@@ -75,14 +100,15 @@ pub struct SongParseScratch {
     input: Vec<u8>,
     analysis: AnalysisScratch,
     parsed_notes: Vec<Vec<CachedParsedNote>>,
+    folder_entries: FolderEntries,
     cache_header: Vec<u8>,
     cache_payloads: Vec<Vec<u8>>,
     cache_payload_indices: Vec<CachedChartPayloadIndex>,
 }
 
 impl SongParseScratch {
-    pub(crate) const fn cache_header(&mut self) -> &mut Vec<u8> {
-        &mut self.cache_header
+    pub(crate) const fn cache_read_buffers(&mut self) -> (&mut FolderEntries, &mut Vec<u8>) {
+        (&mut self.folder_entries, &mut self.cache_header)
     }
 
     pub(crate) const fn cache_write_buffers(
