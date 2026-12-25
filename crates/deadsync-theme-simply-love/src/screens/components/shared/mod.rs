@@ -13,6 +13,7 @@ pub mod lobby_hud;
 pub mod mode_pads;
 pub mod noteskin_draw;
 pub mod pad_display;
+pub(crate) mod panel;
 pub mod profile_boxes;
 pub mod qr_code;
 pub mod request_toast;

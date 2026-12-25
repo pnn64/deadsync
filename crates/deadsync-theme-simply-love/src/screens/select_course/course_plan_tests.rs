@@ -292,3 +292,60 @@ fn readiness_and_cycle_helpers_preserve_empty_rating_and_reroll_fallbacks() {
     assert!(reroll_selected_endless_cycle(&state).is_none());
     assert!(reroll_selected_endless_plan(&state).is_none());
 }
+
+/// The actors of one frame, with kept panels opened up, and the number of them.
+fn flat_actors(state: &State, assets: &AssetManager<()>) -> (Vec<Actor>, usize) {
+    let mut flat = Vec::new();
+    let mut kept = 0;
+    for actor in get_actors(state, assets) {
+        if let Actor::RetainedFrame { frame, .. } = &actor {
+            kept += 1;
+            flat.extend(frame.children().iter().cloned());
+        } else {
+            flat.push(actor);
+        }
+    }
+    (flat, kept)
+}
+
+#[test]
+fn panels_are_kept_and_follow_the_selection() {
+    // Another manager would be another set of textures, and build the panels anew.
+    let assets = AssetManager::new();
+    let mut state = selected_state(true);
+    let changes: [fn(&mut State); 6] = [
+        |_| {},
+        |state| assert!(shift_selected_course_rating(state, -1).is_some()),
+        |state| state.active_color_index += 1,
+        |state| state.wheel_offset_from_selection = 0.25,
+        |state| {
+            let mut context = state.context;
+            context.music_rate = 1.5;
+            sync_context(state, context);
+        },
+        |state| {
+            let mut score = state.score_view.clone();
+            score.mode_show_ex_score = !score.mode_show_ex_score;
+            sync_runtime_view(
+                state,
+                SelectCourseRuntimeView {
+                    score: Some(score),
+                    ..Default::default()
+                },
+            );
+        },
+    ];
+    let mut last = String::new();
+    for (index, change) in changes.into_iter().enumerate() {
+        change(&mut state);
+        let (built, _) = flat_actors(&state, &assets);
+        let built = format!("{built:?}");
+        assert_ne!(built, last, "change {index} is not drawn");
+        for _ in 0..2 {
+            let (again, kept) = flat_actors(&state, &assets);
+            assert_eq!(kept, 5, "change {index}");
+            assert_eq!(format!("{again:?}"), built, "change {index}");
+        }
+        last = built;
+    }
+}

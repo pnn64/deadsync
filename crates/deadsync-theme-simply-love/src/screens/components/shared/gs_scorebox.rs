@@ -36,6 +36,7 @@ const SCOREBOX_SRPG_LOGO_ALPHA: f32 = 0.5;
 const SCOREBOX_ITL_LOGO_ALPHA: f32 = 0.2;
 const SCOREBOX_HARD_EX_BORDER_TINT: f32 = 0.35;
 const TEXT_CACHE_LIMIT: usize = 8192;
+static NEXT_PRESENTATION_REVISION: AtomicU64 = AtomicU64::new(1);
 
 type PaneKind = score_data::ScoreboxPaneKind;
 
@@ -254,6 +255,8 @@ impl ScoreboxCycleClock {
 /// bounded Arc clones per visible side.
 #[derive(Clone, Debug)]
 pub(crate) struct SelectMusicScoreboxPresentation {
+    /// Differs between any two that were built separately.
+    revision: u64,
     local: SelectMusicScoreboxView,
     online: SelectMusicScoreboxView,
     /// The online view with its loading label suppressed, shown while a fresh
@@ -277,11 +280,17 @@ impl SelectMusicScoreboxPresentation {
             ));
         }
         Self {
+            revision: NEXT_PRESENTATION_REVISION.fetch_add(1, Ordering::Relaxed),
             local: build_select_music_scorebox_view(runtime, true, chart_present, false),
             online,
             pending,
             stale: build_select_music_scorebox_view(runtime, false, false, false),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
     }
 
     #[inline(always)]

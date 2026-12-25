@@ -48,6 +48,15 @@ pub struct RequestChip {
     pub since_new: Option<f32>,
 }
 
+impl RequestChip {
+    /// Without the clock while the morph rests. The chip then looks the same on
+    /// every frame, and compares equal.
+    pub(crate) fn at_rest(mut self) -> Self {
+        self.since_new = self.since_new.filter(|&since| words_amount(since) != 0.0);
+        self
+    }
+}
+
 /// How far the chip is toward the words at `since` seconds after new requests
 /// came in: 0 reads "🎵 3", 1 reads "3 requests".
 fn words_amount(since: f32) -> f32 {

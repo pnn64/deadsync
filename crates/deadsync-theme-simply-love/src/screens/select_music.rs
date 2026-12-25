@@ -24,11 +24,13 @@ use crate::color;
 use crate::rgba_const;
 use crate::screens::components::{
     select_music::{
-        lobby_overlay, music_wheel, screen_bars, select_music_menu, select_pane, step_artist_bar,
+        lobby_overlay, music_wheel, request_chip, screen_bars, select_music_menu, select_pane,
+        step_artist_bar,
     },
     shared::{
-        banner as shared_banner, gs_scorebox, heart_rate, lobby_hud, mode_pads, profile_boxes,
-        test_input, timers, transitions, visual_style_bg,
+        banner as shared_banner, gs_scorebox, heart_rate, lobby_hud, mode_pads,
+        panel::{Moving, Panel, PanelScreen, address},
+        profile_boxes, test_input, timers, transitions, visual_style_bg,
     },
 };
 use crate::screens::pad_config;
@@ -727,6 +729,7 @@ pub fn sync_runtime_view(state: &mut State, view: SelectMusicRuntimeView) {
     }
     if let Some(music_wheel) = view.music_wheel {
         state.music_wheel = music_wheel;
+        state.music_wheel_revision += 1;
     }
     if let Some(scoreboxes) = view.scoreboxes {
         let now = state.selection_animation_timer;
@@ -1795,6 +1798,7 @@ pub struct State {
     bg: visual_style_bg::State,
     labels: RefCell<SelectMusicLabels>,
     info_box_actor_cache: RefCell<InfoBoxActorCache>,
+    panels: RefCell<SelectMusicPanels>,
     matrix_rating_cache: RefCell<MatrixRatingCache>,
     last_requested_banner_source: Option<MediaPathSource>,
     last_requested_cdtitle_source: Option<MediaPathSource>,
@@ -1803,6 +1807,8 @@ pub struct State {
     /// the visible wheel set changes. The media request owns separate paths.
     last_requested_wheel_item_bg_paths: Vec<PathBuf>,
     wheel_item_bg_texture_keys: Vec<Arc<str>>,
+    /// Counts the changes of the two lists above.
+    wheel_item_bg_revision: u64,
     /// Last fixed-size wheel layout whose borrowed art paths were compared.
     /// The content generation invalidates entry replacement; selection, slot
     /// visibility, and media mode cover the remaining path sources.
@@ -1858,6 +1864,8 @@ pub struct State {
     favorites: profile_data::FavoriteSnapshot,
     known_packs: profile_data::KnownPackSnapshot,
     music_wheel: MusicWheelRuntimeView,
+    /// Counts the replacements of `music_wheel`.
+    music_wheel_revision: u64,
     downloads: Vec<SelectMusicDownloadView>,
     srpg_shop_snapshot: Arc<deadsync_online::srpg_shop::SrpgShopSnapshot>,
     scoreboxes: [ScoreboxSideView; 2],
@@ -2307,6 +2315,7 @@ fn rebuild_displayed_entries(state: &mut State) {
 fn clear_wheel_item_bg(state: &mut State) {
     state.last_requested_wheel_item_bg_paths.clear();
     state.wheel_item_bg_texture_keys.clear();
+    state.wheel_item_bg_revision += 1;
     state.wheel_item_bg_layout = None;
 }
 
@@ -3205,8 +3214,12 @@ fn build_genre_grouped_entries(grouped_entries: &[MusicWheelEntry]) -> Vec<Music
 
 const RANDOM_BPM_CYCLE_SPEED: f32 = 0.2;
 
+fn random_bpm_cycle(elapsed: f32) -> u32 {
+    (elapsed / RANDOM_BPM_CYCLE_SPEED) as u32
+}
+
 fn random_bpm_cycle_text(elapsed: f32) -> Arc<str> {
-    let cycle = (elapsed / RANDOM_BPM_CYCLE_SPEED) as u32;
+    let cycle = random_bpm_cycle(elapsed);
     // Deterministic per-cycle "random" via integer hash (Knuth multiplicative)
     let hash = cycle.wrapping_mul(2_654_435_761);
     if hash.is_multiple_of(10) {
@@ -4273,12 +4286,14 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         bg: visual_style_bg::State::new(),
         labels: RefCell::new(SelectMusicLabels::load()),
         info_box_actor_cache: RefCell::new(InfoBoxActorCache::default()),
+        panels: RefCell::default(),
         matrix_rating_cache: RefCell::new(MatrixRatingCache::default()),
         last_requested_banner_source: None,
         last_requested_cdtitle_source: None,
         last_requested_folder_stats_banner_source: None,
         last_requested_wheel_item_bg_paths: Vec::new(),
         wheel_item_bg_texture_keys: Vec::new(),
+        wheel_item_bg_revision: 0,
         wheel_item_bg_layout: None,
         banner_high_quality_requested: false,
         cdtitle_spin_elapsed: 0.0,
@@ -4334,6 +4349,7 @@ pub fn init(init_view: SelectMusicInitView) -> State {
         favorites: init_view.favorites,
         known_packs,
         music_wheel: MusicWheelRuntimeView::default(),
+        music_wheel_revision: 0,
         downloads: Vec::new(),
         srpg_shop_snapshot: Arc::default(),
         scoreboxes: Default::default(),
@@ -4533,12 +4549,14 @@ pub fn init_placeholder() -> State {
         bg: visual_style_bg::State::new(),
         labels: RefCell::new(SelectMusicLabels::load()),
         info_box_actor_cache: RefCell::new(InfoBoxActorCache::default()),
+        panels: RefCell::default(),
         matrix_rating_cache: RefCell::new(MatrixRatingCache::default()),
         last_requested_banner_source: None,
         last_requested_cdtitle_source: None,
         last_requested_folder_stats_banner_source: None,
         last_requested_wheel_item_bg_paths: Vec::new(),
         wheel_item_bg_texture_keys: Vec::new(),
+        wheel_item_bg_revision: 0,
         wheel_item_bg_layout: None,
         banner_high_quality_requested: false,
         cdtitle_spin_elapsed: 0.0,
@@ -4594,6 +4612,7 @@ pub fn init_placeholder() -> State {
         favorites: deadsync_profile::FavoriteSnapshot::default(),
         known_packs: deadsync_profile::KnownPackSnapshot::default(),
         music_wheel: MusicWheelRuntimeView::default(),
+        music_wheel_revision: 0,
         downloads: Vec::new(),
         srpg_shop_snapshot: Arc::default(),
         scoreboxes: Default::default(),
@@ -12082,6 +12101,7 @@ fn update_impl(state: &mut State, dt: f32, smx: &SmxAssignmentView) -> ThemeEffe
                 state.wheel_offset_from_selection,
                 state.policy.media.song_select_bg_mode,
             );
+            state.wheel_item_bg_revision += 1;
             state.wheel_item_bg_texture_keys.clear();
             state
                 .wheel_item_bg_texture_keys
@@ -12294,6 +12314,7 @@ pub fn reset_preview_after_gameplay(state: &mut State, history: SelectMusicHisto
     release_chance_lock(state);
     state.history = history;
     state.folder_stats.clear_summaries();
+    state.panels.get_mut().folder_stats = Panel::default();
     let was_recent_sort = state.sort_mode == WheelSortMode::Recent;
     let was_popularity_sort = state.sort_mode == WheelSortMode::Popularity;
     refresh_recent_cache(state);
@@ -12496,6 +12517,10 @@ fn step_artist_values(chart: &ChartData) -> ([&str; 3], usize) {
     (non_empty, count)
 }
 
+fn step_artist_cycle(elapsed: f32) -> usize {
+    (elapsed / STEP_ARTIST_CYCLE_SECONDS).floor().max(0.0) as usize
+}
+
 /// Selects the step artist display text for a chart, cycling through non-empty
 /// values of [`step_artist`, description, `chart_name`] every 2 seconds, matching
 /// Simply Love / `ITGMania` behavior.
@@ -12505,7 +12530,7 @@ fn step_artist_cycle_text(chart: &ChartData, cycle_elapsed: f32) -> &str {
         0 => "",
         1 => non_empty[0],
         n => {
-            let idx = (cycle_elapsed / STEP_ARTIST_CYCLE_SECONDS).floor().max(0.0) as usize % n;
+            let idx = step_artist_cycle(cycle_elapsed) % n;
             non_empty[idx]
         }
     }
@@ -13181,6 +13206,173 @@ mod select_heart_rate_tests {
     }
 }
 
+/// The selected wheel row and its charts. The addresses belong to songs that the
+/// panel holds on to.
+#[derive(Clone, Copy, PartialEq)]
+struct PanelSelection {
+    wheel_content_generation: u64,
+    entries: (usize, usize),
+    selected_index: usize,
+    focused_song: usize,
+    charts: [usize; 2],
+    preferred_difficulty: [usize; 2],
+}
+
+impl PanelSelection {
+    fn new(state: &State, charts: [Option<&ChartData>; 2]) -> Self {
+        Self {
+            wheel_content_generation: state.wheel_content_generation,
+            entries: (address(state.entries.as_slice()), state.entries.len()),
+            selected_index: state.selected_index,
+            focused_song: focused_song(state).map_or(0, |song| address(&**song)),
+            charts: charts.map(|chart| chart.map_or(0, address)),
+            preferred_difficulty: [
+                state.preferred_difficulty_index,
+                state.p2_preferred_difficulty_index,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HeaderInput {
+    screen: PanelScreen,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+    session: SelectMusicSessionView,
+    names: [usize; 2],
+    avatars: [usize; 2],
+    chip: Option<request_chip::RequestChip>,
+    active_color_index: i32,
+    machine_font: deadsync_config::theme::MachineFont,
+    timers: [Option<u64>; 2],
+    stage_number: Option<usize>,
+    banner: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FolderStatsInput {
+    screen: PanelScreen,
+    selection: PanelSelection,
+    session: SelectMusicSessionView,
+    names: [usize; 2],
+    sort_mode: WheelSortMode,
+    active_color_index: i32,
+    machine_font: deadsync_config::theme::MachineFont,
+}
+
+/// One side of the pane under the chart panels.
+#[derive(Clone, Copy, PartialEq)]
+struct PaneScoresInput {
+    presentation: u64,
+    online_active: bool,
+    show_ex_score: bool,
+    chart_matches: bool,
+    within_loading_grace: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ChartPanelsInput {
+    screen: PanelScreen,
+    selection: PanelSelection,
+    session: SelectMusicSessionView,
+    presentation: crate::views::SelectMusicPresentationPolicyView,
+    active_color_index: i32,
+    machine_font: deadsync_config::theme::MachineFont,
+    random_bpm_cycle: Option<u32>,
+    step_artist_cycle: usize,
+    displayed_charts: [Option<(usize, usize)>; 2],
+    graphs: [usize; 2],
+    markers: [bool; 2],
+    pattern_info: [bool; 2],
+    allow_gs_fetch: bool,
+    scores: [PaneScoresInput; 2],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WheelInput {
+    screen: PanelScreen,
+    selection: PanelSelection,
+    session: SelectMusicSessionView,
+    presentation: crate::views::SelectMusicPresentationPolicyView,
+    policy: crate::views::SelectMusicWheelPolicyView,
+    song_select_bg_mode: deadsync_config::theme::SelectMusicSongSelectBgMode,
+    active_color_index: i32,
+    machine_font: deadsync_config::theme::MachineFont,
+    chart_cache: (usize, &'static str, usize),
+    selected_steps: [usize; 2],
+    offset_from_selection: f32,
+    sort_mode: WheelSortMode,
+    runtime_revision: u64,
+    item_bg_revision: u64,
+    expanded: [usize; 2],
+    new_packs: usize,
+}
+
+/// The parts of this screen that mostly stand still. Each is composed again only
+/// when its input changes.
+#[derive(Default)]
+struct SelectMusicPanels {
+    header: Panel<HeaderInput, (SelectMusicProfileView, Arc<str>)>,
+    folder_stats: Panel<FolderStatsInput, (SelectMusicProfileView, Option<Arc<SongData>>)>,
+    charts: Panel<ChartPanelsInput, ChartPanelsHold, usize>,
+    wheel: Panel<WheelInput, WheelHold, music_wheel::Pulse>,
+}
+
+type ChartPanelsHold = (
+    Option<Arc<SongData>>,
+    [Option<DisplayedChart>; 2],
+    [Option<Arc<[MeshVertex]>>; 2],
+);
+type WheelHold = ([Option<Arc<SongData>>; 2], [Option<Arc<str>>; 2]);
+
+fn step_artist_expanded(state: &State) -> bool {
+    !state.session.play_style.is_versus()
+        && matches!(
+            state.policy.presentation.step_artist_box_mode,
+            deadsync_config::theme::SelectMusicStepArtistBoxMode::Expanded
+        )
+}
+
+fn chart_panel_width() -> f32 {
+    if is_wide() { 286.0 } else { 276.0 }
+}
+
+fn chart_panel_center_x() -> f32 {
+    screen_center_x() - 182.0 - if is_wide() { 5.0 } else { 0.0 }
+}
+
+fn chart_graph_left() -> f32 {
+    0.5f32.mul_add(-chart_panel_width(), chart_panel_center_x())
+}
+
+fn single_pattern_panel_y(step_artist_expanded: bool, is_p2_single: bool) -> f32 {
+    screen_center_y()
+        + if step_artist_expanded {
+            if is_p2_single { 28.0 } else { 120.0 }
+        } else if is_p2_single {
+            23.0
+        } else {
+            111.0
+        }
+}
+
+fn steps_list_center() -> [f32; 2] {
+    [screen_center_x() - 26.0, screen_center_y() + 67.0]
+}
+
+fn selected_difficulty_rows(
+    state: &State,
+) -> (
+    [SelectMusicDifficultyRow<'_>; SELECT_MUSIC_DIFFICULTY_ROWS],
+    [usize; MAX_PLAYERS],
+) {
+    let song = match state.entries.get(state.selected_index) {
+        Some(MusicWheelEntry::Song(song)) => Some(song),
+        _ => None,
+    };
+    difficulty_rows(state, song)
+}
+
 pub fn push_actors(
     actors: &mut Vec<Actor>,
     state: &State,
@@ -13190,22 +13382,15 @@ pub fn push_actors(
 ) {
     actors.reserve(256);
     state.labels.borrow_mut().sync();
-    let labels = state.labels.borrow();
     let side = state.session.player_side;
     let play_style = state.session.play_style;
     let solo_side = solo_runtime_side(play_style, side);
-    let is_p2_solo = solo_side == profile_data::PlayerSide::P2;
     let is_p2_single = profile_data::is_single_p2_side(play_style, side);
     let is_versus = play_style.is_versus();
-    let target_chart_type = play_style.chart_type();
-    let selected_entry = state.entries.get(state.selected_index);
-    let [immediate_chart_p1, immediate_chart_p2] = immediate_selected_charts(state, play_style);
-    let selected_chart_hashes = [
-        immediate_chart_p1.map(|chart| chart.short_hash.as_str()),
-        immediate_chart_p2.map(|chart| chart.short_hash.as_str()),
-    ];
-    let allow_gs_fetch = allow_gs_fetch_for_selection(state);
-    let presentation = state.policy.presentation;
+    let charts = immediate_selected_charts(state, play_style);
+    let screen = PanelScreen::current(asset_manager);
+    let selection = PanelSelection::new(state, charts);
+    let panels = &mut *state.panels.borrow_mut();
 
     state.bg.push(
         actors,
@@ -13218,6 +13403,142 @@ pub fn push_actors(
     );
     push_sl_select_music_bg_flash(actors, state.selection_animation_timer);
 
+    push_header_panel(
+        &mut panels.header,
+        actors,
+        state,
+        asset_manager,
+        screen,
+        stage_number,
+        visual_policy,
+    );
+    push_cdtitle(actors, state, asset_manager);
+    push_music_rate_banner(actors, state.session.music_rate);
+    if state.policy.media.show_folder_stats {
+        panels.folder_stats.push(
+            actors,
+            FolderStatsInput {
+                screen,
+                selection,
+                session: state.session,
+                names: state
+                    .profiles
+                    .display_names
+                    .each_ref()
+                    .map(|name| address(&**name)),
+                sort_mode: state.sort_mode,
+                active_color_index: state.active_color_index,
+                machine_font: state.policy.machine_font,
+            },
+            || (state.profiles.clone(), focused_song(state).cloned()),
+            |actors, _| push_folder_stats(actors, state, asset_manager, charts),
+            |(), _| {},
+        );
+    }
+    push_chart_panels_panel(
+        &mut panels.charts,
+        actors,
+        state,
+        asset_manager,
+        screen,
+        selection,
+        charts,
+    );
+    push_heart_rates(
+        actors,
+        state.heart_rate_view,
+        state.session_elapsed,
+        solo_side,
+        is_versus,
+        chart_panel_center_x(),
+        chart_panel_width(),
+        single_pattern_panel_y(step_artist_expanded(state), is_p2_single),
+    );
+
+    let selection_animation_beat = selection_anim_beat(state);
+    push_wheel_panel(
+        &mut panels.wheel,
+        actors,
+        state,
+        screen,
+        selection,
+        selection_animation_beat,
+    );
+    push_sl_select_music_wheel_cascade_mask(actors, state.selection_animation_timer);
+    push_scoreboxes(actors, state, charts);
+    push_difficulty_arrows(actors, state, selection_animation_beat);
+
+    push_select_music_overlays(actors, state, asset_manager, visual_policy, true, None);
+}
+
+fn push_header_panel(
+    panel: &mut Panel<HeaderInput, (SelectMusicProfileView, Arc<str>)>,
+    actors: &mut Vec<Actor>,
+    state: &State,
+    asset_manager: &dyn AssetView,
+    screen: PanelScreen,
+    stage_number: usize,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+) {
+    let presentation = state.policy.presentation;
+    let profiles = &state.profiles;
+    let chip = requests::chip(state);
+    let banner = banner_texture_key(state);
+    let input = HeaderInput {
+        screen,
+        visual_policy,
+        session: state.session,
+        names: profiles
+            .display_names
+            .each_ref()
+            .map(|name| address(&**name)),
+        avatars: profiles
+            .avatar_texture_keys
+            .each_ref()
+            .map(|key| key.as_deref().map_or(0, address)),
+        chip: chip.map(request_chip::RequestChip::at_rest),
+        active_color_index: state.active_color_index,
+        machine_font: state.policy.machine_font,
+        timers: [
+            Some(state.session_timer.second()),
+            presentation
+                .show_gameplay_timer
+                .then(|| state.gameplay_timer.second()),
+        ],
+        stage_number: presentation.show_stage_display.then_some(stage_number),
+        banner: address(&*banner),
+    };
+    panel.push(
+        actors,
+        input,
+        || (profiles.clone(), Arc::clone(&banner)),
+        |actors, _| {
+            push_header(
+                actors,
+                state,
+                asset_manager,
+                stage_number,
+                visual_policy,
+                chip,
+                &banner,
+            );
+        },
+        |(), _| {},
+    );
+}
+
+/// The bars, the pending-requests chip, the timers, the pads and the banner.
+fn push_header(
+    actors: &mut Vec<Actor>,
+    state: &State,
+    asset_manager: &dyn AssetView,
+    stage_number: usize,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+    chip: Option<request_chip::RequestChip>,
+    banner: &Arc<str>,
+) {
+    let labels = state.labels.borrow();
+    let presentation = state.policy.presentation;
     let players = std::array::from_fn(|idx| screen_bars::Player {
         joined: state.session.joined[idx],
         guest: state.session.guest[idx],
@@ -13225,7 +13546,7 @@ pub fn push_actors(
         avatar_texture_key: state.profiles.avatar_texture_keys[idx].as_deref(),
     });
     screen_bars::push(actors, labels.title.as_ref(), players, visual_policy);
-    if let Some(chip) = requests::chip(state) {
+    if let Some(chip) = chip {
         screen_bars::push_request_chip(
             actors,
             players,
@@ -13234,30 +13555,6 @@ pub fn push_actors(
             asset_manager,
         );
     }
-
-    let scorebox_cycle_enabled = presentation.scorebox_cycle_enabled;
-
-    let preferred_idx_p1 = state
-        .preferred_difficulty_index
-        .min(STANDARD_DIFFICULTY_COUNT.saturating_sub(1));
-    let sel_col_p1 = color::difficulty_rgba_with_scheme(
-        immediate_chart_p1.map_or(STANDARD_DIFFICULTY_NAMES[preferred_idx_p1], |chart| {
-            chart.difficulty.as_str()
-        }),
-        state.active_color_index,
-        presentation.difficulty_color_scheme,
-    );
-
-    let preferred_idx_p2 = state
-        .p2_preferred_difficulty_index
-        .min(STANDARD_DIFFICULTY_COUNT.saturating_sub(1));
-    let sel_col_p2 = color::difficulty_rgba_with_scheme(
-        immediate_chart_p2.map_or(STANDARD_DIFFICULTY_NAMES[preferred_idx_p2], |chart| {
-            chart.difficulty.as_str()
-        }),
-        state.active_color_index,
-        presentation.difficulty_color_scheme,
-    );
 
     // Timer (zmod parity: optional gameplay timer to the right of session timer).
     actors.push(timers::build_session(
@@ -13287,13 +13584,9 @@ pub fn push_actors(
     }
 
     // Banner
-    let (banner_zoom, banner_cx, banner_cy) = if is_wide() {
-        (0.7655, screen_center_x() - 170.0, 96.0)
-    } else {
-        (0.75, screen_center_x() - 166.0, 96.0)
-    };
+    let [banner_zoom, banner_cx, banner_cy] = banner_layout();
     actors.push(shared_banner::sprite(
-        banner_texture_key(state),
+        Arc::clone(banner),
         banner_cx,
         banner_cy,
         BANNER_NATIVE_WIDTH,
@@ -13301,6 +13594,18 @@ pub fn push_actors(
         banner_zoom,
         51,
     ));
+}
+
+fn banner_layout() -> [f32; 3] {
+    if is_wide() {
+        [0.7655, screen_center_x() - 170.0, 96.0]
+    } else {
+        [0.75, screen_center_x() - 166.0, 96.0]
+    }
+}
+
+fn push_cdtitle(actors: &mut Vec<Actor>, state: &State, asset_manager: &dyn AssetView) {
+    let [banner_zoom, banner_cx, banner_cy] = banner_layout();
     if state.policy.media.show_cdtitles
         && let Some(cdtitle_key) = state.current_cdtitle_key.as_ref()
         && asset_manager.has_texture_key(cdtitle_key)
@@ -13331,52 +13636,191 @@ pub fn push_actors(
         };
         actors.push(act!(sprite(cdtitle_key.clone()): align(0.5, 0.5): xy(cdtitle_x, cdtitle_y): zoom(cdtitle_zoom): rotationy(cdtitle_rot): setstate(cdtitle_frame): z(101)));
     }
+}
 
-    let music_rate = state.session.music_rate;
+fn push_music_rate_banner(actors: &mut Vec<Actor>, music_rate: f32) {
+    let [banner_zoom, banner_cx, banner_cy] = banner_layout();
     if (music_rate - 1.0).abs() > 0.001 {
         let text = cached_music_rate_banner_text(music_rate);
         actors.push(act!(quad: align(0.5, 0.5): xy(banner_cx, 75.0f32.mul_add(banner_zoom, banner_cy)): setsize(BANNER_NATIVE_WIDTH * banner_zoom, 14.0 * banner_zoom): z(52): diffuse(0.117, 0.156, 0.184, 0.8)));
         actors.push(act!(text: font("miso"): settext(text): align(0.5, 0.5): xy(banner_cx, 75.0f32.mul_add(banner_zoom, banner_cy)): zoom(0.85 * banner_zoom): shadowlength(1.0): z(53): diffuse(1.0, 1.0, 1.0, 1.0)));
     }
+}
 
-    if state.policy.media.show_folder_stats {
-        if is_versus {
-            push_folder_stats_overlay(
-                actors,
-                state,
-                asset_manager,
-                profile_data::PlayerSide::P1,
-                state.profiles.display_name(profile_data::PlayerSide::P1),
-                target_chart_type,
-                immediate_chart_p1,
-                state.preferred_difficulty_index,
-                true,
-            );
-            push_folder_stats_overlay(
-                actors,
-                state,
-                asset_manager,
-                profile_data::PlayerSide::P2,
-                state.profiles.display_name(profile_data::PlayerSide::P2),
-                target_chart_type,
-                immediate_chart_p2,
-                state.p2_preferred_difficulty_index,
-                true,
-            );
-        } else {
-            push_folder_stats_overlay(
-                actors,
-                state,
-                asset_manager,
-                solo_side,
-                state.profiles.display_name(solo_side),
-                target_chart_type,
-                immediate_chart_p1,
-                state.preferred_difficulty_index,
-                false,
-            );
-        }
+fn push_folder_stats(
+    actors: &mut Vec<Actor>,
+    state: &State,
+    asset_manager: &dyn AssetView,
+    [immediate_chart_p1, immediate_chart_p2]: [Option<&ChartData>; 2],
+) {
+    let play_style = state.session.play_style;
+    let solo_side = solo_runtime_side(play_style, state.session.player_side);
+    let is_versus = play_style.is_versus();
+    let target_chart_type = play_style.chart_type();
+    if is_versus {
+        push_folder_stats_overlay(
+            actors,
+            state,
+            asset_manager,
+            profile_data::PlayerSide::P1,
+            state.profiles.display_name(profile_data::PlayerSide::P1),
+            target_chart_type,
+            immediate_chart_p1,
+            state.preferred_difficulty_index,
+            true,
+        );
+        push_folder_stats_overlay(
+            actors,
+            state,
+            asset_manager,
+            profile_data::PlayerSide::P2,
+            state.profiles.display_name(profile_data::PlayerSide::P2),
+            target_chart_type,
+            immediate_chart_p2,
+            state.p2_preferred_difficulty_index,
+            true,
+        );
+    } else {
+        push_folder_stats_overlay(
+            actors,
+            state,
+            asset_manager,
+            solo_side,
+            state.profiles.display_name(solo_side),
+            target_chart_type,
+            immediate_chart_p1,
+            state.preferred_difficulty_index,
+            false,
+        );
     }
+}
+
+/// Places a preview marker built on an earlier frame.
+fn move_preview_marker(actor: &mut Actor, marker: Option<PreviewMarker>, graph_left: f32) {
+    if let (Some(marker), Actor::Sprite { offset, size, .. }) = (marker, actor) {
+        offset[0] = marker.x + graph_left;
+        size[0] = SizeSpec::Px(marker.width);
+    }
+}
+
+fn push_chart_panels_panel(
+    panel: &mut Panel<ChartPanelsInput, ChartPanelsHold, usize>,
+    actors: &mut Vec<Actor>,
+    state: &State,
+    asset_manager: &dyn AssetView,
+    screen: PanelScreen,
+    selection: PanelSelection,
+    charts: [Option<&ChartData>; 2],
+) {
+    let allow_gs_fetch = allow_gs_fetch_for_selection(state);
+    let displayed = [
+        state.displayed_chart_p1.as_ref(),
+        state.displayed_chart_p2.as_ref(),
+    ];
+    let graphs = [&state.current_graph_mesh, &state.current_graph_mesh_p2];
+    let preview_sec = if state.policy.media.show_preview_marker {
+        preview_song_sec(state)
+    } else {
+        None
+    };
+    let markers = displayed.map(|chart| preview_marker(chart, preview_sec, chart_panel_width()));
+    let solo_side = solo_runtime_side(state.session.play_style, state.session.player_side);
+    let input = ChartPanelsInput {
+        screen,
+        selection,
+        session: state.session,
+        presentation: state.policy.presentation,
+        active_color_index: state.active_color_index,
+        machine_font: state.policy.machine_font,
+        random_bpm_cycle: charts[0]
+            .is_some_and(|chart| matches!(chart.display_bpm, Some(ChartDisplayBpm::Random)))
+            .then(|| random_bpm_cycle(state.session_elapsed)),
+        step_artist_cycle: step_artist_cycle(state.session_elapsed - state.step_artist_cycle_base),
+        displayed_charts: displayed
+            .map(|chart| chart.map(|chart| (address(&*chart.song), chart.chart_ix))),
+        graphs: graphs.map(|graph| graph.as_deref().map_or(0, address)),
+        markers: markers.map(|marker| marker.is_some()),
+        pattern_info: state.pattern_info.visible,
+        allow_gs_fetch,
+        scores: std::array::from_fn(|side_index| {
+            let runtime = &state.scoreboxes[side_index];
+            let chart = if state.session.play_style.is_versus() {
+                charts[side_index]
+            } else if side_index == profile_data::player_side_index(solo_side) {
+                charts[0]
+            } else {
+                None
+            };
+            PaneScoresInput {
+                presentation: state.scorebox_presentation[side_index].revision(),
+                online_active: runtime.online_active,
+                show_ex_score: runtime.show_ex_score,
+                chart_matches: runtime.chart_hash.as_deref()
+                    == chart.map(|chart| chart.short_hash.as_str()),
+                within_loading_grace: state.scorebox_fetch_phase[side_index]
+                    .within_loading_grace(state.selection_animation_timer),
+            }
+        }),
+    };
+    let graph_left = chart_graph_left();
+    panel.push(
+        actors,
+        input,
+        || {
+            (
+                focused_song(state).cloned(),
+                displayed.map(Option::<&DisplayedChart>::cloned),
+                graphs.map(Clone::clone),
+            )
+        },
+        |actors, moving| {
+            push_chart_panels(actors, moving, state, asset_manager, charts, markers);
+        },
+        |&side, actor| move_preview_marker(actor, markers[side], graph_left),
+    );
+}
+
+/// The song and chart panels left of the wheel. `moving` names the preview
+/// markers by their index.
+fn push_chart_panels(
+    actors: &mut Vec<Actor>,
+    moving: &mut Moving<usize>,
+    state: &State,
+    asset_manager: &dyn AssetView,
+    [immediate_chart_p1, immediate_chart_p2]: [Option<&ChartData>; 2],
+    markers: [Option<PreviewMarker>; 2],
+) {
+    let labels = state.labels.borrow();
+    let side = state.session.player_side;
+    let play_style = state.session.play_style;
+    let solo_side = solo_runtime_side(play_style, side);
+    let is_p2_solo = solo_side == profile_data::PlayerSide::P2;
+    let is_p2_single = profile_data::is_single_p2_side(play_style, side);
+    let is_versus = play_style.is_versus();
+    let allow_gs_fetch = allow_gs_fetch_for_selection(state);
+    let presentation = state.policy.presentation;
+    let music_rate = state.session.music_rate;
+    let preferred_idx_p1 = state
+        .preferred_difficulty_index
+        .min(STANDARD_DIFFICULTY_COUNT.saturating_sub(1));
+    let sel_col_p1 = color::difficulty_rgba_with_scheme(
+        immediate_chart_p1.map_or(STANDARD_DIFFICULTY_NAMES[preferred_idx_p1], |chart| {
+            chart.difficulty.as_str()
+        }),
+        state.active_color_index,
+        presentation.difficulty_color_scheme,
+    );
+
+    let preferred_idx_p2 = state
+        .p2_preferred_difficulty_index
+        .min(STANDARD_DIFFICULTY_COUNT.saturating_sub(1));
+    let sel_col_p2 = color::difficulty_rgba_with_scheme(
+        immediate_chart_p2.map_or(STANDARD_DIFFICULTY_NAMES[preferred_idx_p2], |chart| {
+            chart.difficulty.as_str()
+        }),
+        state.active_color_index,
+        presentation.difficulty_color_scheme,
+    );
 
     // Info Box
     let (box_w, frame_x, frame_y) = if is_wide() {
@@ -13384,7 +13828,7 @@ pub fn push_actors(
     } else {
         (310.0, screen_center_x() - 165.0, screen_center_y() - 55.0)
     };
-    let entry_opt = selected_entry;
+    let entry_opt = state.entries.get(state.selected_index);
     let (artist, bpm, len_text): (Arc<str>, Arc<str>, Arc<str>) = match entry_opt {
         Some(MusicWheelEntry::Song(s)) => {
             let bpm = match immediate_chart_p1.and_then(|c| c.display_bpm.as_ref()) {
@@ -13447,10 +13891,7 @@ pub fn push_actors(
 
     let cycle_elapsed = state.session_elapsed - state.step_artist_cycle_base;
 
-    let step_artist_expanded = !is_versus && matches!(
-        presentation.step_artist_box_mode,
-        deadsync_config::theme::SelectMusicStepArtistBoxMode::Expanded
-    );
+    let step_artist_expanded = step_artist_expanded(state);
     let step_artist_layout = if step_artist_expanded {
         step_artist_bar::StepArtistBarLayout::Expanded
     } else {
@@ -13553,30 +13994,25 @@ pub fn push_actors(
     }
 
     // Density Graph
-    let panel_w = if is_wide() { 286.0 } else { 276.0 };
+    let panel_w = chart_panel_width();
     let graph_h = 64.0_f32;
     let graph_body_h = 47.0_f32;
-    let chart_info_cx = screen_center_x() - 182.0 - if is_wide() { 5.0 } else { 0.0 };
-    let graph_left = 0.5f32.mul_add(-panel_w, chart_info_cx);
+    let chart_info_cx = chart_panel_center_x();
+    let graph_left = chart_graph_left();
     let breakdown_style = presentation.breakdown_style;
     let pattern_info_mode = presentation.pattern_info_mode;
-    let preview_sec = if state.policy.media.show_preview_marker {
-        preview_song_sec(state)
-    } else {
-        None
-    };
-    let preview_marker_p1 = preview_marker(state.displayed_chart_p1.as_ref(), preview_sec, panel_w);
-    let preview_marker_p2 = preview_marker(state.displayed_chart_p2.as_ref(), preview_sec, panel_w);
-    let push_breakdown_panel = |out: &mut Vec<Actor>,
+    let mut push_breakdown_panel = |out: &mut Vec<Actor>,
                                 graph_cy: f32,
                                 is_p2_layout: bool,
                                 graph_mesh: Option<Arc<[MeshVertex]>>,
-                                preview_marker: Option<PreviewMarker>,
+                                marker_side: usize,
                                 displayed: Option<&DisplayedChart>| {
         let graph_top = graph_cy - 32.0;
-        let mut push_child =
-            |actor: Actor| push_flat_breakdown_child(out, actor, graph_left, graph_top, 51);
+        let push_child = |out: &mut Vec<Actor>, actor: Actor| {
+            push_flat_breakdown_child(out, actor, graph_left, graph_top, 51);
+        };
         push_child(
+            out,
             act!(quad: align(0.0, 0.0): xy(0.0, 0.0): setsize(panel_w, graph_h): diffuse(UI_BOX_BG_COLOR[0], UI_BOX_BG_COLOR[1], UI_BOX_BG_COLOR[2], UI_BOX_BG_COLOR[3])),
         );
 
@@ -13645,37 +14081,47 @@ pub fn push_actors(
             if let Some(mesh) = graph_mesh
                 && !mesh.is_empty()
             {
-                push_child(Actor::Mesh {
-                    align: [0.0, 0.0],
-                    offset: [0.0, 0.0],
-                    size: [SizeSpec::Px(panel_w), SizeSpec::Px(graph_h)],
-                    tint: [1.0; 4],
-                    vertices: mesh,
-                    vertex_color_encoding: Default::default(),
-                    visible: true,
-                    blend: BlendMode::Alpha,
-                    z: 0,
-                });
+                push_child(
+                    out,
+                    Actor::Mesh {
+                        align: [0.0, 0.0],
+                        offset: [0.0, 0.0],
+                        size: [SizeSpec::Px(panel_w), SizeSpec::Px(graph_h)],
+                        tint: [1.0; 4],
+                        vertices: mesh,
+                        vertex_color_encoding: Default::default(),
+                        visible: true,
+                        blend: BlendMode::Alpha,
+                        z: 0,
+                    },
+                );
             }
-            if let Some(marker) = preview_marker {
-                push_child(act!(quad:
-                    align(0.0, 0.0):
-                    xy(marker.x, 0.0):
-                    setsize(marker.width, graph_h):
-                    diffuse(1.0, 1.0, 1.0, 1.0):
-                    fadeleft(1.0 / 3.0):
-                    faderight(1.0 / 3.0):
-                    z(1)
-                ));
+            if let Some(marker) = markers[marker_side] {
+                moving.next(out, marker_side);
+                push_child(
+                    out,
+                    act!(quad:
+                        align(0.0, 0.0):
+                        xy(marker.x, 0.0):
+                        setsize(marker.width, graph_h):
+                        diffuse(1.0, 1.0, 1.0, 1.0):
+                        fadeleft(1.0 / 3.0):
+                        faderight(1.0 / 3.0):
+                        z(1)
+                    ),
+                );
             }
             let peak_y = if step_artist_expanded { -50.0 } else { -9.0 };
             push_child(
+                out,
                 act!(text: font("miso"): settext(peak): align(0.0, 0.5): xy(peak_x, peak_y): zoom(0.8): diffuse(1.0, 1.0, 1.0, 1.0): z(2)),
             );
             push_child(
+                out,
                 act!(quad: align(0.0, 0.0): xy(0.0, graph_body_h): setsize(panel_w, graph_h - graph_body_h): diffuse(0.0, 0.0, 0.0, 0.5): z(2)),
             );
             push_child(
+                out,
                 act!(text: font("miso"): settext(bd_text): align(0.5, 0.5): xy(panel_w * 0.5, 55.5): zoom(0.8): maxwidth(panel_w): z(2)),
             );
         }
@@ -13689,7 +14135,7 @@ pub fn push_actors(
                     screen_center_y() + 23.0,
                     false,
                     state.current_graph_mesh.clone(),
-                    preview_marker_p1,
+                    0,
                     state.displayed_chart_p1.as_ref(),
                 );
             }
@@ -13699,7 +14145,7 @@ pub fn push_actors(
                     screen_center_y() + 111.0,
                     true,
                     state.current_graph_mesh_p2.clone(),
-                    preview_marker_p2,
+                    1,
                     state.displayed_chart_p2.as_ref(),
                 );
             }
@@ -13717,7 +14163,7 @@ pub fn push_actors(
                 graph_cy,
                 is_p2_single,
                 state.current_graph_mesh.clone(),
-                preview_marker_p1,
+                0,
                 state.displayed_chart_p1.as_ref(),
             );
         }
@@ -13725,6 +14171,7 @@ pub fn push_actors(
 
     // Pane Display
     let pane_layout = select_pane::layout();
+    let scorebox_cycle_enabled = presentation.scorebox_cycle_enabled;
     let pane_top = pane_layout.pane_top;
     let tz = pane_layout.text_zoom;
     let cols = pane_layout.cols;
@@ -13871,14 +14318,7 @@ pub fn push_actors(
         );
     }
 
-    let single_pattern_y = screen_center_y()
-        + if step_artist_expanded {
-            if is_p2_single { 28.0 } else { 120.0 }
-        } else if is_p2_single {
-            23.0
-        } else {
-            111.0
-        };
+    let single_pattern_y = single_pattern_panel_y(step_artist_expanded, is_p2_single);
     let single_pattern_h = if step_artist_expanded {
         graph_h - 10.0
     } else {
@@ -14181,29 +14621,74 @@ pub fn push_actors(
             }
         }
     }
-    push_heart_rates(
-        actors,
-        state.heart_rate_view,
-        state.session_elapsed,
-        solo_side,
-        is_versus,
-        chart_info_cx,
-        panel_w,
-        single_pattern_y,
-    );
+}
 
+fn push_wheel_panel(
+    panel: &mut Panel<WheelInput, WheelHold, music_wheel::Pulse>,
+    actors: &mut Vec<Actor>,
+    state: &State,
+    screen: PanelScreen,
+    selection: PanelSelection,
+    selection_animation_beat: f32,
+) {
+    let expanded = [&state.expanded_series_name, &state.expanded_pack_name];
+    let input = WheelInput {
+        screen,
+        selection,
+        session: state.session,
+        presentation: state.policy.presentation,
+        policy: state.policy.wheel,
+        song_select_bg_mode: state.policy.media.song_select_bg_mode,
+        active_color_index: state.active_color_index,
+        machine_font: state.policy.machine_font,
+        chart_cache: (
+            state.cached_song.as_deref().map_or(0, address),
+            state.cached_chart_type,
+            state
+                .cached_edits
+                .as_ref()
+                .map_or(0, |edits| edits.indices.len()),
+        ),
+        selected_steps: [state.selected_steps_index, state.p2_selected_steps_index],
+        offset_from_selection: state.wheel_offset_from_selection,
+        sort_mode: state.sort_mode,
+        runtime_revision: state.music_wheel_revision,
+        item_bg_revision: state.wheel_item_bg_revision,
+        expanded: expanded.map(|name| name.as_deref().map_or(0, address)),
+        // Names only ever leave this set while the screen is open.
+        new_packs: state.new_pack_names.len(),
+    };
+    let clock =
+        music_wheel::PulseClock::at(state.selection_animation_timer, selection_animation_beat);
+    panel.push(
+        actors,
+        input,
+        || {
+            (
+                [focused_song(state).cloned(), state.cached_song.clone()],
+                expanded.map(Clone::clone),
+            )
+        },
+        |actors, moving| {
+            push_steps_and_wheel(actors, moving, state, selection_animation_beat, &clock);
+        },
+        |pulse, actor| pulse.update(&clock, actor),
+    );
+}
+
+fn push_steps_and_wheel(
+    actors: &mut Vec<Actor>,
+    moving: &mut Moving<music_wheel::Pulse>,
+    state: &State,
+    selection_animation_beat: f32,
+    clock: &music_wheel::PulseClock,
+) {
+    let presentation = state.policy.presentation;
     // Steps Display List
-    let lst_cx = screen_center_x() - 26.0;
-    let lst_cy = screen_center_y() + 67.0;
+    let [lst_cx, lst_cy] = steps_list_center();
     actors.push(act!(quad: align(0.5, 0.5): xy(lst_cx, lst_cy): setsize(32.0, 152.0): z(120): diffuse(UI_BOX_BG_COLOR[0], UI_BOX_BG_COLOR[1], UI_BOX_BG_COLOR[2], UI_BOX_BG_COLOR[3])));
 
-    let steps_song = match entry_opt {
-        Some(MusicWheelEntry::Song(song)) => Some(song),
-        _ => None,
-    };
-    const VISIBLE_STEPS_SLOTS: usize = SELECT_MUSIC_DIFFICULTY_ROWS;
-    let (difficulty_rows, [sel_p1, sel_p2]) = difficulty_rows(state, steps_song);
-    let top_index = difficulty_rows[0].step_index;
+    let (difficulty_rows, _) = selected_difficulty_rows(state);
     for (slot, row) in difficulty_rows.into_iter().enumerate() {
         let y = (slot as i32 - 2) as f32 * 30.0;
         actors.push(act!(quad: align(0.5, 0.5): xy(lst_cx, lst_cy + y): setsize(28.0, 28.0): z(121): diffuse(0.059, 0.059, 0.059, 1.0)));
@@ -14218,10 +14703,9 @@ pub fn push_actors(
     }
 
     // Music Wheel
-    let selection_animation_beat = selection_anim_beat(state);
-    music_wheel::push(
+    music_wheel::push_moving(
         actors,
-        music_wheel::MusicWheelParams {
+        &music_wheel::MusicWheelParams {
             machine_font: state.policy.machine_font,
             entries: &state.entries,
             selected_index: state.selected_index,
@@ -14255,13 +14739,24 @@ pub fn push_actors(
             default_sync_offset: presentation.default_sync_offset,
             runtime: &state.music_wheel,
         },
+        clock,
+        moving,
     );
-    push_sl_select_music_wheel_cascade_mask(actors, state.selection_animation_timer);
+}
 
+fn push_scoreboxes(actors: &mut Vec<Actor>, state: &State, charts: [Option<&ChartData>; 2]) {
+    let play_style = state.session.play_style;
+    let solo_side = solo_runtime_side(play_style, state.session.player_side);
+    let is_versus = play_style.is_versus();
+    let selected_chart_hashes = charts.map(|chart| chart.map(|chart| chart.short_hash.as_str()));
+    let allow_gs_fetch = allow_gs_fetch_for_selection(state);
+    let presentation = state.policy.presentation;
     // GrooveStats scorebox placement.
     // Auto keeps the current layout, including pane placement for both-GS versus.
     // StepPane forces the scorebox into the pane area whenever it is shown.
+    let scorebox_cycle_enabled = presentation.scorebox_cycle_enabled;
     if presentation.show_scorebox && scorebox_cycle_enabled {
+        let pane_layout = select_pane::layout();
         let scorebox_zoom = widescale(0.95, 1.0);
         let scorebox_side_inset = 320.0;
         let fit_scorebox_x = |center_x: f32, zoom: f32| {
@@ -14414,11 +14909,21 @@ pub fn push_actors(
             );
         }
     }
+}
 
+fn push_difficulty_arrows(actors: &mut Vec<Actor>, state: &State, selection_animation_beat: f32) {
+    let play_style = state.session.play_style;
+    let is_versus = play_style.is_versus();
+    let is_p2_solo =
+        solo_runtime_side(play_style, state.session.player_side) == profile_data::PlayerSide::P2;
     // Bouncing Arrow (SL parity: bounce + effectperiod(1) + effectoffset(-10*GlobalOffsetSeconds))
     let bounce = sl_arrow_bounce01(selection_animation_beat, state.arrow_bounce_offset);
     let dx_p1 = -3.0 * bounce;
     let dx_p2 = 3.0 * bounce;
+    const VISIBLE_STEPS_SLOTS: usize = SELECT_MUSIC_DIFFICULTY_ROWS;
+    let [lst_cx, lst_cy] = steps_list_center();
+    let (difficulty_rows, [sel_p1, sel_p2]) = selected_difficulty_rows(state);
+    let top_index = difficulty_rows[0].step_index;
     if is_versus {
         let slot_p1 = (sel_p1.saturating_sub(top_index)).min(VISIBLE_STEPS_SLOTS - 1);
         let y_p1 = ((slot_p1 as i32 - 2) as f32).mul_add(30.0, lst_cy) + 1.0;
@@ -14456,8 +14961,6 @@ pub fn push_actors(
             z(122)
         ));
     }
-
-    push_select_music_overlays(actors, state, asset_manager, visual_policy, true, None);
 }
 
 /// Draw the existing auxiliary screens over whichever wheel layout the shell mounted.

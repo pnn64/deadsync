@@ -2,6 +2,7 @@ use crate::act;
 use crate::color;
 use crate::fonts::machine_font_key;
 use crate::screens::components::shared::banner as shared_banner;
+use crate::screens::components::shared::panel::Moving;
 use deadsync_gameplay::music_wheel::{MusicWheelEntry, wheel_entry_index};
 use crate::views::{MUSIC_WHEEL_SLOT_COUNT, MusicWheelRuntimeView, MusicWheelSlotRuntimeRequest};
 use deadlib_present::actors::Actor;
@@ -524,6 +525,76 @@ fn lerp_color(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     ]
 }
 
+/// Where the wheel's repeating color changes are on one frame.
+#[derive(Clone, Copy)]
+pub(crate) struct PulseClock {
+    highlight: f32,
+    lamp: f32,
+    heart: f32,
+    new_badge: f32,
+}
+
+impl PulseClock {
+    pub(crate) fn at(selection_animation_timer: f32, selection_animation_beat: f32) -> Self {
+        let turns = |period: f32| (selection_animation_timer / period) * std::f32::consts::PI * 2.0;
+        // Selection pulse (Simply Love [MusicWheel] HighlightOnCommand):
+        // diffuseshift + effectclock("beatnooffset") + effectperiod(2)
+        let highlight_phase = (selection_animation_beat / SELECTION_HIGHLIGHT_BEAT_PERIOD)
+            * std::f32::consts::PI
+            * 2.0;
+        let heart_turn = (selection_animation_timer / HEART_PULSE_PERIOD).fract();
+        Self {
+            highlight: f32::midpoint(highlight_phase.cos(), 1.0),
+            lamp: f32::midpoint(turns(LAMP_PULSE_PERIOD).sin(), 1.0),
+            heart: (heart_turn * std::f32::consts::TAU).sin().mul_add(0.5, 0.5),
+            new_badge: f32::midpoint(turns(NEW_BADGE_PULSE_PERIOD).sin(), 1.0),
+        }
+    }
+}
+
+/// A wheel color that changes on every frame.
+#[derive(Clone, Copy)]
+pub(crate) enum Pulse {
+    Highlight { favorite: bool },
+    Lamp([f32; 4]),
+    Heart([f32; 4]),
+    NewBadge,
+}
+
+impl Pulse {
+    fn color(self, clock: &PulseClock) -> [f32; 4] {
+        match self {
+            // Simply Love: Graphics/MusicWheel highlight.lua, tinted pink on a
+            // favorite.
+            Self::Highlight { favorite: true } => lerp_color(
+                [1.0, 0.75, 0.80, 0.20],
+                [1.0, 0.75, 0.80, 0.08],
+                clock.highlight,
+            ),
+            Self::Highlight { favorite: false } => lerp_color(
+                [0.8, 0.8, 0.8, 0.15],
+                [0.8, 0.8, 0.8, 0.05],
+                clock.highlight,
+            ),
+            Self::Lamp(color) => lerp_color(
+                color,
+                lerp_color([1.0; 4], color, LAMP_PULSE_LERP_TO_WHITE),
+                clock.lamp,
+            ),
+            Self::Heart(color) => lerp_color(color, [1.0, 1.0, 1.0, 1.0], clock.heart),
+            Self::NewBadge => lerp_color(NEW_BADGE_COLOR, NEW_BADGE_COLOR_PEAK, clock.new_badge),
+        }
+    }
+
+    /// Gives an actor built on an earlier frame its color for this one.
+    #[inline]
+    pub(crate) fn update(self, clock: &PulseClock, actor: &mut Actor) {
+        if let Actor::Sprite { tint: color, .. } | Actor::Text { color, .. } = actor {
+            *color = self.color(clock);
+        }
+    }
+}
+
 fn difficulty_slot(difficulty: &str) -> Option<usize> {
     STANDARD_DIFFICULTY_NAMES
         .iter()
@@ -862,6 +933,17 @@ pub struct MusicWheelParams<'a> {
 }
 
 pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
+    let clock = PulseClock::at(p.selection_animation_timer, p.selection_animation_beat);
+    push_moving(actors, &p, &clock, &mut Moving::ignored());
+}
+
+/// Pushes the wheel and notes which of its actors pulse.
+pub(crate) fn push_moving(
+    actors: &mut Vec<Actor>,
+    p: &MusicWheelParams,
+    clock: &PulseClock,
+    moving: &mut Moving<Pulse>,
+) {
     actors.reserve(WHEEL_ACTOR_CAPACITY);
     let translated_titles = p.runtime.translated_titles;
     let song_bg_alpha = if p.runtime.song_bg_dimmed { 0.5 } else { 1.0 };
@@ -912,15 +994,6 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
     let center_y: f32 = screen_center_y();
     let line_gap_units: f32 = 6.0;
 
-    // Selection pulse (Simply Love [MusicWheel] HighlightOnCommand):
-    // diffuseshift + effectclock("beatnooffset") + effectperiod(2)
-    let highlight_phase =
-        (p.selection_animation_beat / SELECTION_HIGHLIGHT_BEAT_PERIOD) * std::f32::consts::PI * 2.0;
-    let anim_t = f32::midpoint(highlight_phase.cos(), 1.0);
-
-    let lamp_pulse_t_unscaled =
-        (p.selection_animation_timer / LAMP_PULSE_PERIOD) * std::f32::consts::PI * 2.0;
-    let lamp_pulse_t = f32::midpoint(lamp_pulse_t_unscaled.sin(), 1.0);
     let grade_zoom = widescale(0.18, 0.3);
     let grade_x_p1 = widescale(10.0, 17.0);
     let grade_x_p2 = widescale(26.0, 47.0);
@@ -1072,11 +1145,8 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
                         z(53)
                     ));
                     if show_new_badge {
-                        let phase = (p.selection_animation_timer / NEW_BADGE_PULSE_PERIOD)
-                            * std::f32::consts::PI
-                            * 2.0;
-                        let pulse_t = f32::midpoint(phase.sin(), 1.0);
-                        let color = lerp_color(NEW_BADGE_COLOR, NEW_BADGE_COLOR_PEAK, pulse_t);
+                        let color = Pulse::NewBadge.color(clock);
+                        moving.next(actors, Pulse::NewBadge);
                         actors.push(act!(text:
                             font("miso"):
                             settext(crate::i18n::tr("SelectMusic", "NewBadge")):
@@ -1110,19 +1180,16 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
                             p2_joined && runtime_for_side(profile_data::PlayerSide::P2).favorite;
                         let both_joined = p1_joined && p2_joined;
                         let heart_x = -23.0_f32;
-                        let heart_pulse_t = {
-                            let t = (p.selection_animation_timer / HEART_PULSE_PERIOD).fract();
-                            (t * std::f32::consts::TAU).sin().mul_add(0.5, 0.5)
-                        };
                         if p1_fav {
                             let heart_y = if both_joined { -6.0 } else { 0.0 };
-                            let col =
-                                lerp_color(HEART_COLOR_P1, [1.0, 1.0, 1.0, 1.0], heart_pulse_t);
+                            let heart = Pulse::Heart(HEART_COLOR_P1);
+                            let col = heart.color(clock);
                             let zm = if both_joined {
                                 HEART_ZOOM_DUAL
                             } else {
                                 HEART_ZOOM_SINGLE
                             };
+                            moving.next(actors, heart);
                             actors.push(act!(sprite("fave-icon.png"):
                                 align(0.5, 0.5):
                                 xy(highlight_left_world + heart_x, y_center_item + heart_y):
@@ -1133,13 +1200,14 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
                         }
                         if p2_fav {
                             let heart_y = if both_joined { 6.0 } else { 0.0 };
-                            let col =
-                                lerp_color(HEART_COLOR_P2, [1.0, 1.0, 1.0, 1.0], heart_pulse_t);
+                            let heart = Pulse::Heart(HEART_COLOR_P2);
+                            let col = heart.color(clock);
                             let zm = if both_joined {
                                 HEART_ZOOM_DUAL
                             } else {
                                 HEART_ZOOM_SINGLE
                             };
+                            moving.next(actors, heart);
                             actors.push(act!(sprite("fave-icon.png"):
                                 align(0.5, 0.5):
                                 xy(highlight_left_world + heart_x, y_center_item + heart_y):
@@ -1348,9 +1416,9 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
                                         None => (col_clear_lamp(), false, None),
                                     };
                                 let lamp_color_final = if lamp_pulsing {
-                                    let lamp_color2 =
-                                        lerp_color([1.0; 4], lamp_color, LAMP_PULSE_LERP_TO_WHITE);
-                                    lerp_color(lamp_color, lamp_color2, lamp_pulse_t)
+                                    let pulse = Pulse::Lamp(lamp_color);
+                                    moving.next(actors, pulse);
+                                    pulse.color(clock)
                                 } else {
                                     lamp_color
                                 };
@@ -1493,19 +1561,16 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
                             p2_joined && runtime_for_side(profile_data::PlayerSide::P2).favorite;
                         let both_joined = p1_joined && p2_joined;
                         let heart_x = -23.0_f32;
-                        let heart_pulse_t = {
-                            let t = (p.selection_animation_timer / HEART_PULSE_PERIOD).fract();
-                            (t * std::f32::consts::TAU).sin().mul_add(0.5, 0.5)
-                        };
                         if p1_fav {
                             let heart_y = if both_joined { -6.0 } else { 0.0 };
-                            let col =
-                                lerp_color(HEART_COLOR_P1, [1.0, 1.0, 1.0, 1.0], heart_pulse_t);
+                            let heart = Pulse::Heart(HEART_COLOR_P1);
+                            let col = heart.color(clock);
                             let zm = if both_joined {
                                 HEART_ZOOM_DUAL
                             } else {
                                 HEART_ZOOM_SINGLE
                             };
+                            moving.next(actors, heart);
                             actors.push(act!(sprite("fave-icon.png"):
                                 align(0.5, 0.5):
                                 xy(highlight_left_world + heart_x, y_center_item + heart_y):
@@ -1516,13 +1581,14 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
                         }
                         if p2_fav {
                             let heart_y = if both_joined { 6.0 } else { 0.0 };
-                            let col =
-                                lerp_color(HEART_COLOR_P2, [1.0, 1.0, 1.0, 1.0], heart_pulse_t);
+                            let heart = Pulse::Heart(HEART_COLOR_P2);
+                            let col = heart.color(clock);
                             let zm = if both_joined {
                                 HEART_ZOOM_DUAL
                             } else {
                                 HEART_ZOOM_SINGLE
                             };
+                            moving.next(actors, heart);
                             actors.push(act!(sprite("fave-icon.png"):
                                 align(0.5, 0.5):
                                 xy(highlight_left_world + heart_x, y_center_item + heart_y):
@@ -1633,17 +1699,11 @@ pub fn push(actors: &mut Vec<Actor>, p: MusicWheelParams) {
     let selected_runtime = &p.runtime.slots[CENTER_WHEEL_SLOT_INDEX];
     let selected_is_favorite = (p1_joined && selected_runtime.sides[0].favorite)
         || (p2_joined && selected_runtime.sides[1].favorite);
-    let highlight_c1: [f32; 4] = if selected_is_favorite {
-        [1.0, 0.75, 0.80, 0.20] // pink tint
-    } else {
-        [0.8, 0.8, 0.8, 0.15]
+    let highlight = Pulse::Highlight {
+        favorite: selected_is_favorite,
     };
-    let highlight_c2: [f32; 4] = if selected_is_favorite {
-        [1.0, 0.75, 0.80, 0.08]
-    } else {
-        [0.8, 0.8, 0.8, 0.05]
-    };
-    let highlight_col = lerp_color(highlight_c1, highlight_c2, anim_t);
+    let highlight_col = highlight.color(clock);
+    moving.next(actors, highlight);
     actors.push(act!(quad:
         align(0.0, 0.5):
         xy(highlight_left_world, center_y):

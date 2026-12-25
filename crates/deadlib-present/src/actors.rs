@@ -1085,12 +1085,18 @@ pub fn actor_tree_stats(actors: &[Actor]) -> ActorTreeStats {
 /// A fragment made by `new` never changes. One made by `live` holds content
 /// that changes now and then, such as a count: its owner calls `refill`, which
 /// tells the composer to replace what it kept.
+///
+/// `refill_moving` also names children that may change on every frame, such as
+/// a pulsing lamp. The composer composes those each time, in their place among
+/// the kept ones.
 #[derive(Debug)]
 pub struct RetainedActorFrame {
     id: u64,
     revision: u64,
     live: bool,
     children: Vec<Actor>,
+    /// Indices of the moving children, in ascending order.
+    moving: Vec<u32>,
 }
 
 impl RetainedActorFrame {
@@ -1116,6 +1122,7 @@ impl RetainedActorFrame {
             revision: 0,
             live,
             children,
+            moving: Vec::new(),
         }
     }
 
@@ -1123,20 +1130,66 @@ impl RetainedActorFrame {
     /// so it can reuse their storage. They are missing while a capture still
     /// shares the fragment, which then keeps its own copy.
     pub fn refill(frame: &mut Arc<Self>, build: impl FnOnce(&mut Vec<Actor>)) {
+        Self::refill_moving(frame, |children, moving| {
+            moving.clear();
+            build(children);
+        });
+    }
+
+    /// Rebuilds a live fragment like `refill`. `build` also replaces the indices
+    /// of the children that `update_moving` may change. They ascend, and each
+    /// names a sprite, text, or mesh.
+    pub fn refill_moving(
+        frame: &mut Arc<Self>,
+        build: impl FnOnce(&mut Vec<Actor>, &mut Vec<u32>),
+    ) {
         debug_assert!(frame.live, "static retained frames never change");
         if Arc::get_mut(frame).is_none() {
             *frame = Arc::new(Self {
                 children: Vec::new(),
+                moving: Vec::new(),
                 ..**frame
             });
         }
         let this = Arc::get_mut(frame).expect("the fragment was just made unique");
         this.revision += 1;
-        build(&mut this.children);
+        build(&mut this.children, &mut this.moving);
         debug_assert!(
-            this.children.iter().all(Actor::retained_static),
+            this.children.iter().enumerate().all(|(index, child)| {
+                child.retained_static() || this.moving.contains(&saturating_u32(index))
+            }),
             "retained actor frames cannot contain frame-clock animation"
         );
+        debug_assert!(
+            this.moving.windows(2).all(|pair| pair[0] < pair[1])
+                && this.moving.iter().all(|&child| matches!(
+                    this.children.get(child as usize),
+                    Some(Actor::Sprite { .. } | Actor::Text { .. } | Actor::Mesh { .. })
+                )),
+            "moving children are ascending leaf actors"
+        );
+    }
+
+    /// Hands each moving child and its position among them to `update`. The
+    /// composer keeps the output of the others.
+    pub fn update_moving(frame: &mut Arc<Self>, mut update: impl FnMut(usize, &mut Actor)) {
+        if frame.moving.is_empty() {
+            return;
+        }
+        if Arc::get_mut(frame).is_none() {
+            // A capture still shares the fragment and keeps the old children.
+            *frame = Arc::new(Self {
+                children: frame.children.clone(),
+                moving: frame.moving.clone(),
+                ..**frame
+            });
+        }
+        let Self {
+            children, moving, ..
+        } = Arc::get_mut(frame).expect("the fragment was just made unique");
+        for (position, &child) in moving.iter().enumerate() {
+            update(position, &mut children[child as usize]);
+        }
     }
 
     /// The wrapper that draws a fragment in its parent's own space.
@@ -1176,6 +1229,12 @@ impl RetainedActorFrame {
     #[must_use]
     pub fn children(&self) -> &[Actor] {
         &self.children
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn moving(&self) -> &[u32] {
+        &self.moving
     }
 }
 
@@ -1366,8 +1425,12 @@ impl InlineText {
     ///
     /// Panics if an internal state invariant is violated.
     pub fn as_str(&self) -> &str {
-        let bytes = &self.bytes[..self.len as usize];
-        std::str::from_utf8(bytes).expect("inline text contains valid UTF-8")
+        std::str::from_utf8(self.as_bytes()).expect("inline text contains valid UTF-8")
+    }
+
+    #[inline(always)]
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
     }
 
     /// Formats text into the fixed payload and fails instead of allocating.
@@ -1490,8 +1553,13 @@ impl InlineU16Text {
     ///
     /// Panics if an internal state invariant is violated.
     pub fn as_str(&self) -> &str {
-        let digits = &self.bytes[self.start as usize..];
-        std::str::from_utf8(digits).expect("inline u16 text contains only ASCII decimal digits")
+        std::str::from_utf8(self.as_bytes())
+            .expect("inline u16 text contains only ASCII decimal digits")
+    }
+
+    #[inline(always)]
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[self.start as usize..]
     }
 
     #[inline(always)]
@@ -1536,8 +1604,13 @@ impl InlineU32Text {
     ///
     /// Panics if an internal state invariant is violated.
     pub fn as_str(&self) -> &str {
-        let digits = &self.bytes[self.start as usize..];
-        std::str::from_utf8(digits).expect("inline u32 text contains only ASCII decimal digits")
+        std::str::from_utf8(self.as_bytes())
+            .expect("inline u32 text contains only ASCII decimal digits")
+    }
+
+    #[inline(always)]
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[self.start as usize..]
     }
 }
 
@@ -1647,16 +1720,34 @@ impl TextContent {
         }
     }
 
+    /// The text as bytes. Unlike `as_str`, this never checks inline text.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Static(s) => s.as_bytes(),
+            Self::Owned(s) => s.as_bytes(),
+            Self::Shared(s) => s.as_bytes(),
+            Self::Dynamic(text) => text.text.as_bytes(),
+            Self::Inline(s) => s.as_bytes(),
+            Self::FrameInline { text, .. } => text.as_bytes(),
+            Self::InlineU16(s) => s.as_bytes(),
+            Self::PrewarmedU16 { text, .. } => text.as_bytes(),
+            Self::InlineU32(s) => s.as_bytes(),
+            Self::PreparedU32 { text, .. } => text.as_bytes(),
+        }
+    }
+
     #[inline(always)]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.as_str().len()
+        self.as_bytes().len()
     }
 
     #[inline(always)]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.as_str().is_empty()
+        self.as_bytes().is_empty()
     }
 }
 

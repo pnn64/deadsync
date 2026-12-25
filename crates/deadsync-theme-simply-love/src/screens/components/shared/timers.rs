@@ -50,6 +50,12 @@ impl TimerText {
         self.text.as_str()
     }
 
+    /// The whole second that the text shows.
+    #[inline(always)]
+    pub(crate) const fn second(&self) -> u64 {
+        self.second
+    }
+
     #[inline(always)]
     fn content(&self, slot: u8) -> TextContent {
         self.text.clone().with_frame_inline_slot(slot)

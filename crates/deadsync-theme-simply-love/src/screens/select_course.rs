@@ -9,7 +9,11 @@ use crate::rgba_const;
 use crate::screens::Screen;
 use crate::screens::components::{
     select_music::{music_wheel, screen_bars, select_pane, step_artist_bar},
-    shared::{banner as shared_banner, mode_pads, timers, transitions, visual_style_bg},
+    shared::{
+        banner as shared_banner, mode_pads,
+        panel::{Moving, Panel, PanelScreen, address},
+        timers, transitions, visual_style_bg,
+    },
 };
 use crate::screens::input as screen_input;
 use crate::views::SelectedCoursePlan;
@@ -505,6 +509,9 @@ pub struct State {
     course_selection: CourseSelection,
     labels: SelectCourseLabels,
     wheel_content_generation: u64,
+    /// Changes when the shell sends new player, wheel or score data.
+    view_revision: u64,
+    panels: RefCell<SelectCoursePanels>,
 
     all_entries: Vec<MusicWheelEntry>,
     course_meta_by_path: HashMap<PathBuf, Arc<CourseMeta>>,
@@ -1000,6 +1007,8 @@ pub fn init_prepared(catalog: PreparedCourseCatalog, init_view: SelectCoursePres
         course_selection: CourseSelection::default(),
         labels: SelectCourseLabels::load(),
         wheel_content_generation: 0,
+        view_revision: 0,
+        panels: RefCell::default(),
         all_entries: init.all_entries,
         course_meta_by_path: init.course_meta_by_path,
         course_text_color_overrides: init.course_text_color_overrides,
@@ -1856,15 +1865,18 @@ pub fn sync_context(state: &mut State, context: SelectCourseContextView) {
 pub fn sync_runtime_view(state: &mut State, view: SelectCourseRuntimeView) {
     if let Some(players) = view.players {
         state.players = players;
+        state.view_revision += 1;
     }
     if let Some(music_wheel) = view.music_wheel {
         state.music_wheel = music_wheel;
+        state.view_revision += 1;
     }
     if let Some(score) = view.score
         && score != state.score_view
     {
         state.score_text = CourseScoreText::new(&score);
         state.score_view = score;
+        state.view_revision += 1;
     }
 }
 
@@ -1948,28 +1960,147 @@ pub fn select_course_view<'a>(
     }
 }
 
+/// What all panels of this screen depend on.
+#[derive(Clone, Copy, PartialEq)]
+struct CourseScreenInput {
+    screen: PanelScreen,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+    context: SelectCourseContextView,
+    labels: u64,
+    view_revision: u64,
+    active_color_index: i32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HeaderInput {
+    screen: CourseScreenInput,
+    second: u64,
+    show_ex_score: bool,
+}
+
+/// The selected course and rating. The panels hold on to the course.
+#[derive(Clone, Copy, PartialEq)]
+struct RatingInput {
+    screen: CourseScreenInput,
+    course: usize,
+    rating_index: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct WheelInput {
+    screen: CourseScreenInput,
+    content_generation: u64,
+    entries: (usize, usize),
+    selected_index: usize,
+    offset_from_selection: f32,
+}
+
+/// The parts of this screen that mostly stand still. Each is composed again only
+/// when its input changes.
+#[derive(Default)]
+struct SelectCoursePanels {
+    header: Panel<HeaderInput>,
+    info: Panel<(RatingInput, usize), (Option<Arc<CourseMeta>>, Arc<str>)>,
+    tracks: Panel<(RatingInput, usize, f32), Option<Arc<CourseMeta>>>,
+    ratings: Panel<(RatingInput, usize), Option<Arc<CourseMeta>>>,
+    wheel: Panel<WheelInput, (), music_wheel::Pulse>,
+}
+
+/// The selected course as the panels draw it.
+#[derive(Clone, Copy)]
+struct CourseView<'a> {
+    state: &'a State,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+    meta: Option<&'a CourseMeta>,
+    rating: Option<&'a CourseRatingMeta>,
+    is_p2_single: bool,
+}
+
+impl CourseView<'_> {
+    fn difficulty_color(&self) -> Option<[f32; 4]> {
+        self.rating.map(|rating| {
+            color::difficulty_rgba_with_scheme(
+                rating.course_difficulty_name.as_str(),
+                self.state.active_color_index,
+                self.state.context.policy.difficulty_color_scheme,
+            )
+        })
+    }
+
+    /// The songs of the selected rating.
+    fn tracks(&self) -> &[CourseSongEntry] {
+        self.rating.map_or(&[], |rating| &rating.entries)
+    }
+}
+
+/// Where the track list and the rating column next to it go.
+struct TrackPanel {
+    rating_box_cx: f32,
+    rating_box_cy: f32,
+    w: f32,
+    h: f32,
+    cx: f32,
+    cy: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl TrackPanel {
+    fn current() -> Self {
+        let panel_w = if is_wide() { 286.0 } else { 276.0 };
+        let rating_box_cx = screen_center_x() - 26.0;
+        let rating_box_cy = screen_center_y() + 67.0;
+        let rating_box_left = COURSE_TRACKLIST_RATING_BOX_W.mul_add(-0.5, rating_box_cx);
+        let rating_box_top = COURSE_TRACKLIST_RATING_BOX_H.mul_add(-0.5, rating_box_cy);
+        let rating_box_bottom = COURSE_TRACKLIST_RATING_BOX_H.mul_add(0.5, rating_box_cy);
+        let panel_right = rating_box_left - 2.0;
+        let panel_h = rating_box_bottom - rating_box_top;
+        Self {
+            rating_box_cx,
+            rating_box_cy,
+            w: panel_w,
+            h: panel_h,
+            cx: panel_right - panel_w * 0.5,
+            cy: rating_box_top + panel_h * 0.5,
+            top: rating_box_top,
+            bottom: rating_box_bottom,
+        }
+    }
+}
+
 pub fn push_actors(
     actors: &mut Vec<Actor>,
     state: &State,
-    _asset_manager: &dyn AssetView,
+    asset_manager: &dyn AssetView,
     visual_policy: crate::views::SimplyLoveVisualPolicyView,
 ) {
     actors.reserve(256);
-    let side = state.context.player_side;
-    let play_style = state.context.play_style;
-    let is_p2_single = profile_data::is_single_p2_side(play_style, side);
-    let selected_entry = state.entries.get(state.selected_index);
-    let selected_meta = selected_course_meta(state);
-    let selected_rating = selected_meta.and_then(|meta| selected_course_rating(state, meta));
-    let selected_rating_index = selected_course_rating_index(state);
-    let selection_animation_beat = course_selection_anim_beat(state);
-    let selected_diff_col = selected_rating.map(|rating| {
-        color::difficulty_rgba_with_scheme(
-            rating.course_difficulty_name.as_str(),
-            state.active_color_index,
-            state.context.policy.difficulty_color_scheme,
-        )
-    });
+    let meta = selected_course_meta(state);
+    let view = CourseView {
+        state,
+        visual_policy,
+        meta,
+        rating: meta.and_then(|meta| selected_course_rating(state, meta)),
+        is_p2_single: profile_data::is_single_p2_side(
+            state.context.play_style,
+            state.context.player_side,
+        ),
+    };
+    let screen = CourseScreenInput {
+        screen: PanelScreen::current(asset_manager),
+        visual_policy,
+        context: state.context,
+        labels: state.labels.revision,
+        view_revision: state.view_revision,
+        active_color_index: state.active_color_index,
+    };
+    let rating = RatingInput {
+        screen,
+        course: meta.map_or(0, address),
+        rating_index: selected_course_rating_index(state),
+    };
+    let hold_course = || state.course_selection.meta.clone();
+    let panels = &mut *state.panels.borrow_mut();
 
     state.bg.push(
         actors,
@@ -1981,6 +2112,130 @@ pub fn push_actors(
         },
     );
     actors.push(sl_select_music_bg_flash());
+    panels.header.push(
+        actors,
+        HeaderInput {
+            screen,
+            second: state.session_timer.second(),
+            show_ex_score: state.score_view.mode_show_ex_score,
+        },
+        || (),
+        |actors, _| push_header(actors, state, visual_policy),
+        |(), _| {},
+    );
+    panels.info.push(
+        actors,
+        (rating, address(&*state.current_banner_key)),
+        || (hold_course(), Arc::clone(&state.current_banner_key)),
+        |actors, _| push_course_info(actors, view),
+        |(), _| {},
+    );
+
+    let tracks = view.tracks().len();
+    let (first_track, scrolled, _) =
+        course_tracklist_scroll(tracks, visible_track_rows(tracks), state.session_elapsed);
+    panels.tracks.push(
+        actors,
+        (rating, first_track, scrolled),
+        hold_course,
+        |actors, _| push_tracks(actors, view, first_track, scrolled),
+        |(), _| {},
+    );
+
+    let selection_animation_beat = course_selection_anim_beat(state);
+    let step_artist = ((state.session_elapsed / 2.0).floor() as usize) % tracks.max(1);
+    let bounce = course_arrow_bounce01(
+        selection_animation_beat,
+        state.context.policy.global_offset_seconds,
+    );
+    panels.ratings.push(
+        actors,
+        (rating, step_artist),
+        hold_course,
+        |actors, moving| push_ratings(actors, moving, view, step_artist, bounce),
+        |(), arrow| {
+            if let Actor::Sprite { offset, .. } = arrow {
+                offset[0] = rating_arrow_x(view.is_p2_single, bounce);
+            }
+        },
+    );
+
+    let clock =
+        music_wheel::PulseClock::at(state.selection_animation_timer, selection_animation_beat);
+    panels.wheel.push(
+        actors,
+        WheelInput {
+            screen,
+            content_generation: state.wheel_content_generation,
+            entries: (address(state.entries.as_slice()), state.entries.len()),
+            selected_index: state.selected_index,
+            offset_from_selection: state.wheel_offset_from_selection,
+        },
+        || (),
+        |actors, moving| push_wheel(actors, moving, state, visual_policy, &clock),
+        |pulse, actor| pulse.update(&clock, actor),
+    );
+
+    // Match ScreenSelectMusic out-prompt visual treatment.
+    if state.launch_prompt != StageLaunchPrompt::Hidden {
+        actors.push(act!(quad:
+            align(0.0, 0.0): xy(0.0, 0.0):
+            zoomto(screen_width(), screen_height()):
+            diffuse(0.0, 0.0, 0.0, 0.0):
+            cropbottom(1.0):
+            fadebottom(0.5):
+            z(1400):
+            linear(TRANSITION_OUT_DURATION): cropbottom(-0.5): alpha(1.0)
+        ));
+
+        match state.launch_prompt {
+            StageLaunchPrompt::OfferOptions => {
+                actors.push(act!(text:
+                    font(machine_font_key(visual_policy.machine_font, FontRole::Header)):
+                    settext(Arc::clone(&state.labels.options_prompt)):
+                    align(0.5, 0.5):
+                    xy(screen_center_x(), screen_center_y()):
+                    zoom(0.75):
+                    diffuse(1.0, 1.0, 1.0, 1.0):
+                    z(1401)
+                ));
+            }
+            StageLaunchPrompt::EnteringOptions => {
+                actors.push(act!(text:
+                    font(machine_font_key(visual_policy.machine_font, FontRole::Header)):
+                    settext(Arc::clone(&state.labels.options_prompt)):
+                    align(0.5, 0.5):
+                    xy(screen_center_x(), screen_center_y()):
+                    zoom(0.75):
+                    diffuse(1.0, 1.0, 1.0, 1.0):
+                    z(1401):
+                    linear(ENTERING_OPTIONS_FADE_OUT_SECONDS): alpha(0.0)
+                ));
+                actors.push(act!(text:
+                    font(machine_font_key(visual_policy.machine_font, FontRole::Header)):
+                    settext(Arc::clone(&state.labels.entering_options)):
+                    align(0.5, 0.5):
+                    xy(screen_center_x(), screen_center_y()):
+                    zoom(0.75):
+                    diffuse(1.0, 1.0, 1.0, 0.0):
+                    z(1401):
+                    sleep(ENTERING_OPTIONS_FADE_OUT_SECONDS + ENTERING_OPTIONS_HIBERNATE_SECONDS):
+                    linear(ENTERING_OPTIONS_FADE_IN_SECONDS): alpha(1.0):
+                    sleep(ENTERING_OPTIONS_HOLD_SECONDS)
+                ));
+            }
+            StageLaunchPrompt::Hidden => {}
+        }
+    }
+
+    push_exit_prompt(actors, state, visual_policy);
+}
+
+fn push_header(
+    actors: &mut Vec<Actor>,
+    state: &State,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+) {
     screen_bars::push(
         actors,
         state.labels.title.as_ref(),
@@ -2005,7 +2260,18 @@ pub fn push_actors(
         state.context.play_style,
         state.context.joined,
     ));
+}
 
+/// The banner, the stats pane, and the box with the length and BPM.
+fn push_course_info(actors: &mut Vec<Actor>, view: CourseView<'_>) {
+    let CourseView {
+        state,
+        visual_policy,
+        rating: selected_rating,
+        is_p2_single,
+        ..
+    } = view;
+    let selected_diff_col = view.difficulty_color();
     let (banner_zoom, banner_cx, banner_cy) = if is_wide() {
         (0.7655, screen_center_x() - 170.0, 96.0)
     } else {
@@ -2025,7 +2291,6 @@ pub fn push_actors(
     let songs_value = Arc::clone(&state.summary_text.songs);
     let bpm_text = Arc::clone(&state.summary_text.bpm);
     let len_text = Arc::clone(&state.summary_text.length);
-    let desc_text = Arc::clone(&state.summary_text.description);
 
     let (stats_text, meter_text) = selected_rating.map_or_else(
         || (CourseStatsText::unknown(), unknown_text()),
@@ -2111,64 +2376,41 @@ pub fn push_actors(
         ],
     });
 
-    let panel_w = if is_wide() { 286.0 } else { 276.0 };
-    let rating_box_cx = screen_center_x() - 26.0;
-    let rating_box_cy = screen_center_y() + 67.0;
-    let rating_box_left = COURSE_TRACKLIST_RATING_BOX_W.mul_add(-0.5, rating_box_cx);
-    let rating_box_top = COURSE_TRACKLIST_RATING_BOX_H.mul_add(-0.5, rating_box_cy);
-    let rating_box_bottom = COURSE_TRACKLIST_RATING_BOX_H.mul_add(0.5, rating_box_cy);
-    let panel_right = rating_box_left - 2.0;
-    let panel_h = rating_box_bottom - rating_box_top;
-    let panel_cx = panel_right - panel_w * 0.5;
-    let panel_top = rating_box_top;
-    let panel_bottom = rating_box_bottom;
-    let panel_cy = panel_top + panel_h * 0.5;
+    let panel = TrackPanel::current();
     actors.push(act!(quad:
         align(0.5, 0.5):
-        xy(panel_cx, panel_cy):
-        setsize(panel_w, panel_h):
+        xy(panel.cx, panel.cy):
+        setsize(panel.w, panel.h):
         z(120):
         diffuse(UI_BOX_BG_COLOR[0], UI_BOX_BG_COLOR[1], UI_BOX_BG_COLOR[2], UI_BOX_BG_COLOR[3])
     ));
+}
 
-    let (step_idx_text, step_artist_text, step_artist_col) = match selected_rating {
-        Some(rating) if !rating.entries.is_empty() => {
-            let idx = ((state.session_elapsed / 2.0).floor() as usize) % rating.entries.len();
-            let entry = &rating.entries[idx];
-            (
-                Arc::clone(&entry.index_text),
-                Arc::clone(&entry.step_artist),
-                selected_diff_col.unwrap_or([0.5, 0.5, 0.5, 1.0]),
-            )
-        }
-        Some(_) => (
-            missing_step_index_text(),
-            Arc::clone(&state.labels.step_artist),
-            selected_diff_col.unwrap_or([0.5, 0.5, 0.5, 1.0]),
-        ),
-        _ => (
-            missing_step_index_text(),
-            Arc::clone(&state.labels.step_artist),
-            [0.5, 0.5, 0.5, 1.0],
-        ),
-    };
-    let has_desc = !desc_text.trim().is_empty();
+fn visible_track_rows(tracks: usize) -> usize {
+    tracks.clamp(1, COURSE_TRACKLIST_TARGET_VISIBLE_ROWS)
+}
+
+/// The songs of the course, scrolled `frac` of a row past row `start_idx`.
+fn push_tracks(actors: &mut Vec<Actor>, view: CourseView<'_>, start_idx: usize, frac: f32) {
+    let state = view.state;
+    let TrackPanel {
+        w: panel_w,
+        h: panel_h,
+        cx: panel_cx,
+        top: panel_top,
+        bottom: panel_bottom,
+        ..
+    } = TrackPanel::current();
     let list_left_x = panel_cx - panel_w * 0.5 + 10.0;
     let list_title_x = list_left_x + 38.0;
     let list_start_y = panel_top + 8.0 + COURSE_TRACKLIST_TEXT_Y_OFFSET;
     let list_right_pad = 14.0;
     let list_clip = Some([panel_cx - panel_w * 0.5, panel_top, panel_w, panel_h]);
-    if let Some(rating) = selected_rating
+    if let Some(rating) = view.rating
         && !rating.entries.is_empty()
     {
-        let visible_rows = rating
-            .entries
-            .len()
-            .clamp(1, COURSE_TRACKLIST_TARGET_VISIBLE_ROWS);
         let row_spacing = COURSE_TRACKLIST_ROW_SPACING;
-        let (start_idx, frac, _) =
-            course_tracklist_scroll(rating.entries.len(), visible_rows, state.session_elapsed);
-        let rows_to_draw = visible_rows + 2;
+        let rows_to_draw = visible_track_rows(rating.entries.len()) + 2;
         let title_maxwidth = (panel_w - (list_title_x - list_left_x) - list_right_pad).max(40.0);
         for row in 0..rows_to_draw {
             let idx = start_idx + row;
@@ -2234,7 +2476,67 @@ pub fn push_actors(
         }
         actors.push(no_course_actor);
     }
+}
 
+fn rating_arrow_x(is_p2_single: bool, bounce: f32) -> f32 {
+    let rating_box_cx = TrackPanel::current().rating_box_cx;
+    let (arrow_x0, arrow_dx) = if is_p2_single {
+        (rating_box_cx + 8.0, 3.0 * bounce)
+    } else {
+        (rating_box_cx - 27.0, -3.0 * bounce)
+    };
+    arrow_x0 + arrow_dx
+}
+
+/// The ratings of the course with the arrow at the selected one, a step artist,
+/// and the description.
+fn push_ratings(
+    actors: &mut Vec<Actor>,
+    moving: &mut Moving<()>,
+    view: CourseView<'_>,
+    step_artist: usize,
+    bounce: f32,
+) {
+    let CourseView {
+        state,
+        visual_policy,
+        meta: selected_meta,
+        rating: selected_rating,
+        is_p2_single,
+    } = view;
+    let TrackPanel {
+        rating_box_cx,
+        rating_box_cy,
+        w: panel_w,
+        h: panel_h,
+        cx: panel_cx,
+        cy: panel_cy,
+        ..
+    } = TrackPanel::current();
+    let selected_rating_index = selected_course_rating_index(state);
+    let selected_diff_col = view.difficulty_color();
+    let desc_text = Arc::clone(&state.summary_text.description);
+    let (step_idx_text, step_artist_text, step_artist_col) = match selected_rating {
+        Some(rating) if !rating.entries.is_empty() => {
+            let entry = &rating.entries[step_artist];
+            (
+                Arc::clone(&entry.index_text),
+                Arc::clone(&entry.step_artist),
+                selected_diff_col.unwrap_or([0.5, 0.5, 0.5, 1.0]),
+            )
+        }
+        Some(_) => (
+            missing_step_index_text(),
+            Arc::clone(&state.labels.step_artist),
+            selected_diff_col.unwrap_or([0.5, 0.5, 0.5, 1.0]),
+        ),
+        _ => (
+            missing_step_index_text(),
+            Arc::clone(&state.labels.step_artist),
+            [0.5, 0.5, 0.5, 1.0],
+        ),
+    };
+    let has_desc = !desc_text.trim().is_empty();
     actors.push(act!(quad:
         align(0.5, 0.5):
         xy(rating_box_cx, rating_box_cy):
@@ -2286,18 +2588,11 @@ pub fn push_actors(
         let selected_slot = (selected_rating_index.saturating_sub(rating_top_index))
             .min(COURSE_RATING_VISIBLE_SLOTS - 1);
         let arrow_y = ((selected_slot as i32 - 2) as f32).mul_add(30.0, rating_box_cy) + 1.0;
-        let bounce = course_arrow_bounce01(
-            selection_animation_beat,
-            state.context.policy.global_offset_seconds,
-        );
-        let (arrow_x0, arrow_dx, arrow_rot) = if is_p2_single {
-            (rating_box_cx + 8.0, 3.0 * bounce, 180.0)
-        } else {
-            (rating_box_cx - 27.0, -3.0 * bounce, 0.0)
-        };
+        let arrow_rot = if is_p2_single { 180.0 } else { 0.0 };
+        moving.next(actors, ());
         actors.push(act!(sprite("meter_arrow.png"):
             align(0.0, 0.5):
-            xy(arrow_x0 + arrow_dx, arrow_y):
+            xy(rating_arrow_x(is_p2_single, bounce), arrow_y):
             rotationz(arrow_rot):
             zoom(0.575):
             z(122)
@@ -2354,16 +2649,25 @@ pub fn push_actors(
             diffuse(1.0, 1.0, 1.0, 1.0)
         ));
     }
+}
 
-    music_wheel::push(
+/// The wheel, and the prompt that covers the ratings while no course is selected.
+fn push_wheel(
+    actors: &mut Vec<Actor>,
+    moving: &mut Moving<music_wheel::Pulse>,
+    state: &State,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+    clock: &music_wheel::PulseClock,
+) {
+    music_wheel::push_moving(
         actors,
-        music_wheel::MusicWheelParams {
+        &music_wheel::MusicWheelParams {
             machine_font: visual_policy.machine_font,
             entries: &state.entries,
             selected_index: state.selected_index,
             position_offset_from_selection: state.wheel_offset_from_selection,
             selection_animation_timer: state.selection_animation_timer,
-            selection_animation_beat,
+            selection_animation_beat: course_selection_anim_beat(state),
             color_pack_headers: true,
             pack_color_indices: None,
             song_box_color: None,
@@ -2384,9 +2688,14 @@ pub fn push_actors(
             default_sync_offset: deadsync_config::theme::DefaultSyncOffset::Null,
             runtime: &state.music_wheel,
         },
+        clock,
+        moving,
     );
 
-    if !matches!(selected_entry, Some(MusicWheelEntry::Song(_))) {
+    if !matches!(
+        state.entries.get(state.selected_index),
+        Some(MusicWheelEntry::Song(_))
+    ) {
         actors.push(act!(text:
             font("miso"):
             settext(Arc::clone(&state.labels.pick_prompt)):
@@ -2397,60 +2706,6 @@ pub fn push_actors(
             diffuse(1.0, 1.0, 1.0, 0.8)
         ));
     }
-
-    // Match ScreenSelectMusic out-prompt visual treatment.
-    if state.launch_prompt != StageLaunchPrompt::Hidden {
-        actors.push(act!(quad:
-            align(0.0, 0.0): xy(0.0, 0.0):
-            zoomto(screen_width(), screen_height()):
-            diffuse(0.0, 0.0, 0.0, 0.0):
-            cropbottom(1.0):
-            fadebottom(0.5):
-            z(1400):
-            linear(TRANSITION_OUT_DURATION): cropbottom(-0.5): alpha(1.0)
-        ));
-
-        match state.launch_prompt {
-            StageLaunchPrompt::OfferOptions => {
-                actors.push(act!(text:
-                    font(machine_font_key(visual_policy.machine_font, FontRole::Header)):
-                    settext(Arc::clone(&state.labels.options_prompt)):
-                    align(0.5, 0.5):
-                    xy(screen_center_x(), screen_center_y()):
-                    zoom(0.75):
-                    diffuse(1.0, 1.0, 1.0, 1.0):
-                    z(1401)
-                ));
-            }
-            StageLaunchPrompt::EnteringOptions => {
-                actors.push(act!(text:
-                    font(machine_font_key(visual_policy.machine_font, FontRole::Header)):
-                    settext(Arc::clone(&state.labels.options_prompt)):
-                    align(0.5, 0.5):
-                    xy(screen_center_x(), screen_center_y()):
-                    zoom(0.75):
-                    diffuse(1.0, 1.0, 1.0, 1.0):
-                    z(1401):
-                    linear(ENTERING_OPTIONS_FADE_OUT_SECONDS): alpha(0.0)
-                ));
-                actors.push(act!(text:
-                    font(machine_font_key(visual_policy.machine_font, FontRole::Header)):
-                    settext(Arc::clone(&state.labels.entering_options)):
-                    align(0.5, 0.5):
-                    xy(screen_center_x(), screen_center_y()):
-                    zoom(0.75):
-                    diffuse(1.0, 1.0, 1.0, 0.0):
-                    z(1401):
-                    sleep(ENTERING_OPTIONS_FADE_OUT_SECONDS + ENTERING_OPTIONS_HIBERNATE_SECONDS):
-                    linear(ENTERING_OPTIONS_FADE_IN_SECONDS): alpha(1.0):
-                    sleep(ENTERING_OPTIONS_HOLD_SECONDS)
-                ));
-            }
-            StageLaunchPrompt::Hidden => {}
-        }
-    }
-
-    push_exit_prompt(actors, state, visual_policy);
 }
 
 /// The existing confirmation remains available over alternate course layouts.
