@@ -181,12 +181,21 @@ mod backend {
                 width: 2,
                 height: 2,
             };
-            rasterize_triangle_tex_color(
-                &black_box(vertices[0]),
-                &black_box(vertices[1]),
-                &black_box(vertices[2]),
-                black_box(BlendMode::NoEffect),
+            let setup = triangle_setup(
+                vertices.map(|vertex| vertex.x),
+                vertices.map(|vertex| vertex.y),
+                size,
+                size,
+            )
+            .expect("the triangle has an area");
+            rasterize_prepared_tmesh(
+                &black_box([PreparedTriangle {
+                    object: 0,
+                    vertices,
+                    setup,
+                }]),
                 false,
+                black_box(BlendMode::NoEffect),
                 black_box(texels),
                 SamplerDesc {
                     filter: SamplerFilter::Nearest,
@@ -194,11 +203,10 @@ mod backend {
                     mipmaps: false,
                 },
                 true,
-                size,
-                size,
                 0,
                 size,
                 writer,
+                size,
                 &mut DepthRows {
                     pixels: depth,
                     unorm16: false,

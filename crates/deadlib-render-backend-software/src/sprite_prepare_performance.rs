@@ -327,7 +327,9 @@ fn packed_sprite_raster_preserves_pixel_order_and_color_bits() {
             53,
             bounds,
             blend,
-            &mut |index, color, _| scalar.push((index, color.map(f32::to_bits))),
+            &mut |index: usize, color: [f32; 4], _: BlendMode| {
+                scalar.push((index, color.map(f32::to_bits)));
+            },
         );
         // SAFETY: the test verified FMA support above.
         unsafe {
@@ -342,7 +344,9 @@ fn packed_sprite_raster_preserves_pixel_order_and_color_bits() {
                 53,
                 bounds,
                 blend,
-                &mut |index, color, _| packed.push((index, color.map(f32::to_bits))),
+                &mut |index: usize, color: [f32; 4], _: BlendMode| {
+                    packed.push((index, color.map(f32::to_bits)));
+                },
             );
         }
         assert!(!scalar.is_empty());

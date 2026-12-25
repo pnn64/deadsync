@@ -14,6 +14,8 @@ use deadlib_window::{dpi::PhysicalSize, window::Window};
 
 mod texture_upload;
 mod surface;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod wide;
 mod worker_pool;
 use worker_pool::WorkerPool;
 use texture_upload::{texture_is_opaque, update_yuv420_image, yuv420_to_rgba};
@@ -1288,7 +1290,7 @@ fn draw_rows(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     fixed_vertices: u32,
 
     depth: &mut [f32],
@@ -1303,24 +1305,36 @@ fn draw_rows(
         mode: deadlib_render_core::DepthMode::TestWrite,
     };
     if let Some(items) = stripe_items {
-        for &item in items {
-            let (object, triangle) = if item.is_whole() {
+        let mut next = 0;
+        while let Some(&item) = items.get(next) {
+            next += 1;
+            let (object, triangles) = if item.is_whole() {
                 (item.index(), None)
             } else if item.is_tmesh() {
-                let triangle = item.index();
-                (tmesh_triangles[triangle].object as usize, Some(triangle))
+                // Triangles that follow each other are drawn together.
+                let start = item.index();
+                let object = tmesh_triangles[start].object;
+                let mut end = start + 1;
+                while items.get(next) == Some(&StripeItem::tmesh(end as u32))
+                    && tmesh_triangles[end].object == object
+                {
+                    next += 1;
+                    end += 1;
+                }
+                (object as usize, Some(start..end))
             } else {
                 let triangle = item.index();
-                (mesh_triangles[triangle].object as usize, Some(triangle))
+                let object = mesh_triangles[triangle].object as usize;
+                (object, Some(triangle..triangle + 1))
             };
             let prepared = &prepared_objects[object];
             if !apply_depth_reset(prepared, depth.pixels, &mut depth_reset) {
                 continue;
             }
-            if let Some(triangle) = triangle {
-                draw_prepared_triangle(
+            if let Some(triangles) = triangles {
+                draw_prepared_triangles(
                     prepared,
-                    triangle as u32,
+                    triangles,
                     mesh_triangles,
                     tmesh_triangles,
                     textures,
@@ -1418,7 +1432,7 @@ fn draw_prepared<'a>(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 
     depth: &mut DepthRows<'_>,
 ) -> u32 {
@@ -1626,16 +1640,16 @@ fn draw_prepared<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_prepared_triangle<'a>(
+fn draw_prepared_triangles<'a>(
     prepared: &PreparedObject,
-    triangle: u32,
+    triangles: std::ops::Range<usize>,
     mesh_triangles: &[PreparedTriangle<ScreenVertexColor>],
     tmesh_triangles: &[PreparedTriangle<ScreenVertexTexColor>],
     textures: &'a (impl TextureLookup + Sync),
     texture_cache: &mut Option<(TextureHandle, Option<&'a Texture>)>,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     width: usize,
 
     depth: &mut DepthRows<'_>,
@@ -1667,10 +1681,8 @@ fn draw_prepared_triangle<'a>(
     };
     match prepared {
         PreparedObject::Mesh { blend, .. } => {
-            let triangle = &mesh_triangles[triangle as usize];
-            rasterize_triangle_color_prepared(
-                &triangle.vertices,
-                triangle.setup,
+            rasterize_prepared_mesh(
+                &mesh_triangles[triangles],
                 *blend,
                 stripe_y_start,
                 stripe_y_end,
@@ -1691,12 +1703,10 @@ fn draw_prepared_triangle<'a>(
             let Some(tex) = resolve_texture(textures, texture_cache, *texture_handle) else {
                 return;
             };
-            let triangle = &tmesh_triangles[triangle as usize];
-            rasterize_triangle_tex_color_prepared(
-                &triangle.vertices,
-                triangle.setup,
-                *blend,
+            rasterize_prepared_tmesh(
+                &tmesh_triangles[triangles],
                 *texture_mask,
+                *blend,
                 tex.texels(),
                 texture_sampler_desc(tex.sampler, *texture_handle, true, *sampler),
                 tex.opaque,
@@ -1783,6 +1793,18 @@ struct ScreenVertexTexColor {
     color: [f32; 4],
 }
 
+impl ScreenVertexTexColor {
+    const NONE: Self = Self {
+        inv_w: 1.0,
+        z: 0.0,
+        x: 0.0,
+        y: 0.0,
+        u: 0.0,
+        v: 0.0,
+        color: [0.0; 4],
+    };
+}
+
 #[derive(Clone, Copy)]
 struct ClipVertexTexColor {
     clip: Vector4,
@@ -1818,7 +1840,7 @@ impl ScreenRows {
     fn from_bounds(min_y: f32, max_y: f32, height: usize) -> Self {
         debug_assert!(height > 0);
         let start = min_y as u32;
-        let max = max_y.ceil().min((height - 1) as f32) as u32;
+        let max = ceil_within(max_y, height - 1).max(0) as u32;
         if start > max {
             Self { start: 0, end: 0 }
         } else {
@@ -1833,6 +1855,14 @@ impl ScreenRows {
     const fn overlaps(self, start: usize, end: usize) -> bool {
         self.start < end as u32 && self.end > start as u32
     }
+}
+
+/// `value.ceil().min(last as f32) as i32`, which is a call without SSE4.1.
+#[inline(always)]
+const fn ceil_within(value: f32, last: usize) -> i32 {
+    let value = value.min(last as f32);
+    let whole = value as i32;
+    whole + ((whole as f32) < value) as i32
 }
 
 #[inline(always)]
@@ -2335,15 +2365,7 @@ fn project_tmesh_polygon_impl(
 
     let (clipped, len) = clip_tmesh_near(triangle);
     let polygon = &clipped[..len];
-    let mut projected = [ScreenVertexTexColor {
-        inv_w: 1.0,
-        z: 0.0,
-        x: 0.0,
-        y: 0.0,
-        u: 0.0,
-        v: 0.0,
-        color: [0.0; 4],
-    }; 4];
+    let mut projected = [ScreenVertexTexColor::NONE; 4];
     for (i, vertex) in polygon.iter().copied().enumerate() {
         if vertex.clip.w == 0.0 {
             return None;
@@ -2460,9 +2482,27 @@ fn rasterize_prepared_sprite(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     if width == 0 || height == 0 || stripe_y_start >= stripe_y_end {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if inv_denom[0].is_none_or(|denom| wide::worth_for_sprite(vertices, denom, image))
+        && let Some(words) = buffer.words()
+        && wide::sprite(
+            words,
+            [width, height],
+            [stripe_y_start, stripe_y_end],
+            vertices,
+            inv_denom,
+            tint,
+            [texture_mask, opaque],
+            blend,
+            image,
+            sampler,
+        )
+    {
         return;
     }
 
@@ -2511,7 +2551,7 @@ fn rasterize_prepared_mesh(
     blend: BlendMode,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     width: usize,
 ) {
     for triangle in triangles {
@@ -2537,26 +2577,56 @@ fn rasterize_prepared_tmesh(
     opaque: bool,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     width: usize,
 
     depth: &mut DepthRows<'_>,
 ) {
-    for triangle in triangles {
-        rasterize_triangle_tex_color_prepared(
-            &triangle.vertices,
-            triangle.setup,
+    match (texture_mask, opaque) {
+        (false, false) => rasterize_tmesh_mode::<false, false>(
+            triangles,
             blend,
-            texture_mask,
             image,
             sampler,
-            opaque,
             stripe_y_start,
             stripe_y_end,
             buffer,
             width,
             depth,
-        );
+        ),
+        (false, true) => rasterize_tmesh_mode::<false, true>(
+            triangles,
+            blend,
+            image,
+            sampler,
+            stripe_y_start,
+            stripe_y_end,
+            buffer,
+            width,
+            depth,
+        ),
+        (true, false) => rasterize_tmesh_mode::<true, false>(
+            triangles,
+            blend,
+            image,
+            sampler,
+            stripe_y_start,
+            stripe_y_end,
+            buffer,
+            width,
+            depth,
+        ),
+        (true, true) => rasterize_tmesh_mode::<true, true>(
+            triangles,
+            blend,
+            image,
+            sampler,
+            stripe_y_start,
+            stripe_y_end,
+            buffer,
+            width,
+            depth,
+        ),
     }
 }
 
@@ -2568,7 +2638,7 @@ fn rasterize_mesh_triangles(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) -> u32 {
     if vertices.len() < 3 || width == 0 || height == 0 || stripe_y_start >= stripe_y_end {
         return 0;
@@ -2635,7 +2705,7 @@ fn rasterize_environment(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     depth: &mut DepthRows<'_>,
 ) -> u32 {
     let texture_uvs = deadlib_render_core::textured_mesh_uv_mapper(instance);
@@ -2764,7 +2834,7 @@ unsafe fn rasterize_environment_triangle_fma(
     additive: Option<&Texture>,
     width: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     depth: &mut DepthRows<'_>,
 ) {
     rasterize_environment_triangle_impl::<true>(
@@ -2798,7 +2868,7 @@ fn rasterize_environment_triangle_impl<const PACKED: bool>(
     additive: Option<&Texture>,
     width: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     depth: &mut DepthRows<'_>,
 ) {
     let (min_x, max_x, min_y, max_y, start) = bounds;
@@ -2874,7 +2944,7 @@ fn rasterize_environment_triangle_impl<const PACKED: bool>(
             if !depth.test(index, z) {
                 continue;
             }
-            buffer(index, color, blend);
+            buffer.write(index, color, blend);
         }
     }
 }
@@ -2895,7 +2965,7 @@ fn rasterize_textured_mesh_triangles(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     cull_mode: f32,
 
     depth: &mut DepthRows<'_>,
@@ -2904,7 +2974,35 @@ fn rasterize_textured_mesh_triangles(
         return 0;
     }
 
+    let mut draw = |triangles: &[PreparedTriangle<ScreenVertexTexColor>]| {
+        rasterize_prepared_tmesh(
+            triangles,
+            texture_mask,
+            blend,
+            image,
+            sampler,
+            opaque,
+            stripe_y_start,
+            stripe_y_end,
+            buffer,
+            width,
+            depth,
+        );
+    };
     let mut verts_drawn = 0u32;
+    // Triangles are drawn together, which also shows which ones form a quad.
+    let mut batch = [PreparedTriangle {
+        object: 0,
+        vertices: [ScreenVertexTexColor::NONE; 3],
+        setup: RasterSetup {
+            min_x: 0,
+            max_x: 0,
+            min_y: 0,
+            max_y: 0,
+            inv_denom: 0.0,
+        },
+    }; 8];
+    let mut count = 0;
     for chunk in vertices.as_chunks::<3>().0 {
         let Some((polygon, polygon_len)) = project_tmesh_polygon(
             mvp,
@@ -2921,23 +3019,29 @@ fn rasterize_textured_mesh_triangles(
         };
         verts_drawn = verts_drawn.saturating_add(3);
         for index in 1..polygon_len.saturating_sub(1) {
-            rasterize_triangle_tex_color(
-                &polygon[0],
-                &polygon[index],
-                &polygon[index + 1],
-                blend,
-                texture_mask,
-                image,
-                sampler,
-                opaque,
+            let [a, b, c] = [&polygon[0], &polygon[index], &polygon[index + 1]];
+            let Some(setup) = triangle_setup_in_rows(
+                [a.x, b.x, c.x],
+                [a.y, b.y, c.y],
                 width,
                 height,
                 stripe_y_start,
                 stripe_y_end,
-                buffer,
-                depth,
-            );
+            ) else {
+                continue;
+            };
+            let triangle = &mut batch[count];
+            triangle.vertices = [*a, *b, *c];
+            triangle.setup = setup;
+            count += 1;
+            if count == batch.len() {
+                draw(&batch);
+                count = 0;
+            }
         }
+    }
+    if count > 0 {
+        draw(&batch[..count]);
     }
 
     verts_drawn
@@ -2959,7 +3063,7 @@ fn rasterize_triangle_with_inv(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     match (texture_mask, opaque) {
         (false, false) => rasterize_triangle_mode::<false, false>(
@@ -3040,7 +3144,7 @@ fn rasterize_triangle_mode<const MASK: bool, const OPAQUE: bool>(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     match sampler.filter {
         SamplerFilter::Nearest => rasterize_triangle_impl::<false, MASK, OPAQUE>(
@@ -3076,152 +3180,24 @@ fn rasterize_triangle_mode<const MASK: bool, const OPAQUE: bool>(
     }
 }
 
-#[inline(always)]
-fn rasterize_triangle_tex_color(
-    v0: &ScreenVertexTexColor,
-    v1: &ScreenVertexTexColor,
-    v2: &ScreenVertexTexColor,
-    blend: BlendMode,
-    texture_mask: bool,
-    image: Texels<'_>,
-    sampler: SamplerDesc,
-    opaque: bool,
-    width: usize,
-    height: usize,
-    stripe_y_start: usize,
-    stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
-
-    depth: &mut DepthRows<'_>,
-) {
-    let Some(setup) = triangle_setup_in_rows(
-        [v0.x, v1.x, v2.x],
-        [v0.y, v1.y, v2.y],
-        width,
-        height,
-        stripe_y_start,
-        stripe_y_end,
-    ) else {
-        return;
-    };
-    rasterize_triangle_tex_color_prepared(
-        &[*v0, *v1, *v2],
-        setup,
-        blend,
-        texture_mask,
-        image,
-        sampler,
-        opaque,
-        stripe_y_start,
-        stripe_y_end,
-        buffer,
-        width,
-        depth,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn rasterize_triangle_tex_color_prepared(
-    vertices: &[ScreenVertexTexColor; 3],
-    setup: RasterSetup,
-    blend: BlendMode,
-    texture_mask: bool,
-    image: Texels<'_>,
-    sampler: SamplerDesc,
-    opaque: bool,
-    stripe_y_start: usize,
-    stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
-    width: usize,
-
-    depth: &mut DepthRows<'_>,
-) {
-    let [v0, v1, v2] = vertices;
-    match (texture_mask, opaque) {
-        (false, false) => rasterize_triangle_tex_color_mode::<false, false>(
-            v0,
-            v1,
-            v2,
-            setup,
-            blend,
-            image,
-            sampler,
-            stripe_y_start,
-            stripe_y_end,
-            buffer,
-            width,
-            depth,
-        ),
-        (false, true) => rasterize_triangle_tex_color_mode::<false, true>(
-            v0,
-            v1,
-            v2,
-            setup,
-            blend,
-            image,
-            sampler,
-            stripe_y_start,
-            stripe_y_end,
-            buffer,
-            width,
-            depth,
-        ),
-        (true, false) => rasterize_triangle_tex_color_mode::<true, false>(
-            v0,
-            v1,
-            v2,
-            setup,
-            blend,
-            image,
-            sampler,
-            stripe_y_start,
-            stripe_y_end,
-            buffer,
-            width,
-            depth,
-        ),
-        (true, true) => rasterize_triangle_tex_color_mode::<true, true>(
-            v0,
-            v1,
-            v2,
-            setup,
-            blend,
-            image,
-            sampler,
-            stripe_y_start,
-            stripe_y_end,
-            buffer,
-            width,
-            depth,
-        ),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn rasterize_triangle_tex_color_mode<const MASK: bool, const OPAQUE: bool>(
-    v0: &ScreenVertexTexColor,
-    v1: &ScreenVertexTexColor,
-    v2: &ScreenVertexTexColor,
-    setup: RasterSetup,
+fn rasterize_tmesh_mode<const MASK: bool, const OPAQUE: bool>(
+    triangles: &[PreparedTriangle<ScreenVertexTexColor>],
     blend: BlendMode,
     image: Texels<'_>,
     sampler: SamplerDesc,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     width: usize,
 
     depth: &mut DepthRows<'_>,
 ) {
     match sampler.filter {
         SamplerFilter::Nearest => {
-            rasterize_triangle_tex_color_impl::<false, MASK, OPAQUE>(
-                v0,
-                v1,
-                v2,
-                setup,
+            rasterize_tmesh_impl::<false, MASK, OPAQUE>(
+                triangles,
                 image,
                 sampler,
                 width,
@@ -3233,11 +3209,8 @@ fn rasterize_triangle_tex_color_mode<const MASK: bool, const OPAQUE: bool>(
             );
         }
         SamplerFilter::Linear => {
-            rasterize_triangle_tex_color_impl::<true, MASK, OPAQUE>(
-                v0,
-                v1,
-                v2,
-                setup,
+            rasterize_tmesh_impl::<true, MASK, OPAQUE>(
+                triangles,
                 image,
                 sampler,
                 width,
@@ -3261,7 +3234,7 @@ fn rasterize_triangle_color(
     height: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     let Some(setup) = triangle_setup_in_rows(
         [v0.x, v1.x, v2.x],
@@ -3291,19 +3264,26 @@ fn rasterize_triangle_color_prepared(
     blend: BlendMode,
     stripe_y_start: usize,
     stripe_y_end: usize,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     width: usize,
 ) {
     let Some(bounds) = setup.stripe_bounds(stripe_y_start, stripe_y_end) else {
         return;
     };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if wide::worth(bounds, wide::MIN_COLORED)
+        && let Some(words) = buffer.words()
+        && wide::colored(words, width, bounds, vertices, setup.inv_denom, blend)
+    {
+        return;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     // Float16 attachments preserve NaN signs. Keep nonfinite color arithmetic
     // on the portable path so selecting FMA cannot change those stored bits.
     if std::arch::is_x86_feature_detected!("fma")
         && vertices
             .iter()
-            .all(|vertex| vertex.color.into_iter().all(f32::is_finite))
+            .fold(true, |fits, v| fits & all_within(v.color, f32::MAX))
     {
         // SAFETY: runtime detection checks CPU and OS support for FMA.
         unsafe {
@@ -3321,7 +3301,7 @@ unsafe fn rasterize_triangle_color_fma(
     inv_denom: f32,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
     width: usize,
 ) {
     rasterize_triangle_color_impl(vertices, inv_denom, bounds, width, blend, buffer);
@@ -3608,10 +3588,36 @@ fn blend_color(dst: [f32; 4], src: [f32; 4], mode: BlendMode) -> [f32; 4] {
     color
 }
 
-fn byte_writer(buffer: &mut [u32]) -> impl FnMut(usize, [f32; 4], BlendMode) + '_ {
+/// Where the raster loops put their pixels.
+trait Attachment {
+    fn write(&mut self, index: usize, color: [f32; 4], mode: BlendMode);
+
+    /// The pixels of a byte attachment, for loops that blend several at once.
+    #[inline(always)]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn words(&mut self) -> Option<&mut [u32]> {
+        None
+    }
+}
+
+impl<F: FnMut(usize, [f32; 4], BlendMode)> Attachment for F {
+    #[inline(always)]
+    fn write(&mut self, index: usize, color: [f32; 4], mode: BlendMode) {
+        self(index, color, mode);
+    }
+}
+
+struct ByteWriter<'a>(&'a mut [u32]);
+
+const fn byte_writer(buffer: &mut [u32]) -> ByteWriter<'_> {
+    ByteWriter(buffer)
+}
+
+impl Attachment for ByteWriter<'_> {
     // Keep blending and quantization inside the caller's CPU-feature context.
     #[inline(always)]
-    move |index, color, mode| {
+    fn write(&mut self, index: usize, color: [f32; 4], mode: BlendMode) {
+        let buffer = &mut *self.0;
         if mode == BlendMode::Alpha && color[3] >= 1.0 {
             buffer[index] = pack_rgba([color[0], color[1], color[2], 1.0]);
             return;
@@ -3630,6 +3636,12 @@ fn byte_writer(buffer: &mut [u32]) -> impl FnMut(usize, [f32; 4], BlendMode) + '
         ];
         // Normalized attachments clamp fragment inputs before blending.
         buffer[index] = pack_rgba(blend_color(dst, color.map(clamp01), mode));
+    }
+
+    #[inline(always)]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn words(&mut self) -> Option<&mut [u32]> {
+        Some(self.0)
     }
 }
 
@@ -3656,16 +3668,14 @@ fn raster_bounds(
     stripe_y_start: usize,
     stripe_y_end: usize,
 ) -> Option<(i32, i32, i32, i32, i32)> {
-    let clip_x = (width - 1) as f32;
-    let clip_y = (height - 1) as f32;
     // A ceiling at or below -1 cannot reach either nonnegative raster axis.
     if (max_x <= -1.0) | (max_y <= -1.0) {
         return None;
     }
     let min_x = min_x.max(0.0) as i32;
-    let max_x = max_x.ceil().min(clip_x) as i32;
+    let max_x = ceil_within(max_x, width - 1);
     let mut min_y = min_y.max(0.0) as i32;
-    let mut max_y = max_y.ceil().min(clip_y) as i32;
+    let mut max_y = ceil_within(max_y, height - 1);
     if min_x > max_x || min_y > max_y {
         return None;
     }
@@ -3761,7 +3771,7 @@ fn rasterize_triangle_impl<const LINEAR: bool, const MASK: bool, const OPAQUE: b
     stripe_y_start: usize,
     stripe_y_end: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     let Some(bounds) = raster_bounds(
         v0.x.min(v1.x).min(v2.x),
@@ -3781,10 +3791,8 @@ fn rasterize_triangle_impl<const LINEAR: bool, const MASK: bool, const OPAQUE: b
     // float16 NaN encodings. This UV bound also prevents interpolation overflow.
     if image.half.is_empty()
         && std::arch::is_x86_feature_detected!("fma")
-        && tint.into_iter().all(f32::is_finite)
-        && [v0, v1, v2]
-            .into_iter()
-            .all(|v| v.u.abs() <= f32::MAX / 4.0 && v.v.abs() <= f32::MAX / 4.0)
+        && all_within(tint, f32::MAX)
+        && all_within([v0.u, v0.v, v1.u, v1.v, v2.u, v2.v], f32::MAX / 4.0)
     {
         // SAFETY: runtime detection checks CPU and OS support for FMA.
         unsafe {
@@ -3813,7 +3821,7 @@ unsafe fn rasterize_triangle_fma<const LINEAR: bool, const MASK: bool, const OPA
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     rasterize_triangle_pixels_impl::<LINEAR, MASK, OPAQUE, true>(
         v0, v1, v2, inv_denom, tint, image, sampler, width, bounds, blend, buffer,
@@ -3838,7 +3846,7 @@ fn rasterize_triangle_pixels_impl<
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     let (min_x, max_x, min_y, max_y, stripe_start) = bounds;
     let tex_w = image.width.max(1);
@@ -3883,7 +3891,7 @@ fn rasterize_triangle_pixels_impl<
                         if let Some(color) = shade_sprite_pixel::<LINEAR, MASK, OPAQUE>(
                             tex_data, tex_w, tex_h, sampler, u[lane], v[lane], tint, blend,
                         ) {
-                            buffer(row + x as usize + lane, color, blend);
+                            buffer.write(row + x as usize + lane, color, blend);
                         }
                         inside &= inside - 1;
                     }
@@ -3905,7 +3913,7 @@ fn rasterize_triangle_pixels_impl<
             if let Some(color) = shade_sprite_pixel::<LINEAR, MASK, OPAQUE>(
                 tex_data, tex_w, tex_h, sampler, u, v, tint, blend,
             ) {
-                buffer(row + x as usize, color, blend);
+                buffer.write(row + x as usize, color, blend);
             }
         }
     }
@@ -3952,47 +3960,68 @@ fn shade_sprite_pixel<const LINEAR: bool, const MASK: bool, const OPAQUE: bool>(
 }
 
 #[inline(always)]
-fn rasterize_triangle_tex_color_impl<const LINEAR: bool, const MASK: bool, const OPAQUE: bool>(
-    v0: &ScreenVertexTexColor,
-    v1: &ScreenVertexTexColor,
-    v2: &ScreenVertexTexColor,
-    setup: RasterSetup,
+fn rasterize_tmesh_impl<const LINEAR: bool, const MASK: bool, const OPAQUE: bool>(
+    triangles: &[PreparedTriangle<ScreenVertexTexColor>],
     image: Texels<'_>,
     sampler: SamplerDesc,
     width: usize,
     stripe_y_start: usize,
     stripe_y_end: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 
     depth: &mut DepthRows<'_>,
 ) {
-    let Some(bounds) = setup.stripe_bounds(stripe_y_start, stripe_y_end) else {
-        return;
-    };
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    // Bound interpolated inputs to avoid overflow and NaN-sensitive FMA.
-    // Half textures and exceptional shading keep the portable pixel loop.
-    if image.half.is_empty()
-        && std::arch::is_x86_feature_detected!("fma")
-        && [v0, v1, v2].into_iter().all(|v| {
-            v.color
-                .into_iter()
-                .chain([v.u, v.v, v.z])
-                .all(|value| value.abs() <= f32::MAX / 4.0)
-        })
-    {
-        // SAFETY: runtime detection checks CPU and OS support for FMA.
-        unsafe {
-            rasterize_triangle_tex_color_fma::<LINEAR, MASK, OPAQUE>(
-                v0, v1, v2, setup, image, sampler, width, bounds, blend, buffer, depth,
+    let mut left = triangles;
+    while let [triangle, rest @ ..] = left {
+        let setup = triangle.setup;
+        let Some(bounds) = setup.stripe_bounds(stripe_y_start, stripe_y_end) else {
+            left = rest;
+            continue;
+        };
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if wide::worth(bounds, wide::MIN_TEXTURED)
+            && let Some(words) = buffer.words()
+        {
+            let drawn = wide::textured::<LINEAR, MASK, OPAQUE>(
+                words,
+                width,
+                [stripe_y_start, stripe_y_end],
+                left,
+                image,
+                sampler.wrap,
+                blend,
+                depth,
             );
+            if drawn > 0 {
+                left = &left[drawn..];
+                continue;
+            }
         }
-        return;
+        left = rest;
+        let [v0, v1, v2] = &triangle.vertices;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        // Bound interpolated inputs to avoid overflow and NaN-sensitive FMA.
+        // Half textures and exceptional shading keep the portable pixel loop.
+        if image.half.is_empty()
+            && std::arch::is_x86_feature_detected!("fma")
+            && [v0, v1, v2].into_iter().fold(true, |fits, v| {
+                let [r, g, b, a] = v.color;
+                fits & all_within([r, g, b, a, v.u, v.v, v.z], f32::MAX / 4.0)
+            })
+        {
+            // SAFETY: runtime detection checks CPU and OS support for FMA.
+            unsafe {
+                rasterize_triangle_tex_color_fma::<LINEAR, MASK, OPAQUE>(
+                    v0, v1, v2, setup, image, sampler, width, bounds, blend, buffer, depth,
+                );
+            }
+            continue;
+        }
+        rasterize_triangle_tex_color_pixels_impl::<LINEAR, MASK, OPAQUE>(
+            v0, v1, v2, setup, image, sampler, width, bounds, blend, buffer, depth,
+        );
     }
-    rasterize_triangle_tex_color_pixels_impl::<LINEAR, MASK, OPAQUE>(
-        v0, v1, v2, setup, image, sampler, width, bounds, blend, buffer, depth,
-    );
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -4012,7 +4041,7 @@ unsafe fn rasterize_triangle_tex_color_fma<
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 
     depth: &mut DepthRows<'_>,
 ) {
@@ -4037,7 +4066,7 @@ fn rasterize_triangle_tex_color_pixels_impl<
     width: usize,
     bounds: (i32, i32, i32, i32, i32),
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 
     depth: &mut DepthRows<'_>,
 ) {
@@ -4110,7 +4139,7 @@ fn rasterize_triangle_tex_color_pixels_impl<
             let sr = if MASK { cr } else { sampled[0] * cr };
             let sg = if MASK { cg } else { sampled[1] * cg };
             let sb = if MASK { cb } else { sampled[2] * cb };
-            buffer(dst_idx, [sr, sg, sb, sa], blend);
+            buffer.write(dst_idx, [sr, sg, sb, sa], blend);
         }
     }
 }
@@ -4122,7 +4151,7 @@ fn rasterize_triangle_color_impl(
     bounds: (i32, i32, i32, i32, i32),
     width: usize,
     blend: BlendMode,
-    buffer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    buffer: &mut impl Attachment,
 ) {
     let [v0, v1, v2] = vertices;
     let (min_x, max_x, min_y, max_y, stripe_start) = bounds;
@@ -4153,7 +4182,7 @@ fn rasterize_triangle_color_impl(
             }
 
             let dst_idx = row * width + x as usize;
-            buffer(dst_idx, [sr, sg, sb, sa], blend);
+            buffer.write(dst_idx, [sr, sg, sb, sa], blend);
         }
     }
 }
@@ -4164,13 +4193,20 @@ fn owns_edge(x0: f32, y0: f32, x1: f32, y1: f32, inv: f32) -> bool {
     dy > 0.0 || (dy == 0.0 && dx < 0.0)
 }
 
-fn covered(weights: [f32; 3], edges: [bool; 3]) -> bool {
-    weights
+/// Whether no value is beyond `limit` or NaN. Compares without branches, as
+/// this precedes every triangle, however small.
+#[inline(always)]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn all_within<const N: usize>(values: [f32; N], limit: f32) -> bool {
+    values
         .into_iter()
-        .zip(edges)
-        .fold(true, |inside, (w, edge)| {
-            inside & ((w > 0.0) | ((w == 0.0) & edge))
-        })
+        .fold(true, |fits, value| fits & (value.abs() <= limit))
+}
+
+#[inline(always)]
+fn covered([a, b, c]: [f32; 3], edges: [bool; 3]) -> bool {
+    let inside = |w: f32, edge: bool| (w > 0.0) | ((w == 0.0) & edge);
+    inside(a, edges[0]) & inside(b, edges[1]) & inside(c, edges[2])
 }
 
 #[inline(always)]
@@ -5141,6 +5177,22 @@ mod tests {
     }
 
     #[test]
+    fn ceil_within_matches_the_library() {
+        let near = |value: f32| [value.next_down(), value, value.next_up()];
+        let some = [-3e9, -2.5, -1.0, -0.4, 0.0, 0.3, 1.0, 7.5, 1919.0, 1e7, 3e9];
+        let values = some
+            .into_iter()
+            .flat_map(near)
+            .chain((0..=u32::MAX).step_by(65_521).map(f32::from_bits));
+        for value in values {
+            for last in [0, 1, 7, 1919, (1 << 24) + 1] {
+                let expected = value.ceil().min(last as f32) as i32;
+                assert_eq!(ceil_within(value, last), expected, "{value} {last}");
+            }
+        }
+    }
+
+    #[test]
     fn half_values_and_rounding() {
         for bits in 0u16..=u16::MAX {
             if bits & 0x7c00 == 0x7c00 && bits & 0x03ff != 0 {
@@ -5228,12 +5280,9 @@ mod tests {
                 for alpha in modes {
                     // Each pass blends over the retained previous pass.
                     for index in 0..expected.len() {
-                        byte_writer(&mut target.pixels)(
-                            index,
-                            [0.2, 0.4, 0.7, 0.3],
-                            BlendMode::Alpha,
-                        );
-                        byte_writer(&mut expected)(index, [0.2, 0.4, 0.7, 0.3], BlendMode::Alpha);
+                        let color = [0.2, 0.4, 0.7, 0.3];
+                        byte_writer(&mut target.pixels).write(index, color, BlendMode::Alpha);
+                        byte_writer(&mut expected).write(index, color, BlendMode::Alpha);
                     }
                     if !alpha {
                         for pixel in &mut expected {
@@ -5540,12 +5589,16 @@ mod tests {
                 color: [1.0; 4],
             };
             let vertices = [vertex(0.0, 0.0), vertex(16.0, 0.0), vertex(0.0, 16.0)];
-            rasterize_triangle_tex_color(
-                &vertices[0],
-                &vertices[1],
-                &vertices[2],
-                BlendMode::Alpha,
+            let setup = triangle_setup(vertices.map(|v| v.x), vertices.map(|v| v.y), 16, 16)
+                .expect("the triangle has an area");
+            rasterize_prepared_tmesh(
+                &[PreparedTriangle {
+                    object: 0,
+                    vertices,
+                    setup,
+                }],
                 false,
+                BlendMode::Alpha,
                 image.into(),
                 SamplerDesc {
                     filter: SamplerFilter::Nearest,
@@ -5553,11 +5606,10 @@ mod tests {
                     mipmaps: false,
                 },
                 false,
-                16,
-                16,
                 0,
                 16,
                 &mut byte_writer(pixels),
+                16,
                 &mut DepthRows {
                     pixels: depth,
                     unorm16: unorm,
@@ -7037,6 +7089,9 @@ mod environment_raster_performance;
 
 #[cfg(test)]
 mod sprite_prepare_performance;
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+mod wide_tests;
 
 #[cfg(test)]
 mod worker_pool_performance;

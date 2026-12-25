@@ -134,7 +134,7 @@ fn fixture(c: &Case) -> Fixture {
 fn draw<const OLD: bool>(
     c: &Case,
     f: &Fixture,
-    writer: &mut impl FnMut(usize, [f32; 4], BlendMode),
+    writer: &mut impl Attachment,
     depth: &mut DepthRows<'_>,
 ) -> u32 {
     let sampler = SamplerDesc {
@@ -164,6 +164,9 @@ fn draw<const OLD: bool>(
             depth,
         );
     }
+    let mut write = |index: usize, color: [f32; 4], blend: BlendMode| {
+        writer.write(index, color, blend);
+    };
     let raster = if OLD {
         original::rasterize_environment
     } else {
@@ -185,7 +188,7 @@ fn draw<const OLD: bool>(
         c.size,
         c.start,
         c.end,
-        writer,
+        &mut write,
         depth,
     )
 }
