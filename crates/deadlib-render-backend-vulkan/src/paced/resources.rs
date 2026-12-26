@@ -158,6 +158,23 @@ impl Image {
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
     ) -> Result<Self> {
+        Self::with_samples(
+            ctx,
+            extent,
+            format,
+            usage,
+            aspect,
+            vk::SampleCountFlags::TYPE_1,
+        )
+    }
+    pub(super) fn with_samples(
+        ctx: Arc<Context>,
+        extent: vk::Extent2D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+        samples: vk::SampleCountFlags,
+    ) -> Result<Self> {
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(aspect)
             .level_count(1)
@@ -182,7 +199,7 @@ impl Image {
                     })
                     .mip_levels(1)
                     .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),

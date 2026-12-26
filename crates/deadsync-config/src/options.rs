@@ -16,6 +16,7 @@ use crate::defaults::{
     DEFAULT_ENABLE_BOOGIESTATS, DEFAULT_ENABLE_GROOVESTATS, DEFAULT_FASTLOAD, DEFAULT_GFX_DEBUG,
     DEFAULT_GLOBAL_OFFSET_SECONDS, DEFAULT_HIDE_INACTIVE_SERIES, DEFAULT_HIDE_MOUSE_CURSOR,
     DEFAULT_HIGH_DPI, DEFAULT_LIGHTS_SIMPLIFY_BASS, DEFAULT_LOG_TO_FILE, DEFAULT_MINE_HIT_SOUND,
+    DEFAULT_MSAA_SAMPLES,
     DEFAULT_ONLY_DEDICATED_MENU_BUTTONS, DEFAULT_PAD_STICK_SECONDS,
     DEFAULT_SELECT_MUSIC_CHART_INFO_EFFECTIVE_BPM,
     DEFAULT_SELECT_MUSIC_CHART_INFO_MATRIX_RATING, DEFAULT_SELECT_MUSIC_CHART_INFO_PEAK_NPS,
@@ -343,6 +344,8 @@ pub struct SystemOptions {
     pub banner_cache: bool,
     pub cdtitle_cache: bool,
     pub high_dpi: bool,
+    /// Vulkan samples per pixel: 1 (off), 2, 4 or 8.
+    pub msaa_samples: u8,
     pub hide_mouse_cursor: bool,
     pub allow_shutdown_host: bool,
     pub show_local_ip: bool,
@@ -420,6 +423,7 @@ impl Default for SystemOptions {
             banner_cache: DEFAULT_BANNER_CACHE,
             cdtitle_cache: DEFAULT_CDTITLE_CACHE,
             high_dpi: DEFAULT_HIGH_DPI,
+            msaa_samples: DEFAULT_MSAA_SAMPLES,
             hide_mouse_cursor: DEFAULT_HIDE_MOUSE_CURSOR,
             allow_shutdown_host: DEFAULT_ALLOW_SHUTDOWN_HOST,
             show_local_ip: DEFAULT_SHOW_LOCAL_IP,
@@ -835,6 +839,11 @@ pub fn load_system_options(conf: &SimpleIni, default: SystemOptions) -> SystemOp
             .get("Options", "HighDPI")
             .and_then(parse_loose_bool_str)
             .unwrap_or(default.high_dpi),
+        msaa_samples: conf
+            .get("Options", "MsaaSamples")
+            .and_then(|value| value.trim().parse::<u8>().ok())
+            .filter(|samples| matches!(samples, 1 | 2 | 4 | 8))
+            .unwrap_or(default.msaa_samples),
         hide_mouse_cursor: conf
             .get("Options", "HideMouseCursor")
             .and_then(parse_loose_bool_str)
@@ -1237,6 +1246,7 @@ pub fn push_runtime_lights_port_option_lines(content: &mut String, options: Runt
 pub fn push_system_diagnostics_option_lines(content: &mut String, options: SystemOptions) {
     push_bool(content, "GfxDebug", options.gfx_debug);
     push_bool(content, "HighDPI", options.high_dpi);
+    push_line(content, "MsaaSamples", options.msaa_samples);
     push_bool(content, "HideMouseCursor", options.hide_mouse_cursor);
     push_line(
         content,
@@ -2897,6 +2907,7 @@ mod tests {
             banner_cache: true,
             cdtitle_cache: true,
             high_dpi: false,
+            msaa_samples: 1,
             hide_mouse_cursor: true,
             allow_shutdown_host: false,
             show_local_ip: false,
@@ -3196,6 +3207,7 @@ mod tests {
             BannerCache=0
             CDTitleCache=0
             HighDPI=1
+            MsaaSamples=4
             HideMouseCursor=0
             AllowShutdown=1
             ShowLocalIpAddress=1
@@ -3259,6 +3271,7 @@ mod tests {
         assert!(!loaded.banner_cache);
         assert!(!loaded.cdtitle_cache);
         assert!(loaded.high_dpi);
+        assert_eq!(loaded.msaa_samples, 4);
         assert!(!loaded.hide_mouse_cursor);
         assert!(loaded.allow_shutdown_host);
         assert!(loaded.show_local_ip);
@@ -3353,6 +3366,7 @@ mod tests {
         options.share_rips = false;
         options.gfx_debug = true;
         options.high_dpi = true;
+        options.msaa_samples = 4;
         options.hide_mouse_cursor = false;
         options.global_offset_seconds = -0.012;
         options.language_flag = LanguageFlag::German;
@@ -3396,6 +3410,7 @@ mod tests {
                 "ShareRips=0\n",
                 "GfxDebug=1\n",
                 "HighDPI=1\n",
+                "MsaaSamples=4\n",
                 "HideMouseCursor=0\n",
                 "GlobalOffsetSeconds=-0.012\n",
                 "Language=German\n",

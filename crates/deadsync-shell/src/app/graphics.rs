@@ -275,6 +275,7 @@ impl App {
                 fallback_fullscreen_type: runtime_config.fullscreen_type,
                 hide_cursor: runtime_config.hide_mouse_cursor,
                 gfx_debug_enabled: self.gfx_debug_enabled,
+                msaa_samples: runtime_config.msaa_samples,
                 software_renderer_threads: self.software_renderer_threads,
             },
         );

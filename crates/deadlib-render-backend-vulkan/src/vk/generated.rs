@@ -333,6 +333,9 @@ values!(Result {
 });
 flags!(SampleCountFlags {
     TYPE_1 = 1,
+    TYPE_2 = 2,
+    TYPE_4 = 4,
+    TYPE_8 = 8,
 });
 handle!(Sampler, u64);
 values!(SamplerAddressMode {
@@ -2189,6 +2192,7 @@ impl<'a> SubpassDescription<'a> {
     set!(flags, flags, SubpassDescriptionFlags);
     set!(pipeline_bind_point, pipeline_bind_point, PipelineBindPoint);
     slice!(color_attachments, p_color_attachments, color_attachment_count, AttachmentReference);
+    slice!(resolve_attachments, p_resolve_attachments, color_attachment_count, AttachmentReference);
     reference!(depth_stencil_attachment, p_depth_stencil_attachment, AttachmentReference);
 }
 

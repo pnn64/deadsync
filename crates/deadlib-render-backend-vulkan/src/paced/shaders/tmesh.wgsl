@@ -26,11 +26,12 @@ struct VertexIn {
 };
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-    @location(1) color: vec4<f32>,
+    // Multisampled edges must not extrapolate varyings past the triangle.
+    @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
+    @location(1) @interpolate(perspective, centroid) color: vec4<f32>,
     @location(2) texture_mask: f32,
     @location(3) @interpolate(flat) cull_mode: f32,
-    @location(4) additive_uv: vec2<f32>,
+    @location(4) @interpolate(perspective, centroid) additive_uv: vec2<f32>,
     @location(5) @interpolate(flat) additive: f32,
 };
 

@@ -330,6 +330,16 @@ impl Context {
         Ok(Arc::new(context))
     }
 
+    /// Largest supported color and depth sample count not above `requested`.
+    /// Four samples use Vulkan's standard rotated grid wherever the device
+    /// reports `standardSampleLocations`.
+    pub(super) fn sample_count(&self, requested: u8) -> vk::SampleCountFlags {
+        let limits = &self.properties.limits;
+        supported_samples(
+            requested,
+            limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts,
+        )
+    }
     pub(super) fn device(&self) -> &Device {
         self.device.as_ref().expect("live native device")
     }
@@ -436,6 +446,37 @@ impl Drop for Context {
             self.instance.destroy_instance();
         }
     }
+}
+
+fn supported_samples(requested: u8, supported: vk::SampleCountFlags) -> vk::SampleCountFlags {
+    [
+        (8, vk::SampleCountFlags::TYPE_8),
+        (4, vk::SampleCountFlags::TYPE_4),
+        (2, vk::SampleCountFlags::TYPE_2),
+    ]
+    .into_iter()
+    .find(|&(count, flag)| count <= requested && supported.contains(flag))
+    .map_or(vk::SampleCountFlags::TYPE_1, |(_, flag)| flag)
+}
+
+#[cfg(test)]
+#[test]
+fn sample_count_falls_back_to_supported_levels() {
+    use vk::SampleCountFlags as S;
+    let all = S::TYPE_1 | S::TYPE_2 | S::TYPE_4 | S::TYPE_8;
+    for (requested, expected) in [
+        (0, S::TYPE_1),
+        (1, S::TYPE_1),
+        (2, S::TYPE_2),
+        (3, S::TYPE_2),
+        (4, S::TYPE_4),
+        (8, S::TYPE_8),
+        (255, S::TYPE_8),
+    ] {
+        assert_eq!(supported_samples(requested, all), expected);
+    }
+    assert_eq!(supported_samples(8, S::TYPE_1 | S::TYPE_4), S::TYPE_4);
+    assert_eq!(supported_samples(2, S::TYPE_1 | S::TYPE_4), S::TYPE_1);
 }
 
 fn application_info(names: VulkanInstanceNames<'_>, api_version: u32) -> vk::ApplicationInfo<'_> {

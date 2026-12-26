@@ -481,6 +481,7 @@ pub fn create_backend(
             present_mode_policy,
             gfx_debug_enabled,
             high_dpi_enabled,
+            msaa_samples: 1,
             vulkan_instance_names: VulkanInstanceNames::default(),
         },
     )
@@ -492,6 +493,9 @@ pub struct BackendOptions<'a> {
     pub present_mode_policy: PresentModePolicy,
     pub gfx_debug_enabled: bool,
     pub high_dpi_enabled: bool,
+    /// Samples per pixel of the main pass; 1 disables multisampling. Only
+    /// Vulkan uses it, reduced to the nearest count the device supports.
+    pub msaa_samples: u8,
     pub vulkan_instance_names: VulkanInstanceNames<'a>,
 }
 
@@ -515,6 +519,7 @@ pub fn create_backend_with_options(
                 options.present_mode_policy,
                 options.gfx_debug_enabled,
                 options.vulkan_instance_names,
+                options.msaa_samples,
             )?))
         }
         BackendType::OpenGL => {

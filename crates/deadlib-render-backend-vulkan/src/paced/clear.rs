@@ -185,9 +185,16 @@ struct ClearResources {
     commands: Vec<SlotCommands>,
     readback: Option<Readback>,
     depth: Option<Image>,
+    /// Multisampled color, resolved into the target image by the pass.
+    multisampled: Option<Image>,
 }
 impl ClearResources {
-    fn new(ctx: Arc<Context>, sc: &Swapchain, with_depth: bool) -> Result<Self> {
+    fn new(
+        ctx: Arc<Context>,
+        sc: &Swapchain,
+        with_depth: bool,
+        samples: vk::SampleCountFlags,
+    ) -> Result<Self> {
         let mut r = Self {
             ctx,
             pass: vk::RenderPass::null(),
@@ -196,14 +203,22 @@ impl ClearResources {
             commands: Vec::new(),
             readback: None,
             depth: None,
+            multisampled: None,
         };
         let device = r.ctx.device();
         let cfg = sc.config;
+        // Attachments are the target image, depth, then multisampled color.
+        // Only scenes have depth, and only scenes are multisampled.
+        let multisample = with_depth && samples != vk::SampleCountFlags::TYPE_1;
         let attachment = [
             vk::AttachmentDescription::default()
                 .format(cfg.format)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .load_op(if multisample {
+                    vk::AttachmentLoadOp::DONT_CARE
+                } else {
+                    vk::AttachmentLoadOp::CLEAR
+                })
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -211,15 +226,27 @@ impl ClearResources {
                 .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
             vk::AttachmentDescription::default()
                 .format(vk::Format::D32_SFLOAT)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(samples)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            vk::AttachmentDescription::default()
+                .format(cfg.format)
+                .samples(samples)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
         ];
         let reference = [vk::AttachmentReference::default()
+            .attachment(if multisample { 2 } else { 0 })
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let resolve_reference = [vk::AttachmentReference::default()
             .attachment(0)
             .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
         let depth_reference = vk::AttachmentReference::default()
@@ -229,18 +256,30 @@ impl ClearResources {
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&reference);
         if with_depth {
-            r.depth = Some(Image::new(
+            r.depth = Some(Image::with_samples(
                 Arc::clone(&r.ctx),
                 cfg.extent,
                 vk::Format::D32_SFLOAT,
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
                 vk::ImageAspectFlags::DEPTH,
+                samples,
             )?);
             subpass = subpass.depth_stencil_attachment(&depth_reference);
         }
+        if multisample {
+            r.multisampled = Some(Image::with_samples(
+                Arc::clone(&r.ctx),
+                cfg.extent,
+                cfg.format,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                vk::ImageAspectFlags::COLOR,
+                samples,
+            )?);
+            subpass = subpass.resolve_attachments(&resolve_reference);
+        }
         let subpasses = [subpass];
         let info = vk::RenderPassCreateInfo::default()
-            .attachments(&attachment[..1 + usize::from(r.depth.is_some())])
+            .attachments(&attachment[..r.live_attachments()])
             .subpasses(&subpasses);
         r.pass = unsafe { device.create_render_pass(&info)? };
         for &image in &sc.images {
@@ -251,15 +290,10 @@ impl ClearResources {
                 .subresource_range(color_range());
             let view = unsafe { device.create_image_view(&view_info)? };
             r.views.push(view);
-            let views = [
-                view,
-                r.depth
-                    .as_ref()
-                    .map_or(vk::ImageView::null(), |depth| depth.view),
-            ];
+            let views = r.attachments(view);
             let framebuffer = vk::FramebufferCreateInfo::default()
                 .render_pass(r.pass)
-                .attachments(&views[..1 + usize::from(r.depth.is_some())])
+                .attachments(&views[..r.live_attachments()])
                 .width(cfg.extent.width)
                 .height(cfg.extent.height)
                 .layers(1);
@@ -301,6 +335,20 @@ impl ClearResources {
             )?);
         }
         Ok(r)
+    }
+
+    fn live_attachments(&self) -> usize {
+        1 + usize::from(self.depth.is_some()) + usize::from(self.multisampled.is_some())
+    }
+    /// Framebuffer views in render pass order. Only the first
+    /// `live_attachments` are bound.
+    fn attachments(&self, target: vk::ImageView) -> [vk::ImageView; 3] {
+        let view = |image: &Option<Image>| {
+            image
+                .as_ref()
+                .map_or(vk::ImageView::null(), |image| image.view)
+        };
+        [target, view(&self.depth), view(&self.multisampled)]
     }
 
     fn transition(
@@ -375,6 +423,18 @@ impl ClearResources {
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
             );
         }
+        if let Some(color) = &self.multisampled {
+            // Frames in flight share this image; wait for the previous pass.
+            color.barrier(
+                cmd,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            );
+        }
         let mut clear = scene.map_or(CLEAR, |(_, frame)| frame.clear_color);
         clear[3] = 1.0;
         let colors = [
@@ -387,6 +447,9 @@ impl ClearResources {
                     stencil: 0,
                 },
             },
+            vk::ClearValue {
+                color: vk::ClearColorValue { float32: clear },
+            },
         ];
         let info = vk::RenderPassBeginInfo::default()
             .render_pass(self.pass)
@@ -395,7 +458,7 @@ impl ClearResources {
                 offset: vk::Offset2D::default(),
                 extent,
             })
-            .clear_values(&colors[..1 + usize::from(self.depth.is_some())]);
+            .clear_values(&colors[..self.live_attachments()]);
         unsafe {
             device.cmd_begin_render_pass(cmd, &info, vk::SubpassContents::INLINE);
             let vertices = scene.map_or(0, |(scene, frame)| {
@@ -539,6 +602,7 @@ pub(super) struct Stats {
 }
 pub(super) struct NativeClear {
     ctx: Arc<Context>,
+    samples: vk::SampleCountFlags,
     resources: Option<ClearResources>,
     sc: Option<Swapchain>,
     queue: QueueSync,
@@ -554,6 +618,7 @@ impl NativeClear {
         Ok(Self {
             queue: QueueSync::new(Arc::clone(&ctx))?,
             ctx,
+            samples: vk::SampleCountFlags::TYPE_1,
             resources: None,
             sc: None,
             scene: None,
@@ -563,6 +628,11 @@ impl NativeClear {
             #[cfg(feature = "offline-screenshot")]
             offline_screenshots: offline_screenshot::CaptureState::default(),
         })
+    }
+    /// Takes effect when the scene is first configured.
+    pub(super) fn set_samples(&mut self, samples: vk::SampleCountFlags) {
+        debug_assert!(self.scene.is_none());
+        self.samples = samples;
     }
     #[cfg(test)]
     pub(super) fn configure(
@@ -632,6 +702,7 @@ impl NativeClear {
             Arc::clone(&self.ctx),
             self.sc.as_ref().unwrap(),
             uploads.is_some(),
+            self.samples,
         )?);
         if let Some(uploads) = uploads {
             let sc = self.sc.as_ref().unwrap();
@@ -641,7 +712,7 @@ impl NativeClear {
             // These prototype uploads define the session asset set.
             if let Some((format, scene)) = &mut self.scene {
                 if *format != sc.config.format {
-                    scene.rebuild_main(self.resources.as_ref().unwrap().pass)?;
+                    scene.rebuild_main(self.resources.as_ref().unwrap().pass, self.samples)?;
                     *format = sc.config.format;
                 }
                 scene.ensure_slots(sc.images.len())?;
@@ -651,6 +722,7 @@ impl NativeClear {
                     Scene::new(
                         Arc::clone(&self.ctx),
                         self.resources.as_ref().unwrap().pass,
+                        self.samples,
                         &mut self.queue,
                         sc.images.len(),
                         uploads,

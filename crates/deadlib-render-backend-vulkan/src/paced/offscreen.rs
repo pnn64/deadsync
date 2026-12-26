@@ -54,6 +54,7 @@ impl PassFamily {
             result.pipelines[alpha as usize] = Some(Pipelines::for_pass(
                 Arc::clone(&result.ctx),
                 result.clear,
+                vk::SampleCountFlags::TYPE_1,
                 depth,
                 alpha,
             )?);

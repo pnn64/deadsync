@@ -83,12 +83,17 @@ pub(super) struct Pipelines {
     textured: [[vk::Pipeline; 5]; 6],
 }
 impl Pipelines {
-    pub(super) fn new(ctx: Arc<Context>, pass: vk::RenderPass) -> Result<Self> {
-        Self::for_pass(ctx, pass, true, false)
+    pub(super) fn new(
+        ctx: Arc<Context>,
+        pass: vk::RenderPass,
+        samples: vk::SampleCountFlags,
+    ) -> Result<Self> {
+        Self::for_pass(ctx, pass, samples, true, false)
     }
     pub(super) fn for_pass(
         ctx: Arc<Context>,
         pass: vk::RenderPass,
+        samples: vk::SampleCountFlags,
         with_depth: bool,
         alpha: bool,
     ) -> Result<Self> {
@@ -139,7 +144,8 @@ impl Pipelines {
             for &depth in depth_modes {
                 for (i, blend) in BLENDS.into_iter().enumerate() {
                     let pipeline =
-                        result.create(pass, &shaders, kind, depth, blend, with_depth, alpha)?;
+                        result
+                            .create(pass, samples, &shaders, kind, depth, blend, with_depth, alpha)?;
                     match kind {
                         Kind::Sprite => result.sprites[i] = pipeline,
                         Kind::Yuv => result.yuv[i] = pipeline,
@@ -163,6 +169,7 @@ impl Pipelines {
     fn create(
         &self,
         pass: vk::RenderPass,
+        samples: vk::SampleCountFlags,
         shaders: &Shaders,
         kind: Kind,
         depth: DepthMode,
@@ -208,7 +215,7 @@ impl Pipelines {
             .polygon_mode(vk::PolygonMode::FILL)
             .line_width(1.0);
         let samples = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            .rasterization_samples(samples);
         let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(with_depth)
             .depth_write_enable(depth.writes())

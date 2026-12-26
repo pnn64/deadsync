@@ -497,6 +497,7 @@ const fn system_options(cfg: &Config) -> SystemOptions {
         banner_cache: cfg.banner_cache,
         cdtitle_cache: cfg.cdtitle_cache,
         high_dpi: cfg.high_dpi,
+        msaa_samples: cfg.msaa_samples,
         hide_mouse_cursor: cfg.hide_mouse_cursor,
         allow_shutdown_host: cfg.allow_shutdown_host,
         show_local_ip: cfg.show_local_ip,

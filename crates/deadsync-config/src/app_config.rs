@@ -103,6 +103,8 @@ pub struct Config {
     pub video_renderer: BackendType,
     /// Native high-DPI/Retina rendering. Currently affects macOS OpenGL only.
     pub high_dpi: bool,
+    /// Vulkan samples per pixel: 1 (off), 2, 4 or 8. Read at startup.
+    pub msaa_samples: u8,
     /// Hide the OS mouse cursor while it is inside the `DeadSync` window.
     pub hide_mouse_cursor: bool,
     pub gfx_debug: bool,
@@ -455,6 +457,7 @@ impl Default for Config {
             center_image_add_height: system.center_image_add_height,
             video_renderer: BackendType::OpenGL,
             high_dpi: system.high_dpi,
+            msaa_samples: system.msaa_samples,
             hide_mouse_cursor: system.hide_mouse_cursor,
             gfx_debug: system.gfx_debug,
             allow_shutdown_host: system.allow_shutdown_host,

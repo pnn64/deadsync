@@ -28,6 +28,7 @@ pub struct RendererInitConfig {
     pub vsync_enabled: bool,
     pub present_mode_policy: PresentModePolicy,
     pub gfx_debug_enabled: bool,
+    pub msaa_samples: u8,
     pub software_renderer_threads: u8,
     pub display_aspect_ratio: f32,
 }
@@ -45,6 +46,7 @@ pub struct RendererStartupSettings {
     pub fallback_fullscreen_type: FullscreenType,
     pub hide_cursor: bool,
     pub gfx_debug_enabled: bool,
+    pub msaa_samples: u8,
     pub software_renderer_threads: u8,
 }
 
@@ -184,6 +186,7 @@ pub fn initialize_renderer(
             present_mode_policy: config.present_mode_policy,
             gfx_debug_enabled: config.gfx_debug_enabled,
             high_dpi_enabled: config.high_dpi,
+            msaa_samples: config.msaa_samples,
             vulkan_instance_names: VulkanInstanceNames {
                 application_name: c"DeadSync",
                 engine_name: c"DeadSync Engine",
@@ -226,6 +229,7 @@ pub const fn renderer_startup_config(
             vsync_enabled: shell.vsync_enabled,
             present_mode_policy: shell.present_mode_policy,
             gfx_debug_enabled: settings.gfx_debug_enabled,
+            msaa_samples: settings.msaa_samples,
             software_renderer_threads: settings.software_renderer_threads,
             display_aspect_ratio: shell.display_aspect_ratio,
         },

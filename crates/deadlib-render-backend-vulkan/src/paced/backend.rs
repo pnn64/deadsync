@@ -42,6 +42,7 @@ impl State {
             policy,
             debug,
             VulkanInstanceNames::default(),
+            1,
         )
     }
 
@@ -52,6 +53,7 @@ impl State {
         policy: PresentModePolicy,
         debug: bool,
         names: VulkanInstanceNames<'_>,
+        msaa_samples: u8,
     ) -> Result<Self> {
         let size = window.inner_size();
         let size = vk::Extent2D {
@@ -61,7 +63,17 @@ impl State {
         let force_fences =
             cfg!(test) && std::env::var_os("DEADLIB_NATIVE_WSI_FORCE_FENCES").is_some();
         let ctx = Context::new_with_instance_names(window, force_fences, debug, names)?;
-        let mut renderer = NativeClear::new(ctx)?;
+        let mut renderer = NativeClear::new(Arc::clone(&ctx))?;
+        let samples = ctx.sample_count(msaa_samples);
+        renderer.set_samples(samples);
+        if msaa_samples > 1 {
+            deadlib_log::info!(
+                "Vulkan: {}x MSAA (requested {}x, standard sample locations={})",
+                samples.as_raw(),
+                msaa_samples,
+                ctx.properties.limits.standard_sample_locations != 0
+            );
+        }
         renderer.configure_scene(
             vk::Extent2D {
                 width: size.width.max(1),

@@ -23,6 +23,16 @@ actual image counts, and number of slots.
 See the [Windows frame timing comparison](../../docs/performance/2026-12-18-vulkan-standard-swapchain.md)
 for measurements against both tagged builds.
 
+## Multisampling
+
+`MsaaSamples=4` in `deadsync.ini` multisamples the main pass and resolves it
+into the swapchain image. Accepted values are 1 (off, the default), 2, 4 and
+8, reduced to what the device supports, and read at startup. Four samples use
+Vulkan's standard locations, a rotated grid, on devices that report
+`standardSampleLocations`. Shader varyings use centroid interpolation so that
+edge samples cannot read past an atlas frame. Offscreen actor-frame targets
+remain single-sampled. With `LogLevel=Info` the log reports the count in use.
+
 ## Updating the Vulkan bindings
 
 Normal builds use the checked-in Rust declarations and SPIR-V. The
