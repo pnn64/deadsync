@@ -265,6 +265,28 @@ pub fn resolve_textured_mesh_geometries<'a, I, EnsureCached>(
     resolve_textured_mesh_geometries_with_count(geometries, geometry_count, uploads, ensure_cached);
 }
 
+/// Resolves textured geometry from render targets and main frame without
+/// pre-counting the flattened geometry stream.
+pub fn resolve_all_textured_mesh_geometries<EnsureCached>(
+    targets: &[RenderTargetFrame],
+    main_geometries: &[TexturedMeshGeometry],
+    uploads: &mut TexturedMeshUploads,
+    ensure_cached: EnsureCached,
+) where
+    EnsureCached: FnMut(TMeshCacheKey, &[TexturedMeshVertex]) -> Option<u64>,
+{
+    let geometry_count = targets
+        .iter()
+        .map(|target| target.tmesh_geometries.len())
+        .sum::<usize>()
+        + main_geometries.len();
+    let geometries = targets
+        .iter()
+        .flat_map(|target| target.tmesh_geometries.iter())
+        .chain(main_geometries.iter());
+    resolve_textured_mesh_geometries_with_count(geometries, geometry_count, uploads, ensure_cached);
+}
+
 /// Resolves textured geometry from render targets without pre-counting the
 /// flattened geometry stream.
 ///

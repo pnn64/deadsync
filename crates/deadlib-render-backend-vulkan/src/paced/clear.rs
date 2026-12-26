@@ -8,7 +8,7 @@ use super::{
     queue::QueueSync,
     resources::Image,
     scene::Scene,
-    swapchain::{AcquireOutcome, PresentOutcome, Swapchain},
+    swapchain::{AcquireOutcome, Acquired, PresentOutcome, Swapchain},
     textures::{PixelData, TextureUpdate, TextureUpload},
 };
 #[cfg(feature = "offline-screenshot")]
@@ -179,36 +179,36 @@ struct SlotCommands {
 }
 struct ClearResources {
     ctx: Arc<Context>,
+    /// Pipeline-compatible main pass ending directly in PRESENT_SRC_KHR so
+    /// ordinary frames need zero manual layout-transition barriers.
     pass: vk::RenderPass,
+    /// Pipeline-compatible pass ending in COLOR_ATTACHMENT_OPTIMAL for
+    /// capture, split-submit stress, and offline screenshots.
+    capture_pass: vk::RenderPass,
     views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
     commands: Vec<SlotCommands>,
+    can_capture: bool,
     readback: Option<Readback>,
     depth: Option<Image>,
 }
 impl ClearResources {
-    fn new(ctx: Arc<Context>, sc: &Swapchain, with_depth: bool) -> Result<Self> {
-        let mut r = Self {
-            ctx,
-            pass: vk::RenderPass::null(),
-            views: Vec::new(),
-            framebuffers: Vec::new(),
-            commands: Vec::new(),
-            readback: None,
-            depth: None,
-        };
-        let device = r.ctx.device();
-        let cfg = sc.config;
+    fn create_main_pass(
+        device: &crate::api::Device,
+        format: vk::Format,
+        with_depth: bool,
+        final_layout: vk::ImageLayout,
+    ) -> Result<vk::RenderPass> {
         let attachment = [
             vk::AttachmentDescription::default()
-                .format(cfg.format)
+                .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(final_layout),
             vk::AttachmentDescription::default()
                 .format(vk::Format::D32_SFLOAT)
                 .samples(vk::SampleCountFlags::TYPE_1)
@@ -216,7 +216,7 @@ impl ClearResources {
                 .store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
         let reference = [vk::AttachmentReference::default()
@@ -229,6 +229,77 @@ impl ClearResources {
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&reference);
         if with_depth {
+            subpass = subpass.depth_stencil_attachment(&depth_reference);
+        }
+        let depth_stages = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let depth_access = vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+            | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let color_access =
+            vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+        // Chain the acquire semaphore wait (at COLOR_ATTACHMENT_OUTPUT) into
+        // the automatic UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL layout transition,
+        // and serialize shared-depth reuse across consecutive frames.
+        const SUBPASS_EXTERNAL: u32 = !0u32;
+        let deps = [
+            vk::SubpassDependency {
+                src_subpass: SUBPASS_EXTERNAL,
+                dst_subpass: 0,
+                src_stage_mask: if with_depth {
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | depth_stages
+                } else {
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                },
+                dst_stage_mask: if with_depth {
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | depth_stages
+                } else {
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                },
+                src_access_mask: if with_depth {
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                } else {
+                    vk::AccessFlags::empty()
+                },
+                dst_access_mask: if with_depth {
+                    color_access | depth_access
+                } else {
+                    color_access
+                },
+                dependency_flags: vk::DependencyFlags::empty(),
+            },
+            vk::SubpassDependency {
+                src_subpass: 0,
+                dst_subpass: SUBPASS_EXTERNAL,
+                src_stage_mask: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                dst_stage_mask: vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                src_access_mask: vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                dst_access_mask: vk::AccessFlags::empty(),
+                dependency_flags: vk::DependencyFlags::empty(),
+            },
+        ];
+        let subpasses = [subpass];
+        let mut info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachment[..1 + usize::from(with_depth)])
+            .subpasses(&subpasses);
+        info.dependency_count = deps.len() as u32;
+        info.p_dependencies = deps.as_ptr();
+        Ok(unsafe { device.create_render_pass(&info)? })
+    }
+    fn new(ctx: Arc<Context>, sc: &Swapchain, with_depth: bool) -> Result<Self> {
+        let mut r = Self {
+            ctx,
+            pass: vk::RenderPass::null(),
+            capture_pass: vk::RenderPass::null(),
+            views: Vec::new(),
+            framebuffers: Vec::new(),
+            commands: Vec::new(),
+            can_capture: false,
+            readback: None,
+            depth: None,
+        };
+        let device = r.ctx.device();
+        let cfg = sc.config;
+        if with_depth {
             r.depth = Some(Image::new(
                 Arc::clone(&r.ctx),
                 cfg.extent,
@@ -236,13 +307,19 @@ impl ClearResources {
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
                 vk::ImageAspectFlags::DEPTH,
             )?);
-            subpass = subpass.depth_stencil_attachment(&depth_reference);
         }
-        let subpasses = [subpass];
-        let info = vk::RenderPassCreateInfo::default()
-            .attachments(&attachment[..1 + usize::from(r.depth.is_some())])
-            .subpasses(&subpasses);
-        r.pass = unsafe { device.create_render_pass(&info)? };
+        r.pass = Self::create_main_pass(
+            device,
+            cfg.format,
+            with_depth,
+            vk::ImageLayout::PRESENT_SRC_KHR,
+        )?;
+        r.capture_pass = Self::create_main_pass(
+            device,
+            cfg.format,
+            with_depth,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        )?;
         for &image in &sc.images {
             let view_info = vk::ImageViewCreateInfo::default()
                 .image(image)
@@ -285,22 +362,28 @@ impl ClearResources {
                 .buffers
                 .copy_from_slice(&buffers);
         }
-        if cfg.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        r.can_capture = cfg.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
             && matches!(
                 cfg.format,
                 vk::Format::B8G8R8A8_UNORM
                     | vk::Format::B8G8R8A8_SRGB
                     | vk::Format::R8G8B8A8_UNORM
                     | vk::Format::R8G8B8A8_SRGB
-            )
-        {
-            r.readback = Some(Readback::new(
-                Arc::clone(&r.ctx),
-                cfg.extent.width,
-                cfg.extent.height,
+            );
+        Ok(r)
+    }
+    fn ensure_readback(&mut self, extent: vk::Extent2D) -> Result<&Readback> {
+        if !self.can_capture {
+            return Err("native surface cannot be captured as RGBA8".into());
+        }
+        if self.readback.is_none() {
+            self.readback = Some(Readback::new(
+                Arc::clone(&self.ctx),
+                extent.width,
+                extent.height,
             )?);
         }
-        Ok(r)
+        Ok(self.readback.as_ref().unwrap())
     }
 
     fn transition(
@@ -338,43 +421,14 @@ impl ClearResources {
     fn record(
         &self,
         cmd: vk::CommandBuffer,
-        image: vk::Image,
         framebuffer: vk::Framebuffer,
         slot: usize,
         extent: vk::Extent2D,
+        direct_present: bool,
         scene: Option<(&Scene, &RenderFrame)>,
         lookup: &impl Lookup,
     ) -> u32 {
         let device = self.ctx.device();
-        // This clear discards the previous contents. The acquire semaphore
-        // is waited at TOP_OF_PIPE before the first image transition.
-        self.transition(
-            cmd,
-            image,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags::empty(),
-            if scene.is_some() {
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ
-            } else {
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-            },
-        );
-        if let Some(depth) = &self.depth {
-            depth.barrier(
-                cmd,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-            );
-        }
         let mut clear = scene.map_or(CLEAR, |(_, frame)| frame.clear_color);
         clear[3] = 1.0;
         let colors = [
@@ -389,7 +443,11 @@ impl ClearResources {
             },
         ];
         let info = vk::RenderPassBeginInfo::default()
-            .render_pass(self.pass)
+            .render_pass(if direct_present {
+                self.pass
+            } else {
+                self.capture_pass
+            })
             .framebuffer(framebuffer)
             .render_area(vk::Rect2D {
                 offset: vk::Offset2D::default(),
@@ -407,18 +465,15 @@ impl ClearResources {
     }
 
     fn finish_image(
-        &self,
+        &mut self,
         cmd: vk::CommandBuffer,
         image: vk::Image,
         extent: vk::Extent2D,
         capture: bool,
     ) -> Result<()> {
-        let device = self.ctx.device();
         if capture {
-            let readback = self
-                .readback
-                .as_ref()
-                .ok_or("native surface cannot be captured as RGBA8")?;
+            let readback_buffer = self.ensure_readback(extent)?.buffer;
+            let device = self.ctx.device();
             self.transition(
                 cmd,
                 image,
@@ -445,12 +500,12 @@ impl ClearResources {
                     cmd,
                     image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    readback.buffer,
+                    readback_buffer,
                     &[copy],
                 );
             }
             let host = vk::BufferMemoryBarrier::default()
-                .buffer(readback.buffer)
+                .buffer(readback_buffer)
                 .offset(0)
                 .size(vk::WHOLE_SIZE)
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -507,6 +562,9 @@ impl Drop for ClearResources {
             for view in self.views.drain(..) {
                 device.destroy_image_view(view);
             }
+            if self.capture_pass != vk::RenderPass::null() {
+                device.destroy_render_pass(self.capture_pass);
+            }
             if self.pass != vk::RenderPass::null() {
                 device.destroy_render_pass(self.pass);
             }
@@ -544,6 +602,7 @@ pub(super) struct NativeClear {
     queue: QueueSync,
     scene: Option<(vk::Format, Scene)>,
     suspended: bool,
+    pending_acquired: Option<(Acquired, u64)>,
     completion: Completions,
     captured: Option<RgbaImage>,
     #[cfg(feature = "offline-screenshot")]
@@ -558,6 +617,7 @@ impl NativeClear {
             sc: None,
             scene: None,
             suspended: true,
+            pending_acquired: None,
             completion: Completions::default(),
             captured: None,
             #[cfg(feature = "offline-screenshot")]
@@ -595,6 +655,7 @@ impl NativeClear {
         }
         self.drain_before_resource_clear()?;
         self.suspended = true;
+        self.pending_acquired = None;
         self.ctx.wait_idle()?;
         let completed = self.queue.poll_completed()?;
         self.completion.observe(completed);
@@ -680,6 +741,7 @@ impl NativeClear {
     ) -> Result<()> {
         self.drain_before_resource_clear()?;
         self.suspended = true;
+        self.pending_acquired = None;
         self.ctx.wait_idle()?;
         self.clear_resources();
         self.sc.take();
@@ -787,7 +849,33 @@ impl NativeClear {
     pub(super) fn can_capture(&self) -> bool {
         self.resources
             .as_ref()
-            .is_some_and(|resources| resources.readback.is_some())
+            .is_some_and(|resources| resources.can_capture)
+    }
+    /// Acquire the next swapchain slot before gameplay simulation and scene
+    /// composition so VSync/FIFO waits happen prior to sampling audio time.
+    pub(super) fn prepare_frame(&mut self) -> Result<(bool, bool)> {
+        if self.suspended || self.pending_acquired.is_some() {
+            return Ok((false, false));
+        }
+        let Some(sc) = self.sc.as_mut() else {
+            return Ok((false, false));
+        };
+        let started = Instant::now();
+        let outcome = sc.acquire(&mut self.queue)?;
+        let acquire_ns = started.elapsed().as_nanos() as u64;
+        self.completion.observe(self.queue.completed());
+        if let Some((_, scene)) = &mut self.scene {
+            scene.collect_assets(self.queue.last(), self.queue.completed());
+        }
+        match outcome {
+            AcquireOutcome::Frame(frame) => {
+                self.pending_acquired = Some((frame, acquire_ns));
+                Ok((false, false))
+            }
+            AcquireOutcome::Timeout => Ok((false, false)),
+            AcquireOutcome::Outdated => Ok((true, false)),
+            AcquireOutcome::Lost => Ok((false, true)),
+        }
     }
     pub(super) fn take_capture(&mut self) -> Option<RgbaImage> {
         self.captured.take()
@@ -846,70 +934,68 @@ impl NativeClear {
             unsafe { self.queue.submit(&[], None, None)? };
             self.completion.observe(self.queue.completed());
         }
-        let mut upload_bytes = 0;
-        if let Some(frame) = scene {
-            let renderer = &mut self.scene.as_mut().expect("configured scene").1;
-            upload_bytes = renderer.validate_updates(updates)?;
-            let result =
-                renderer.draw_offscreen(&mut self.queue, frame, updates, upload_bytes, lookup)?;
-            stats.vertices = result.vertices;
-            stats.submit_ns = result.submit_ns;
-            stats.prepare_ns = result.prepare_ns;
-            stats.upload_ns = result.upload_ns;
-            stats.setup_ns = result.setup_ns;
-            stats.record_ns = result.record_ns;
-            if !frame.render_targets.is_empty() {
-                self.completion.observe(self.queue.completed());
-            }
-            if !frame.render_targets.is_empty() {
-                upload_bytes = 0;
-            }
-        }
+        let upload_bytes = if scene.is_some() {
+            self.scene
+                .as_ref()
+                .expect("configured scene")
+                .1
+                .validate_updates(updates)?
+        } else {
+            0
+        };
         let sc = self.sc.as_mut().unwrap();
-        let resources = self.resources.as_ref().unwrap();
-        let started = Instant::now();
-        let result = sc.acquire(&mut self.queue)?;
-        stats.acquire_ns = started.elapsed().as_nanos() as u64;
-        let frame = match result {
-            AcquireOutcome::Frame(frame) => frame,
-            AcquireOutcome::Timeout => return Ok((stats, None)),
-            AcquireOutcome::Outdated => {
-                stats.outdated = true;
-                return Ok((stats, None));
-            }
-            AcquireOutcome::Lost => {
-                stats.lost = true;
-                return Ok((stats, None));
+        let frame = if let Some((acquired, acquire_ns)) = self.pending_acquired.take() {
+            stats.acquire_ns = acquire_ns;
+            acquired
+        } else {
+            let started = Instant::now();
+            let result = sc.acquire(&mut self.queue)?;
+            stats.acquire_ns = started.elapsed().as_nanos() as u64;
+            match result {
+                AcquireOutcome::Frame(frame) => frame,
+                AcquireOutcome::Timeout => return Ok((stats, None)),
+                AcquireOutcome::Outdated => {
+                    stats.outdated = true;
+                    return Ok((stats, None));
+                }
+                AcquireOutcome::Lost => {
+                    stats.lost = true;
+                    return Ok((stats, None));
+                }
             }
         };
+        self.completion.observe(self.queue.completed());
         stats.slot = frame.slot;
         stats.image = frame.image;
         stats.suboptimal = frame.suboptimal;
         if let Some(scene) = scene {
             let renderer = &mut self.scene.as_mut().expect("configured scene").1;
-            let (prepare, upload, storage) = renderer.prepare(frame.slot, scene)?;
+            let (prepare, upload, storage) =
+                renderer.prepare(frame.slot, scene, self.queue.last(), self.queue.completed())?;
             stats.prepare_ns += prepare;
             stats.upload_ns += upload;
             stats.storage = storage;
         }
+        let resources = self.resources.as_mut().unwrap();
         let device = self.ctx.device();
         let setup_started = Instant::now();
-        let commands = &resources.commands[frame.slot];
+        let pool = resources.commands[frame.slot].pool;
+        let cmd = resources.commands[frame.slot].buffers[0];
+        let split_cmd = resources.commands[frame.slot].buffers[1];
         // Slot acquisition already waited for the latest submission which
         // used its command pool. No reset of an in-flight command buffer.
         unsafe {
-            device.reset_command_pool(commands.pool, vk::CommandPoolResetFlags::empty())?;
+            device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
         }
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         let image = sc.images[frame.image];
         let extent = sc.config.extent;
-        let cmd = commands.buffers[0];
         unsafe {
             device.begin_command_buffer(cmd, &begin)?;
         }
-        stats.setup_ns += setup_started.elapsed().as_nanos() as u64;
         let record_started = Instant::now();
+        stats.setup_ns += record_started.duration_since(setup_started).as_nanos() as u64;
         if upload_bytes != 0 {
             self.scene
                 .as_mut()
@@ -917,23 +1003,35 @@ impl NativeClear {
                 .1
                 .record_main_updates(cmd, frame.slot, updates, upload_bytes)?;
         }
+        if let Some(scene_frame) = scene
+            && !scene_frame.render_targets.is_empty()
+        {
+            let renderer = &mut self.scene.as_mut().expect("configured scene").1;
+            stats.vertices = stats.vertices.saturating_add(renderer.record_offscreen(
+                cmd,
+                frame.slot,
+                scene_frame,
+                lookup,
+            ));
+        }
+        let direct_present = !capture && !split;
         stats.vertices = stats.vertices.saturating_add(resources.record(
             cmd,
-            image,
             resources.framebuffers[frame.image],
             frame.slot,
             extent,
+            direct_present,
             scene.map(|frame| (&self.scene.as_ref().expect("configured scene").1, frame)),
             lookup,
         ));
-        if !split {
+        if !split && !direct_present {
             resources.finish_image(cmd, image, extent, capture)?;
         }
         unsafe {
             device.end_command_buffer(cmd)?;
         }
-        stats.record_ns += record_started.elapsed().as_nanos() as u64;
-        let started = Instant::now();
+        let submit_started = Instant::now();
+        stats.record_ns += submit_started.duration_since(record_started).as_nanos() as u64;
         let pending = match &self.scene {
             Some((_, scene)) => scene.finish_pending()?,
             None => None,
@@ -948,11 +1046,13 @@ impl NativeClear {
         if let Some((_, scene)) = &mut self.scene {
             scene.submitted_assets(stats.submission);
             scene.collect_assets(self.queue.last(), self.queue.completed());
+            scene.collect_retired(self.queue.completed());
         }
         self.completion.observe(self.queue.completed());
-        stats.submit_ns += started.elapsed().as_nanos() as u64;
+        let after_submit = Instant::now();
+        stats.submit_ns += after_submit.duration_since(submit_started).as_nanos() as u64;
         if split {
-            let cmd = commands.buffers[1];
+            let cmd = split_cmd;
             unsafe {
                 device.begin_command_buffer(cmd, &begin)?;
             }
@@ -960,13 +1060,13 @@ impl NativeClear {
             unsafe {
                 device.end_command_buffer(cmd)?;
             }
-            let started = Instant::now();
+            let split_started = Instant::now();
             stats.submission = unsafe { sc.submit(&mut self.queue, &[cmd])? };
-            stats.submit_ns += started.elapsed().as_nanos() as u64;
+            stats.submit_ns += split_started.elapsed().as_nanos() as u64;
             self.completion.observe(self.queue.completed());
         }
         let present_id = self.completion.register(stats.submission);
-        let started = Instant::now();
+        let present_started = Instant::now();
         match sc.present()? {
             PresentOutcome::Presented => stats.presented = true,
             PresentOutcome::Suboptimal => {
@@ -976,12 +1076,12 @@ impl NativeClear {
             PresentOutcome::Outdated => stats.outdated = true,
             PresentOutcome::Lost => stats.lost = true,
         }
-        stats.present_ns = started.elapsed().as_nanos() as u64;
+        let after_present = Instant::now();
+        stats.present_ns = after_present.duration_since(present_started).as_nanos() as u64;
         if pressure || capture {
-            let started = Instant::now();
             assert!(self.queue.wait(stats.submission, u64::MAX)?);
             self.queue.poll_completed()?;
-            stats.wait_ns = started.elapsed().as_nanos() as u64;
+            stats.wait_ns = after_present.elapsed().as_nanos() as u64;
             self.completion.observe(self.queue.completed());
         }
         stats.completed = self.queue.completed();

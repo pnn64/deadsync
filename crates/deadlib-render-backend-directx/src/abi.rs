@@ -152,6 +152,21 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn WaitForSingleObject(handle: Raw, ms: u32) -> u32;
+    fn WaitForMultipleObjects(count: u32, handles: *const Raw, wait_all: i32, ms: u32) -> u32;
+    fn CreateWaitableTimerExW(
+        attributes: *const c_void,
+        name: *const u16,
+        flags: u32,
+        access: u32,
+    ) -> Raw;
+    fn SetWaitableTimer(
+        timer: Raw,
+        due: *const i64,
+        period: i32,
+        completion: Option<unsafe extern "system" fn(*mut c_void, u32, u32)>,
+        arg: *mut c_void,
+        resume: i32,
+    ) -> i32;
     fn CloseHandle(handle: Raw) -> i32;
 }
 pub(crate) struct Handle(NonNull<c_void>);
@@ -166,8 +181,45 @@ impl Handle {
             _ => Err(Error::Os(std::io::Error::last_os_error())),
         }
     }
+    /// Wait for this object or a reusable high-resolution timer to fire first.
+    /// Avoids Windows' 15.6 ms WaitForSingleObject timeout quantization on short
+    /// bounded deadlines while waking immediately when DXGI signals the semaphore.
+    pub(crate) fn wait_until_with_timer(
+        &self,
+        timer: &WaitTimer,
+        duration: std::time::Duration,
+    ) -> Result<bool> {
+        let ticks = (duration.as_nanos() / 100)
+            .max(1)
+            .min(i64::MAX as u128) as i64;
+        let due = -ticks;
+        if unsafe { SetWaitableTimer(timer.0.as_ptr(), &due, 0, None, ptr::null_mut(), 0) } == 0 {
+            return Err(Error::Os(std::io::Error::last_os_error()));
+        }
+        let handles = [self.0.as_ptr(), timer.0.as_ptr()];
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) } {
+            0 => Ok(true),
+            1 => self.wait(0),
+            _ => Err(Error::Os(std::io::Error::last_os_error())),
+        }
+    }
 }
 impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0.as_ptr());
+        }
+    }
+}
+pub(crate) struct WaitTimer(NonNull<c_void>);
+impl WaitTimer {
+    pub(crate) fn new() -> Option<Self> {
+        // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (2), SYNCHRONIZE | TIMER_MODIFY_STATE.
+        let h = unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), 2, 0x0010_0002) };
+        NonNull::new(h).map(Self)
+    }
+}
+impl Drop for WaitTimer {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.0.as_ptr());

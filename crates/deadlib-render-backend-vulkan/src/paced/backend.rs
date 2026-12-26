@@ -170,6 +170,24 @@ impl State {
             .take_capture()
             .ok_or_else(|| std::io::Error::other("no native Vulkan screenshot captured").into())
     }
+    pub fn prepare_frame(&mut self) {
+        if self.configuration_error.is_some() {
+            return;
+        }
+        if self.renderer.is_suspended() && self.size.width != 0 && self.size.height != 0 {
+            let _ = self.reconfigure(false);
+        }
+        match self.renderer.prepare_frame() {
+            Ok((outdated, lost)) if outdated || lost => {
+                self.size = self.renderer.window_extent();
+                let _ = self.reconfigure(lost);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.configuration_error = Some(error.to_string());
+            }
+        }
+    }
     pub fn draw(
         &mut self,
         frame: &RenderFrame,

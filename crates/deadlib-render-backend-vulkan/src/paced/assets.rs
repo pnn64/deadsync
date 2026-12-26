@@ -274,7 +274,7 @@ impl Batch {
     fn finish(&self) -> Result<vk::CommandBuffer> {
         for page in &self.pages {
             if page.used != 0 {
-                page.buffer.flush()?;
+                page.buffer.flush_range(page.used)?;
             }
         }
         unsafe {
@@ -287,64 +287,93 @@ impl Batch {
         // Allocation failure cannot leave commands referencing a failed asset.
         self.reserve(data.bytes)?;
         let cmd = self.command;
+        let (old, pre_stage, pre_access) = if initial {
+            (
+                vk::ImageLayout::UNDEFINED,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::AccessFlags::empty(),
+            )
+        } else {
+            (
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE,
+            )
+        };
+        let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 3];
+        let mut post_barriers = [vk::ImageMemoryBarrier::default(); 3];
+        let mut writes = [(vk::Buffer::null(), 0u64, vk::Extent2D::default(), vk::Image::null()); 3];
+        let mut active = 0usize;
         for (index, &(extent, pixels)) in data.planes[..data.count].iter().enumerate() {
             if pixels.is_empty() {
                 continue;
             }
             let (source, offset) = self.write(pixels);
             let image = &asset.planes[index];
-            let (old, stage, access) = if initial {
-                (
-                    vk::ImageLayout::UNDEFINED,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::AccessFlags::empty(),
-                )
-            } else {
-                (
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE,
-                )
-            };
-            image.barrier(
-                cmd,
-                old,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                stage,
-                vk::PipelineStageFlags::TRANSFER,
-                access,
-                vk::AccessFlags::TRANSFER_WRITE,
-            );
-            let region = vk::BufferImageCopy::default()
-                .buffer_offset(offset)
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D {
-                    width: extent.width,
-                    height: extent.height,
-                    depth: 1,
-                });
+            pre_barriers[active] = vk::ImageMemoryBarrier::default()
+                .image(image.raw)
+                .old_layout(old)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .subresource_range(image.range)
+                .src_access_mask(pre_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+            post_barriers[active] = vk::ImageMemoryBarrier::default()
+                .image(image.raw)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .subresource_range(image.range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+            writes[active] = (source, offset, extent, image.raw);
+            active += 1;
+        }
+        if active != 0 {
+            let device = self.ctx.device();
             unsafe {
-                self.ctx.device().cmd_copy_buffer_to_image(
+                device.cmd_pipeline_barrier(
                     cmd,
-                    source,
-                    image.raw,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
+                    pre_stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &pre_barriers[..active],
+                );
+                for &(source, offset, extent, image) in &writes[..active] {
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(offset)
+                        .image_subresource(
+                            vk::ImageSubresourceLayers::default()
+                                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                                .layer_count(1),
+                        )
+                        .image_extent(vk::Extent3D {
+                            width: extent.width,
+                            height: extent.height,
+                            depth: 1,
+                        });
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        source,
+                        image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &post_barriers[..active],
                 );
             }
-            image.barrier(
-                cmd,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::SHADER_READ,
-            );
         }
         if data.yuv() && asset.params != data.params {
             let (source, offset) = self.write(as_bytes(&data.params));
@@ -534,18 +563,29 @@ impl Assets {
             return Err("texture/backend mismatch".into());
         }
         let data = UploadData::parse(&data)?;
-        let asset = self.live.get(&texture.id).ok_or("unknown native texture")?;
-        if asset.binding.binding.yuv != data.yuv()
-            || data.extent.width > asset.extent.width
-            || data.extent.height > asset.extent.height
-        {
-            return Err("native texture update exceeds allocation or has wrong format".into());
-        }
         if data.bytes == 0 {
+            let asset = self.live.get(&texture.id).ok_or("unknown native texture")?;
+            if asset.binding.binding.yuv != data.yuv()
+                || data.extent.width > asset.extent.width
+                || data.extent.height > asset.extent.height
+            {
+                return Err("native texture update exceeds allocation or has wrong format".into());
+            }
             return Ok(());
         }
+        // Single lookup: validate before acquiring or mutating the active batch.
+        {
+            let asset = self.live.get(&texture.id).ok_or("unknown native texture")?;
+            if asset.binding.binding.yuv != data.yuv()
+                || data.extent.width > asset.extent.width
+                || data.extent.height > asset.extent.height
+            {
+                return Err("native texture update exceeds allocation or has wrong format".into());
+            }
+        }
         let index = self.active_batch(completed)?;
-        self.batches[index].upload(self.live.get_mut(&texture.id).unwrap(), &data, false)?;
+        let asset = self.live.get_mut(&texture.id).unwrap();
+        self.batches[index].upload(asset, &data, false)?;
         self.oversized |=
             self.batches[index].allocated > 32 * 1024 * 1024 && self.batches[index].pages.len() > 2;
         Ok(())

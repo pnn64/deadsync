@@ -2985,7 +2985,9 @@ impl App {
 
     #[inline(always)]
     fn apply_present_back_pressure(&self) -> bool {
-        if self.state.shell.vsync_enabled {
+        if self.state.shell.vsync_enabled
+            || self.state.shell.frame_loop.frame_interval().is_some()
+        {
             return false;
         }
         #[cfg(target_os = "macos")]
@@ -11418,9 +11420,17 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_unix_window_keyboard(event_loop, &key_event);
             }
             WindowEvent::RedrawRequested => {
-                let redraw_started = Instant::now();
+                let mut redraw_started = Instant::now();
                 let (request_to_redraw_us, redraw_request_reason) =
                     self.state.shell.take_redraw_request_timing(redraw_started);
+                if self.state.shell.vsync_enabled
+                    && !self.state.shell.should_skip_compose_and_draw()
+                    && !self.gameplay_preload_holds_frame()
+                    && let Some(backend) = &mut self.backend
+                {
+                    backend.prepare_frame();
+                    redraw_started = Instant::now();
+                }
                 self.run_frame(
                     event_loop,
                     window,

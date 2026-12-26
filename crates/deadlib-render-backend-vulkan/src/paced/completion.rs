@@ -52,13 +52,22 @@ impl Completions {
         self.observe_with(completed, current_host_nanos);
     }
     fn observe_with(&mut self, completed: u64, mut clock: impl FnMut() -> u64) {
+        let mut retired = 0u32;
+        let mut last_id = self.id;
         while self
             .pending
             .front()
             .is_some_and(|&(value, _)| value <= completed)
         {
             let (_, id) = self.pending.pop_front().unwrap();
-            let host = clock();
+            last_id = id;
+            retired += 1;
+        }
+        if retired == 0 {
+            return;
+        }
+        let host = clock();
+        if retired == 1 {
             self.interval_ns = if host == 0 || self.host_ns == 0 {
                 0
             } else {
@@ -74,11 +83,15 @@ impl Completions {
                         / 4
                 };
             }
-            if host != 0 {
-                self.host_ns = host;
-            }
-            self.id = id;
+        } else {
+            // Multiple submissions completed between polls; do not emit a
+            // synthetic burst interval or fold it into refresh_ns.
+            self.interval_ns = 0;
         }
+        if host != 0 {
+            self.host_ns = host;
+        }
+        self.id = last_id;
     }
     pub(super) fn stats(
         &mut self,
@@ -101,6 +114,10 @@ impl Completions {
         } else {
             submitted.saturating_sub(self.id).min(u8::MAX as u32) as u8
         };
+        let refresh_paced = matches!(
+            mode,
+            vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
+        );
         PresentStats {
             mode: match mode {
                 vk::PresentModeKHR::FIFO => PresentModeTrace::Fifo,
@@ -122,7 +139,9 @@ impl Completions {
             suboptimal,
             submitted_present_id: submitted,
             completed_present_id: self.id,
-            refresh_ns: self.refresh_ns,
+            // Only FIFO modes pace to the display refresh; uncapped Mailbox/Immediate
+            // completion intervals reflect draw/cap cadence, not the monitor refresh period.
+            refresh_ns: if refresh_paced { self.refresh_ns } else { 0 },
             actual_interval_ns: interval,
             host_present_ns: self.host_ns,
             ..Default::default()
@@ -182,5 +201,32 @@ mod tests {
         tracker.next_id = u32::MAX;
         assert_eq!(tracker.register(1), u32::MAX);
         assert_eq!(tracker.register(2), 1);
+    }
+    #[test]
+    fn multi_completion_burst_and_uncapped_modes_do_not_corrupt_refresh() {
+        let mut tracker = Completions::default();
+        let a = tracker.register(1);
+        let b = tracker.register(2);
+        let c = tracker.register(3);
+        tracker.observe_with(1, || 16_000_000);
+        let mut calls = 0;
+        tracker.observe_with(3, || {
+            calls += 1;
+            32_000_000
+        });
+        assert_eq!(calls, 1);
+        let fifo = tracker.stats(vk::PresentModeKHR::FIFO, c, 0, 0, false, false, false);
+        assert_eq!(fifo.completed_present_id, c);
+        assert_eq!(fifo.actual_interval_ns, 0);
+        assert_eq!(fifo.refresh_ns, 0);
+        let d = tracker.register(4);
+        tracker.observe_with(4, || 48_666_667);
+        let fifo = tracker.stats(vk::PresentModeKHR::FIFO, d, 0, 0, false, false, false);
+        assert_eq!(fifo.refresh_ns, 16_666_667);
+        let imm = tracker.stats(vk::PresentModeKHR::IMMEDIATE, d, 0, 0, false, false, false);
+        assert_eq!(imm.refresh_ns, 0);
+        let mailbox = tracker.stats(vk::PresentModeKHR::MAILBOX, d, 0, 0, false, false, false);
+        assert_eq!(mailbox.refresh_ns, 0);
+        assert_eq!((a, b), (1, 2));
     }
 }

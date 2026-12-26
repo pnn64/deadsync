@@ -252,17 +252,21 @@ impl Target {
                 vk::AccessFlags::empty(),
             )
         };
-        self.color.barrier(
-            cmd,
-            old,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            stage,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            access,
-            COLOR_ACCESS,
-        );
+        let mut barriers = [vk::ImageMemoryBarrier::default(); 2];
+        let mut count = 1usize;
+        barriers[0] = vk::ImageMemoryBarrier::default()
+            .image(self.color.raw)
+            .old_layout(old)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .subresource_range(self.color.range)
+            .src_access_mask(access)
+            .dst_access_mask(COLOR_ACCESS)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        let mut src_stage = stage;
+        let mut dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
         if let Some(depth) = &self.depth {
-            let (old, stage, access) = if self.initialized {
+            let (d_old, d_stage, d_access) = if self.initialized {
                 (
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     DEPTH_STAGES,
@@ -275,14 +279,28 @@ impl Target {
                     vk::AccessFlags::empty(),
                 )
             };
-            depth.barrier(
+            barriers[1] = vk::ImageMemoryBarrier::default()
+                .image(depth.raw)
+                .old_layout(d_old)
+                .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .subresource_range(depth.range)
+                .src_access_mask(d_access)
+                .dst_access_mask(DEPTH_ACCESS)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+            src_stage |= d_stage;
+            dst_stage |= DEPTH_STAGES;
+            count = 2;
+        }
+        unsafe {
+            self.ctx.device().cmd_pipeline_barrier(
                 cmd,
-                old,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                stage,
-                DEPTH_STAGES,
-                access,
-                DEPTH_ACCESS,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers[..count],
             );
         }
         let clear = [
@@ -345,6 +363,7 @@ impl Drop for Target {
 
 pub(super) struct Offscreen {
     ctx: Arc<Context>,
+    handles: Vec<TextureHandle>,
     targets: Vec<Target>,
     retired: Retirement<Target>,
     passes: Vec<PassFamily>,
@@ -359,6 +378,7 @@ impl Offscreen {
         }
         Ok(Self {
             ctx,
+            handles: Vec::new(),
             targets: Vec::new(),
             retired: Retirement::default(),
             passes,
@@ -381,11 +401,22 @@ impl Offscreen {
             {
                 continue;
             }
+            if let Some(pos) = self.targets[index.min(self.targets.len())..]
+                .iter()
+                .position(|target| target.matches(frame))
+            {
+                let pos = index + pos;
+                self.targets.swap(index, pos);
+                self.handles.swap(index, pos);
+                continue;
+            }
             let pass = &self.passes[pass_index(frame.float_color, frame.depth)];
             let target = Target::new(Arc::clone(&self.ctx), textures, layout, pass, frame)?;
             if let Some(old) = self.targets.get_mut(index) {
+                self.handles[index] = frame.texture_handle;
                 self.retired.push(last, std::mem::replace(old, target));
             } else {
+                self.handles.push(frame.texture_handle);
                 self.targets.push(target);
             }
         }
@@ -426,12 +457,11 @@ impl Offscreen {
     pub(super) fn end(&mut self, cmd: vk::CommandBuffer, index: usize) {
         self.targets[index].end(cmd);
     }
+    #[inline]
     pub(super) fn get(&self, handle: TextureHandle) -> Option<&TextureBinding> {
         let handle = render_target_base_handle(handle);
-        self.targets
-            .iter()
-            .find(|target| target.handle == handle)
-            .map(|target| &target.binding.binding)
+        let index = self.handles.iter().position(|&h| h == handle)?;
+        Some(&self.targets[index].binding.binding)
     }
     pub(super) fn collect(&mut self, completed: u64) {
         self.retired.collect(completed);

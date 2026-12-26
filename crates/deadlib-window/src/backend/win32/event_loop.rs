@@ -567,8 +567,17 @@ impl Timer {
         let mut timeout = INFINITE;
         match control {
             ControlFlow::Poll => return,
-            ControlFlow::Wait => {}
+            ControlFlow::Wait => {
+                // Fast path: when input or WM_PAINT is already queued (the
+                // common case in continuous rendering), skip the wait syscall.
+                if (unsafe { GetQueueStatus(QS_ALLINPUT) } & 0xffff) != 0 {
+                    return;
+                }
+            }
             ControlFlow::WaitUntil(deadline) => {
+                if (unsafe { GetQueueStatus(QS_ALLINPUT) } & 0xffff) != 0 {
+                    return;
+                }
                 let delay = deadline.saturating_duration_since(Instant::now());
                 if delay.is_zero() {
                     return;

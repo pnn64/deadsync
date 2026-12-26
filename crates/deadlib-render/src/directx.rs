@@ -17,8 +17,11 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 // Slot and DXGI admission waiting are bounded; driver submission may still block.
-// The shell samples the next scene rather than submitting a stale frame.
-const FENCE_BUDGET: Duration = Duration::from_millis(2);
+// Under VSync (or non-tearing DXGI flip-model which paces to DWM vblank), use
+// a generous budget that avoids spurious deferral storms; in tearing mode use a
+// 16 ms bound so heavy integrated-GPU frames do not spuriously defer.
+const FENCE_BUDGET: Duration = Duration::from_millis(16);
+const VSYNC_BUDGET: Duration = Duration::from_millis(250);
 
 pub struct Texture {
     id: scene::TextureId,
@@ -217,12 +220,9 @@ impl Scratch {
         // Retained identities and source signatures persist across graph and
         // main passes, using the same resolution contract as the native backends.
         let cached = &mut self.retained;
-        resolve_textured_mesh_geometries(
-            frame
-                .render_targets
-                .iter()
-                .flat_map(|p| p.tmesh_geometries.iter())
-                .chain(&frame.tmesh_geometries),
+        resolve_all_textured_mesh_geometries(
+            &frame.render_targets,
+            &frame.tmesh_geometries,
             &mut self.uploads,
             |key, v| {
                 if let Some((slot, entry)) = cached.get(key) {
@@ -408,6 +408,28 @@ impl State {
             configuration_error: None,
         })
     }
+    #[inline]
+    fn budget(&self) -> Duration {
+        if self.vsync
+            || self.policy != PresentModePolicy::Immediate
+            || !self.renderer.capabilities().tearing
+        {
+            VSYNC_BUDGET
+        } else {
+            FENCE_BUDGET
+        }
+    }
+    pub(super) fn prepare_frame(&mut self) {
+        if self.configuration_error.is_some() || self.size.0 == 0 || self.size.1 == 0 {
+            return;
+        }
+        if let Err(e) = self
+            .renderer
+            .prepare_frame(Instant::now() + self.budget())
+        {
+            self.configuration_error = Some(e);
+        }
+    }
     pub(super) fn draw(
         &mut self,
         frame: &RenderFrame,
@@ -459,53 +481,54 @@ impl State {
             ops: &s.ops[range],
             updates: &[],
         };
-        let passes = frame
-            .render_targets
-            .iter()
-            .zip(&s.target_ranges)
-            .map(|(p, r)| scene::OffscreenPass {
-                handle: p.texture_handle,
-                width: p.width,
-                height: p.height,
-                viewport: p.viewport,
-                float_color: p.float_color,
-                alpha: p.alpha,
-                depth: p.depth,
-                preserve: p.preserve,
-                cameras: matrices(&p.cameras),
-                ops: &s.ops[r.clone()],
-            });
-        // No heap allocation for ordinary target graphs. Larger user-authored
-        // graphs remain supported without imposing a hard limit.
-        const EMPTY: scene::OffscreenPass<'static> = scene::OffscreenPass {
-            handle: 0,
-            width: 0,
-            height: 0,
-            viewport: [0; 2],
-            float_color: false,
-            alpha: false,
-            depth: false,
-            preserve: false,
-            cameras: &[],
-            ops: &[],
-        };
-        let mut small = [EMPTY; 64];
-        let large;
-        view.targets = if frame.render_targets.is_empty() {
-            &[]
-        } else if frame.render_targets.len() <= small.len() {
-            for (dst, pass) in small.iter_mut().zip(passes) {
-                *dst = pass;
-            }
-            &small[..frame.render_targets.len()]
-        } else {
-            large = passes.collect::<Vec<_>>();
-            &large
-        };
         let prepare_us = elapsed_us(started);
-        let outcome = self
-            .renderer
-            .draw(&view, Instant::now() + FENCE_BUDGET, self.requested)?;
+        let deadline = Instant::now() + self.budget();
+        let outcome = if frame.render_targets.is_empty() {
+            self.renderer.draw(&view, deadline, self.requested)?
+        } else {
+            let passes = frame
+                .render_targets
+                .iter()
+                .zip(&s.target_ranges)
+                .map(|(p, r)| scene::OffscreenPass {
+                    handle: p.texture_handle,
+                    width: p.width,
+                    height: p.height,
+                    viewport: p.viewport,
+                    float_color: p.float_color,
+                    alpha: p.alpha,
+                    depth: p.depth,
+                    preserve: p.preserve,
+                    cameras: matrices(&p.cameras),
+                    ops: &s.ops[r.clone()],
+                });
+            // No heap allocation for ordinary target graphs. Larger user-authored
+            // graphs remain supported without imposing a hard limit.
+            const EMPTY: scene::OffscreenPass<'static> = scene::OffscreenPass {
+                handle: 0,
+                width: 0,
+                height: 0,
+                viewport: [0; 2],
+                float_color: false,
+                alpha: false,
+                depth: false,
+                preserve: false,
+                cameras: &[],
+                ops: &[],
+            };
+            if frame.render_targets.len() <= 64 {
+                let mut small = [EMPTY; 64];
+                for (dst, pass) in small.iter_mut().zip(passes) {
+                    *dst = pass;
+                }
+                view.targets = &small[..frame.render_targets.len()];
+                self.renderer.draw(&view, deadline, self.requested)?
+            } else {
+                let large = passes.collect::<Vec<_>>();
+                view.targets = &large;
+                self.renderer.draw(&view, deadline, self.requested)?
+            }
+        };
         let mut stats = DrawStats {
             backend_prepare_us: prepare_us,
             storage: draw_storage_stats(frame, Some(&s.uploads)),

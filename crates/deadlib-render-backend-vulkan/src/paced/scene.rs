@@ -36,6 +36,7 @@ struct CachedGeometry {
 struct Slot {
     buffer: Buffer,
     offsets: [u64; 4],
+    offscreen_offsets: [u64; 4],
     staging: UpdateStaging,
 }
 impl Slot {
@@ -43,22 +44,85 @@ impl Slot {
         Ok(Self {
             buffer: Buffer::new(ctx, 4096, vk::BufferUsageFlags::VERTEX_BUFFER)?,
             offsets: [0; 4],
+            offscreen_offsets: [0; 4],
             staging: UpdateStaging::default(),
         })
     }
-    fn upload(&mut self, ctx: &Arc<Context>, sections: [&[u8]; 4]) -> Result<()> {
-        let total = sections
+    fn upload_all(
+        &mut self,
+        ctx: &Arc<Context>,
+        main_sections: [&[u8]; 4],
+        targets: &[RenderTargetFrame],
+        offscreen_geometry: &[TexturedMeshVertex],
+    ) -> Result<()> {
+        let main_total = main_sections
             .iter()
             .try_fold(0usize, |sum, bytes| sum.checked_add(bytes.len()))
             .ok_or("native vertex upload overflow")?;
-        self.ensure_capacity(ctx, total)?;
-        let mut offset = 0;
-        for (i, bytes) in sections.into_iter().enumerate() {
-            self.offsets[i] = offset as u64;
-            self.buffer.write(offset, bytes);
-            offset += bytes.len();
+        if targets.is_empty() {
+            self.ensure_capacity(ctx, main_total)?;
+            let mut offset = 0usize;
+            for (i, bytes) in main_sections.into_iter().enumerate() {
+                self.offsets[i] = offset as u64;
+                if !bytes.is_empty() {
+                    self.buffer.write(offset, bytes);
+                    offset += bytes.len();
+                }
+            }
+            return self.buffer.flush_range(offset);
         }
-        self.buffer.flush()
+        let mut sizes = [0usize; 4];
+        for pass in targets {
+            for (size, n) in sizes.iter_mut().zip([
+                std::mem::size_of_val(pass.sprite_instances.as_slice()),
+                std::mem::size_of_val(pass.mesh_vertices.as_slice()),
+                std::mem::size_of_val(pass.tmesh_instances.as_slice()),
+            ]) {
+                *size = size
+                    .checked_add(n)
+                    .ok_or("native offscreen upload overflow")?;
+            }
+        }
+        sizes[3] = std::mem::size_of_val(offscreen_geometry);
+        let offscreen_total = sizes
+            .iter()
+            .try_fold(0usize, |sum, &n| sum.checked_add(n))
+            .ok_or("native offscreen upload overflow")?;
+        let total = main_total
+            .checked_add(offscreen_total)
+            .ok_or("native vertex upload overflow")?;
+        self.ensure_capacity(ctx, total)?;
+        let mut offset = 0usize;
+        for (i, bytes) in main_sections.into_iter().enumerate() {
+            self.offsets[i] = offset as u64;
+            if !bytes.is_empty() {
+                self.buffer.write(offset, bytes);
+                offset += bytes.len();
+            }
+        }
+        for (i, size) in sizes.into_iter().enumerate() {
+            self.offscreen_offsets[i] = offset as u64;
+            offset += size;
+        }
+        let mut dst = self.offscreen_offsets;
+        for pass in targets {
+            for (pos, data) in dst.iter_mut().zip([
+                as_bytes(&pass.sprite_instances),
+                as_bytes(&pass.mesh_vertices),
+                as_bytes(&pass.tmesh_instances),
+            ]) {
+                if !data.is_empty() {
+                    self.buffer.write(*pos as usize, data);
+                    *pos += data.len() as u64;
+                }
+            }
+        }
+        let off_geom_bytes = as_bytes(offscreen_geometry);
+        if !off_geom_bytes.is_empty() {
+            self.buffer
+                .write(self.offscreen_offsets[3] as usize, off_geom_bytes);
+        }
+        self.buffer.flush_range(total)
     }
     fn ensure_capacity(&mut self, ctx: &Arc<Context>, total: usize) -> Result<()> {
         if total > self.buffer.capacity {
@@ -72,50 +136,6 @@ impl Slot {
             )?;
         }
         Ok(())
-    }
-    fn upload_targets(
-        &mut self,
-        ctx: &Arc<Context>,
-        targets: &[RenderTargetFrame],
-        geometry: &[TexturedMeshVertex],
-    ) -> Result<()> {
-        let mut sizes = [0usize; 4];
-        for pass in targets {
-            for (size, n) in sizes.iter_mut().zip([
-                std::mem::size_of_val(pass.sprite_instances.as_slice()),
-                std::mem::size_of_val(pass.mesh_vertices.as_slice()),
-                std::mem::size_of_val(pass.tmesh_instances.as_slice()),
-            ]) {
-                *size = size
-                    .checked_add(n)
-                    .ok_or("native offscreen upload overflow")?;
-            }
-        }
-        sizes[3] = std::mem::size_of_val(geometry);
-        let total = sizes
-            .iter()
-            .try_fold(0usize, |sum, &n| sum.checked_add(n))
-            .ok_or("native offscreen upload overflow")?;
-        self.ensure_capacity(ctx, total)?;
-        let mut offset = 0usize;
-        for (i, size) in sizes.into_iter().enumerate() {
-            self.offsets[i] = offset as u64;
-            offset += size;
-        }
-        let mut offsets = self.offsets;
-        for pass in targets {
-            for (offset, data) in offsets.iter_mut().zip([
-                as_bytes(&pass.sprite_instances),
-                as_bytes(&pass.mesh_vertices),
-                as_bytes(&pass.tmesh_instances),
-            ]) {
-                self.buffer.write(*offset as usize, data);
-                *offset += data.len() as u64;
-            }
-        }
-        self.buffer
-            .write(self.offsets[3] as usize, as_bytes(geometry));
-        self.buffer.flush()
     }
 }
 
@@ -145,48 +165,6 @@ fn ensure_cached(
     ))
 }
 
-struct OffscreenSlot {
-    ctx: Arc<Context>,
-    pool: vk::CommandPool,
-    command: vk::CommandBuffer,
-    upload: Slot,
-    last: u64,
-}
-impl OffscreenSlot {
-    fn new(ctx: Arc<Context>) -> Result<Self> {
-        let upload = Slot::new(Arc::clone(&ctx))?;
-        let pool = unsafe {
-            ctx.device().create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(ctx.family)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-            )?
-        };
-        let mut result = Self {
-            ctx,
-            pool,
-            command: vk::CommandBuffer::null(),
-            upload,
-            last: 0,
-        };
-        result.command = unsafe {
-            result.ctx.device().allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?
-        }[0];
-        Ok(result)
-    }
-}
-impl Drop for OffscreenSlot {
-    fn drop(&mut self) {
-        unsafe {
-            self.ctx.device().destroy_command_pool(self.pool);
-        }
-    }
-}
 struct DrawData<'a> {
     cameras: &'a [Mat4],
     ops: &'a [DrawOp],
@@ -195,22 +173,11 @@ struct DrawData<'a> {
     has_depth: bool,
     pipelines: &'a Pipelines,
 }
-#[derive(Default)]
-pub(super) struct OffscreenStats {
-    pub(super) vertices: u32,
-    pub(super) prepare_ns: u64,
-    pub(super) upload_ns: u64,
-    pub(super) setup_ns: u64,
-    pub(super) record_ns: u64,
-    pub(super) submit_ns: u64,
-}
 pub(super) struct Scene {
     ctx: Arc<Context>,
     assets: Assets,
     projection: Mat4,
     offscreen: Offscreen,
-    offscreen_slots: Vec<OffscreenSlot>,
-    next_offscreen: usize,
     offscreen_uploads: TexturedMeshUploads,
     // Destroy descriptor sets before pipeline layouts.
     textures: Textures,
@@ -246,17 +213,12 @@ impl Scene {
             .map(|_| Slot::new(Arc::clone(&ctx)))
             .collect::<Result<Vec<_>>>()?;
         let offscreen = Offscreen::new(Arc::clone(&ctx))?;
-        let offscreen_slots = (0..slot_count)
-            .map(|_| OffscreenSlot::new(Arc::clone(&ctx)))
-            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             assets: Assets::new(Arc::clone(&ctx)),
             projection: Mat4::IDENTITY,
             ctx,
             offscreen,
-            offscreen_slots,
-            next_offscreen: 0,
-            offscreen_uploads: TexturedMeshUploads::default(),
+            offscreen_uploads: TexturedMeshUploads::with_capacity(256, 32),
             textures,
             pipelines,
             quad,
@@ -275,10 +237,6 @@ impl Scene {
         // upload capacity, growing only if the actual swapchain requires it.
         while self.slots.len() < count {
             self.slots.push(Slot::new(Arc::clone(&self.ctx))?);
-        }
-        while self.offscreen_slots.len() < count {
-            self.offscreen_slots
-                .push(OffscreenSlot::new(Arc::clone(&self.ctx))?);
         }
         Ok(())
     }
@@ -338,11 +296,27 @@ impl Scene {
         &mut self,
         slot: usize,
         frame: &RenderFrame,
+        last: u64,
+        completed: u64,
     ) -> Result<(u64, u64, DrawStorageStats)> {
         let started = Instant::now();
+        self.offscreen.ensure(
+            &mut self.textures,
+            self.pipelines.texture_layout,
+            &frame.render_targets,
+            last,
+            completed,
+        )?;
         let cached = &mut self.cached;
         let cached_bytes = &mut self.cached_bytes;
         let ctx = &self.ctx;
+        if !frame.render_targets.is_empty() {
+            resolve_render_target_textured_mesh_geometries(
+                &frame.render_targets,
+                &mut self.offscreen_uploads,
+                |key, vertices| ensure_cached(ctx, cached, cached_bytes, key, vertices),
+            );
+        }
         resolve_textured_meshes(frame, &mut self.uploads, |key, vertices| {
             ensure_cached(ctx, cached, cached_bytes, key, vertices)
         });
@@ -359,9 +333,9 @@ impl Scene {
                 .capacity()
                 .min(u32::MAX as usize) as u32,
         );
-        let prepare_ns = started.elapsed().as_nanos() as u64;
-        let started = Instant::now();
-        self.slots[slot].upload(
+        let upload_started = Instant::now();
+        let prepare_ns = upload_started.duration_since(started).as_nanos() as u64;
+        self.slots[slot].upload_all(
             ctx,
             [
                 as_bytes(&frame.sprite_instances),
@@ -369,74 +343,28 @@ impl Scene {
                 as_bytes(&frame.tmesh_instances),
                 as_bytes(&self.uploads.vertices),
             ],
-        )?;
-        Ok((prepare_ns, started.elapsed().as_nanos() as u64, storage))
-    }
-
-    /// One offscreen submission before the surface acquisition, matching the
-    /// reference. Its independently rotated slot is reused only after the
-    /// command and its mapped upload have reached the queue completion value.
-    pub(super) fn draw_offscreen(
-        &mut self,
-        queue: &mut QueueSync,
-        frame: &RenderFrame,
-        updates: &[TextureUpdate<'_>],
-        upload_bytes: usize,
-        lookup: &impl Lookup,
-    ) -> Result<OffscreenStats> {
-        self.offscreen.ensure(
-            &mut self.textures,
-            self.pipelines.texture_layout,
-            &frame.render_targets,
-            queue.last(),
-            queue.completed(),
-        )?;
-        if frame.render_targets.is_empty() {
-            return Ok(OffscreenStats::default());
-        }
-        let started = Instant::now();
-        let cached = &mut self.cached;
-        let cached_bytes = &mut self.cached_bytes;
-        let ctx = &self.ctx;
-        resolve_render_target_textured_mesh_geometries(
-            &frame.render_targets,
-            &mut self.offscreen_uploads,
-            |key, vertices| ensure_cached(ctx, cached, cached_bytes, key, vertices),
-        );
-        let prepare_ns = started.elapsed().as_nanos() as u64;
-        let started = Instant::now();
-        let slot_index = self.next_offscreen;
-        let slot = &mut self.offscreen_slots[slot_index];
-        if slot.last > queue.completed() {
-            if !queue.wait(slot.last, u64::MAX)? {
-                return Err("offscreen slot wait timed out".into());
-            }
-            queue.poll_completed()?;
-        }
-        slot.upload.upload_targets(
-            &self.ctx,
             &frame.render_targets,
             &self.offscreen_uploads.vertices,
         )?;
-        let upload_ns = started.elapsed().as_nanos() as u64;
-        let started = Instant::now();
-        let device = self.ctx.device();
-        let cmd = slot.command;
-        unsafe {
-            device.reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())?;
-            device.begin_command_buffer(
-                cmd,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
+        Ok((prepare_ns, upload_started.elapsed().as_nanos() as u64, storage))
+    }
+
+    /// Record all offscreen AFT passes directly into the main command buffer
+    /// before the main render pass. Eliminates a second vkQueueSubmit, a
+    /// separate command pool reset, and an inter-submit TOP_OF_PIPE relay.
+    pub(super) fn record_offscreen(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        slot_index: usize,
+        frame: &RenderFrame,
+        lookup: &impl Lookup,
+    ) -> u32 {
+        if frame.render_targets.is_empty() {
+            return 0;
         }
-        let setup_ns = started.elapsed().as_nanos() as u64;
-        let started = Instant::now();
-        self.textures
-            .record_updates(cmd, &mut slot.upload.staging, updates, upload_bytes)?;
         self.offscreen.initialize(cmd, &frame.render_targets);
         let mut vertices = 0u32;
-        let mut offsets = self.offscreen_slots[slot_index].upload.offsets;
+        let mut offsets = self.slots[slot_index].offscreen_offsets;
         let mut geometry = 0usize;
         for (index, target) in frame.render_targets.iter().enumerate() {
             let [width, height] = render_target_viewport(target);
@@ -446,7 +374,7 @@ impl Scene {
             vertices = vertices.saturating_add(self.record_pass(
                 cmd,
                 vk::Extent2D { width, height },
-                &self.offscreen_slots[slot_index].upload,
+                &self.slots[slot_index],
                 DrawData {
                     cameras: &target.cameras,
                     ops: &target.ops,
@@ -463,28 +391,7 @@ impl Scene {
             offsets[1] += std::mem::size_of_val(target.mesh_vertices.as_slice()) as u64;
             offsets[2] += std::mem::size_of_val(target.tmesh_instances.as_slice()) as u64;
         }
-        unsafe {
-            device.end_command_buffer(cmd)?;
-        }
-        let record_ns = started.elapsed().as_nanos() as u64;
-        let started = Instant::now();
-        let pending = self.assets.finish_pending()?;
-        let commands = [pending.unwrap_or(vk::CommandBuffer::null()), cmd];
-        let value =
-            unsafe { queue.submit(&commands[usize::from(pending.is_none())..], None, None)? };
-        self.assets.submitted(value);
-        let submit_ns = started.elapsed().as_nanos() as u64;
-        self.offscreen_slots[slot_index].last = value;
-        self.next_offscreen = (slot_index + 1) % self.offscreen_slots.len();
-        self.offscreen.collect(queue.completed());
-        Ok(OffscreenStats {
-            vertices,
-            prepare_ns,
-            upload_ns,
-            setup_ns,
-            record_ns,
-            submit_ns,
-        })
+        vertices
     }
 
     fn texture<'a>(
@@ -607,10 +514,14 @@ impl Scene {
                             false,
                             None,
                         ));
+                        // sprite.wgsl and yuv.wgsl only sample @group(0).
                         bound.texture(device, cmd, pipelines.layout, 0, group);
-                        bound.texture(device, cmd, pipelines.layout, 1, group);
-                        bound.vertex(device, cmd, 0, self.quad.raw, 0);
-                        bound.vertex(device, cmd, 1, slot.buffer.raw, data.offsets[0]);
+                        bound.vertex_pair(
+                            device,
+                            cmd,
+                            (self.quad.raw, 0),
+                            (slot.buffer.raw, data.offsets[0]),
+                        );
                         if !bound.index {
                             device.cmd_bind_index_buffer(
                                 cmd,
@@ -682,33 +593,22 @@ impl Scene {
                             run.camera,
                             &self.projection,
                         );
-                        bound.texture(
-                            device,
-                            cmd,
-                            pipelines.layout,
-                            0,
-                            texture.group(texture_sampler_desc(
-                                texture.sampler,
-                                run.texture_handle,
-                                true,
-                                run.sampler,
-                            )),
-                        );
+                        let set0 = texture.group(texture_sampler_desc(
+                            texture.sampler,
+                            run.texture_handle,
+                            true,
+                            run.sampler,
+                        ));
                         let additive = self
                             .texture(run.additive_texture, lookup)
                             .unwrap_or(texture);
-                        bound.texture(
-                            device,
-                            cmd,
-                            pipelines.layout,
-                            1,
-                            additive.group(texture_sampler_desc(
-                                additive.sampler,
-                                run.additive_texture,
-                                true,
-                                None,
-                            )),
-                        );
+                        let set1 = additive.group(texture_sampler_desc(
+                            additive.sampler,
+                            run.additive_texture,
+                            true,
+                            None,
+                        ));
+                        bound.texture_pair(device, cmd, pipelines.layout, set0, set1);
                         let (buffer, offset) = if let Some(key) = source.buffer_key() {
                             (
                                 self.cached
@@ -721,8 +621,12 @@ impl Scene {
                         } else {
                             (slot.buffer.raw, data.offsets[3])
                         };
-                        bound.vertex(device, cmd, 0, buffer, offset);
-                        bound.vertex(device, cmd, 1, slot.buffer.raw, data.offsets[2]);
+                        bound.vertex_pair(
+                            device,
+                            cmd,
+                            (buffer, offset),
+                            (slot.buffer.raw, data.offsets[2]),
+                        );
                         device.cmd_draw(
                             cmd,
                             source.vertex_count(),
@@ -804,6 +708,35 @@ impl Bindings {
             self.textures[index] = set;
         }
     }
+    #[inline]
+    fn texture_pair(
+        &mut self,
+        d: &crate::api::Device,
+        cmd: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        set0: vk::DescriptorSet,
+        set1: vk::DescriptorSet,
+    ) {
+        match (self.textures[0] != set0, self.textures[1] != set1) {
+            (true, true) => {
+                unsafe {
+                    d.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        layout,
+                        0,
+                        &[set0, set1],
+                        &[],
+                    );
+                }
+                self.textures = [set0, set1];
+            }
+            (true, false) => self.texture(d, cmd, layout, 0, set0),
+            (false, true) => self.texture(d, cmd, layout, 1, set1),
+            (false, false) => {}
+        }
+    }
+    #[inline]
     fn vertex(
         &mut self,
         d: &crate::api::Device,
@@ -817,6 +750,26 @@ impl Bindings {
                 d.cmd_bind_vertex_buffers(cmd, binding as u32, &[buffer], &[offset]);
             }
             self.vertices[binding] = (buffer, offset);
+        }
+    }
+    #[inline]
+    fn vertex_pair(
+        &mut self,
+        d: &crate::api::Device,
+        cmd: vk::CommandBuffer,
+        b0: (vk::Buffer, u64),
+        b1: (vk::Buffer, u64),
+    ) {
+        match (self.vertices[0] != b0, self.vertices[1] != b1) {
+            (true, true) => {
+                unsafe {
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[b0.0, b1.0], &[b0.1, b1.1]);
+                }
+                self.vertices = [b0, b1];
+            }
+            (true, false) => self.vertex(d, cmd, 0, b0.0, b0.1),
+            (false, true) => self.vertex(d, cmd, 1, b1.0, b1.1),
+            (false, false) => {}
         }
     }
 }

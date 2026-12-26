@@ -9,7 +9,7 @@ use crate::scene::{
 mod record;
 #[path = "scene_d3d/resources.rs"]
 mod resources;
-use record::Recorder;
+use record::{Bindings, Recorder};
 use resources::*;
 
 const R8: u32 = 61;
@@ -64,6 +64,7 @@ fn camera_context(device: &Com, ctx: &Com, mode: CameraMode) -> Result<(Option<C
 }
 struct Cameras {
     buffers: Vec<Com>,
+    last: Vec<Matrix>,
     offset: bool,
     map_mode: u32,
     max: usize,
@@ -90,6 +91,7 @@ impl Cameras {
         }
         Ok(Self {
             buffers,
+            last: Vec::with_capacity(max.min(64)),
             offset,
             map_mode: if no_overwrite {
                 MAP_NO_OVERWRITE
@@ -101,6 +103,9 @@ impl Cameras {
     }
     fn upload(&mut self, device: &Com, ctx: &Com, matrices: &[Matrix]) -> Result<()> {
         assert!(matrices.len() <= self.max);
+        if self.last.as_slice() == matrices {
+            return Ok(());
+        }
         if self.offset {
             for (mats, b) in matrices.chunks(CAMERA_PAGE).zip(&self.buffers) {
                 let m = map(ctx, b, self.map_mode)?;
@@ -124,7 +129,17 @@ impl Cameras {
                 call!(ctx,48,(Raw,u32,*const Box3D,*const c_void,u32,u32)->(),b.raw(),0,ptr::null(),mat.as_ptr().cast(),0,0);
             }
         }
+        self.last.clear();
+        self.last.extend_from_slice(matrices);
         Ok(())
+    }
+    #[inline]
+    fn key(&self, matrix: usize) -> (Raw, usize) {
+        if self.offset {
+            (self.buffers[matrix / CAMERA_PAGE].raw(), matrix % CAMERA_PAGE)
+        } else {
+            (self.buffers[matrix].raw(), 0)
+        }
     }
     fn bind(&self, ctx: &Com, context1: Option<&Com>, matrix: usize) {
         if let Some(c) = context1 {
@@ -207,6 +222,8 @@ pub struct SceneRenderer {
     retained_pending: Vec<sc::TexturedVertex>,
     retained_bytes: usize,
     matrices: Vec<Matrix>,
+    cache: Bindings,
+    prepared_report: Option<FrameReport>,
     next: usize,
     serial: u64,
     captured: Option<Vec<u8>>,
@@ -335,6 +352,8 @@ impl SceneRenderer {
             ),
             retained_bytes: 0,
             matrices: Vec::with_capacity(c.max_camera_matrices),
+            cache: Bindings::default(),
+            prepared_report: None,
             next: 0,
             serial: 0,
             captured: None,
@@ -378,8 +397,11 @@ impl SceneRenderer {
             None
         }
     }
-    fn unbind_views(&self) {
-        call!(self.ctx,8,(u32,u32,*const Raw)->(),0,3,[ptr::null_mut::<c_void>();3].as_ptr());
+    fn unbind_views(&mut self) {
+        if self.cache.views != [ptr::null_mut(); 3] {
+            call!(self.ctx,8,(u32,u32,*const Raw)->(),0,3,[ptr::null_mut::<c_void>();3].as_ptr());
+            self.cache.views = [ptr::null_mut(); 3];
+        }
     }
     fn unbind_target(&self) {
         call!(self.ctx,33,(u32,*const Raw,Raw)->(),0,ptr::null(),ptr::null_mut());
@@ -524,15 +546,20 @@ impl SceneRenderer {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
-        let i = self
-            .textures
-            .get(u.texture)
-            .ok_or(Error::Invalid("stale update texture"))?;
-        if i.shape != u.data.shape()? {
-            return Err(Error::Invalid("update shape mismatch"));
+        {
+            let i = self
+                .textures
+                .get(u.texture)
+                .ok_or(Error::Invalid("stale update texture"))?;
+            if i.shape != u.data.shape()? {
+                return Err(Error::Invalid("update shape mismatch"));
+            }
         }
         self.unbind_views();
-        i.upload(&self.ctx, u.data);
+        self.textures
+            .get(u.texture)
+            .unwrap()
+            .upload(&self.ctx, u.data);
         Ok(())
     }
     pub fn delete_texture(&mut self, id: TextureId) -> Result<()> {
@@ -583,7 +610,7 @@ impl SceneRenderer {
         self.retained_pending.clear();
         Ok(())
     }
-    fn validate(&self, f: &SceneFrame<'_>) -> Result<usize> {
+    fn validate(&self, f: &SceneFrame<'_>) -> Result<(usize, bool)> {
         let c = self.config;
         if f.sprites.len() > c.surface.max_sprites
             || f.mesh.len() > c.max_mesh_vertices
@@ -629,6 +656,7 @@ impl SceneRenderer {
             }
         };
         let mut sprites = 0usize;
+        let mut needs_main_depth = false;
         for (ops, target) in f
             .targets
             .iter()
@@ -666,15 +694,25 @@ impl SceneRenderer {
                         }
                         ref_check(r.texture, target)?;
                         ref_check(r.additive, target)?;
+                        if target == 0 && (r.depth != Depth::Off || r.clear_depth) {
+                            needs_main_depth = true;
+                        }
                     }
                 }
             }
         }
-        Ok(sprites)
+        Ok((sprites, needs_main_depth))
     }
     fn ensure_targets(&mut self, passes: &[OffscreenPass<'_>]) -> Result<()> {
         for (j, p) in passes.iter().enumerate() {
             if self.targets.get(j).is_some_and(|t| t.matches(p)) {
+                continue;
+            }
+            if let Some(pos) = self.targets[j.min(self.targets.len())..]
+                .iter()
+                .position(|t| t.matches(p))
+            {
+                self.targets.swap(j, j + pos);
                 continue;
             }
             let t = OffscreenTarget::new(&self.device, &self.ctx, p)?;
@@ -706,19 +744,35 @@ impl SceneRenderer {
         if let Surface::Window(s) = &mut self.surface {
             let start = Instant::now();
             let status = s.prepare(deadline)?;
-            r.queue_wait_ns = ns(start.elapsed());
+            r.queue_wait_ns = r.queue_wait_ns.saturating_add(ns(start.elapsed()));
             return Ok(status);
         }
         Ok(None)
     }
     pub fn prepare_frame(&mut self, deadline: Instant) -> Result<Option<DeferredReason>> {
-        let r = self.prepare(deadline, &mut FrameReport::default());
+        let mut report = FrameReport::default();
+        let r = self.prepare(deadline, &mut report);
         if r.is_err() {
             self.poisoned = true;
+        }
+        if matches!(r, Ok(None)) {
+            if let Some(prev) = &mut self.prepared_report {
+                prev.wait_ns = prev.wait_ns.saturating_add(report.wait_ns);
+                prev.queue_wait_ns = prev.queue_wait_ns.saturating_add(report.queue_wait_ns);
+                if report.retired_serial.is_some() {
+                    prev.retired_serial = report.retired_serial;
+                }
+                if report.retired_gpu_ns.is_some() {
+                    prev.retired_gpu_ns = report.retired_gpu_ns;
+                }
+            } else {
+                self.prepared_report = Some(report);
+            }
         }
         r
     }
     pub fn wait_idle(&mut self) -> Result<()> {
+        self.prepared_report = None;
         call!(self.ctx,111,()->());
         let deadline = Instant::now() + Duration::from_secs(5);
         for s in &mut self.slots {
@@ -773,13 +827,16 @@ impl SceneRenderer {
                 "ResizeBuffers",
                 call!(s.chain,13,(u32,u32,u32,u32,u32)->Hr,0,w,h,0,s.flags),
             )?;
-            s.permit = false;
+            // ResizeBuffers does not re-signal the waitable semaphore; retain
+            // any already-acquired permit so the next draw cannot deadlock.
             s.occluded = false;
         }
         self.target = Some(Target::new(&self.device, &self.surface, w, h)?);
         self.main_depth = Some(depth_view(&self.device, w, h, D24S8)?);
         self.config.surface.width = w;
         self.config.surface.height = h;
+        self.cache = Bindings::default();
+        self.prepared_report = None;
         self.poisoned = false;
         Ok(())
     }
@@ -835,13 +892,11 @@ impl SceneRenderer {
         deadline: Instant,
         capture: bool,
     ) -> Result<FrameOutcome> {
-        let sprites = self.validate(f)?;
+        let (sprites, needs_main_depth) = self.validate(f)?;
         let i = self.next;
-        let mut r = FrameReport {
-            slot: i,
-            sprites,
-            ..Default::default()
-        };
+        let mut r = self.prepared_report.take().unwrap_or_default();
+        r.slot = i;
+        r.sprites = sprites;
         let ready = self.prepare(deadline, &mut r);
         if ready.is_err() {
             self.poisoned = true;
@@ -850,7 +905,7 @@ impl SceneRenderer {
             return Ok(FrameOutcome::Deferred { reason, report: r });
         }
         self.poisoned = true;
-        let start = Instant::now();
+        let upload_start = Instant::now();
         self.matrices.clear();
         self.matrices.push(f.projection);
         self.matrices.extend(f.cameras.iter().take(256).copied());
@@ -865,15 +920,17 @@ impl SceneRenderer {
             &self.matrices,
         )?;
         self.upload_retained()?;
-        self.unbind_views();
-        for u in f.updates {
-            self.textures
-                .get(u.texture)
-                .unwrap()
-                .upload(&self.ctx, u.data);
+        if !f.updates.is_empty() {
+            self.unbind_views();
+            for u in f.updates {
+                self.textures
+                    .get(u.texture)
+                    .unwrap()
+                    .upload(&self.ctx, u.data);
+            }
         }
-        r.upload_ns = ns(start.elapsed());
-        let start = Instant::now();
+        let record_start = Instant::now();
+        r.upload_ns = ns(record_start.duration_since(upload_start));
         self.ensure_targets(f.targets)?;
         let slot = &self.slots[i];
         if let Some(t) = &slot.sprite.timing {
@@ -888,6 +945,7 @@ impl SceneRenderer {
             &self.targets,
             &self.retained,
             self.retained_buffer.raw(),
+            &mut self.cache,
             self.config.surface.geometry,
         );
         let mut base = 1 + f.cameras.len().min(256);
@@ -901,6 +959,7 @@ impl SceneRenderer {
                 [p.viewport[0].clamp(1, t.w), p.viewport[1].clamp(1, t.h)],
                 clear.then_some([0., 0., 0., f32::from(!p.alpha)]),
                 clear,
+                true,
             );
             r.vertices = r.vertices.saturating_add(recorder.record(
                 p.ops,
@@ -911,13 +970,18 @@ impl SceneRenderer {
             ));
             base += p.cameras.len().min(256);
         }
-        let dsv = self.main_depth.as_ref().ok_or(Error::Poisoned)?.raw();
+        let dsv = if needs_main_depth {
+            self.main_depth.as_ref().ok_or(Error::Poisoned)?.raw()
+        } else {
+            ptr::null_mut()
+        };
         recorder.begin(
             self.target.as_ref().ok_or(Error::Poisoned)?.view.raw(),
             dsv,
             [self.config.surface.width, self.config.surface.height],
             Some([f.clear_color[0], f.clear_color[1], f.clear_color[2], 1.0]),
-            true,
+            needs_main_depth,
+            false,
         );
         r.vertices = r.vertices.saturating_add(recorder.record(
             f.ops,
@@ -949,8 +1013,8 @@ impl SceneRenderer {
         self.serial = serial;
         self.next = (i + 1) % self.slots.len();
         r.serial = serial;
-        r.record_ns = ns(start.elapsed());
-        let start = Instant::now();
+        let present_start = Instant::now();
+        r.record_ns = ns(present_start.duration_since(record_start));
         let deferred = match &mut self.surface {
             Surface::Offscreen => {
                 call!(self.ctx,111,()->());
@@ -964,7 +1028,7 @@ impl SceneRenderer {
                 result
             }
         };
-        r.present_ns = ns(start.elapsed());
+        r.present_ns = ns(present_start.elapsed());
         if deferred.is_none() && capture {
             self.read_capture()?;
         }
