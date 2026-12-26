@@ -98,9 +98,80 @@ struct MeshPayload {
 }
 
 #[derive(Clone)]
+enum PayloadVertices {
+    Shared(Arc<[renderer::TexturedMeshVertex]>),
+    Reusable(Arc<Vec<renderer::TexturedMeshVertex>>),
+    Transient(Vec<renderer::TexturedMeshVertex>),
+    Arena { id: actors::ActorMeshId, len: u32 },
+    /// Shares the immutable geometry of an earlier non-lent payload in
+    /// `FrameBuilder::textured_meshes` (used for text/mesh shadows so they skip
+    /// cloning an `Arc` that `finish_frame` immediately deduplicates).
+    SameAs { payload_index: u32, len: u32 },
+    /// Geometry already moved into `RenderFrame::tmesh_geometries[geometry]`
+    /// when a `SameAs` shadow visited this payload first during `finish_frame`.
+    /// `shared_ptr` stores the non-zero pointer identity for `TMeshGeomKey::Shared`
+    /// when `cache_key == INVALID_TMESH_CACHE_KEY`, or `0` otherwise.
+    Emitted {
+        geometry: u32,
+        len: u32,
+        shared_ptr: u64,
+    },
+}
+
+// Keep `PayloadVertices` flat so all 6 variants fit inside `TexturedMeshVertices`'s
+// 24-byte layout (using `Vec`'s capacity niche) with a single discriminant check
+// and zero 32-byte stack-bounce STLF stalls in `finish_frame`.
+const _: () = assert!(
+    std::mem::size_of::<PayloadVertices>()
+        == std::mem::size_of::<renderer::TexturedMeshVertices>()
+);
+
+impl PayloadVertices {
+    #[inline(always)]
+    fn from_render(vertices: renderer::TexturedMeshVertices) -> Self {
+        match vertices {
+            renderer::TexturedMeshVertices::Shared(vertices) => Self::Shared(vertices),
+            renderer::TexturedMeshVertices::Reusable(vertices) => Self::Reusable(vertices),
+            renderer::TexturedMeshVertices::Transient(vertices) => Self::Transient(vertices),
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Shared(vertices) => vertices.is_empty(),
+            Self::Reusable(vertices) => vertices.is_empty(),
+            Self::Transient(vertices) => vertices.is_empty(),
+            Self::Arena { len, .. } | Self::SameAs { len, .. } | Self::Emitted { len, .. } => {
+                *len == 0
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice<'a>(
+        &'a self,
+        actor_meshes: Option<&'a [Arc<[renderer::TexturedMeshVertex]>]>,
+    ) -> &'a [renderer::TexturedMeshVertex] {
+        match self {
+            Self::Shared(vertices) => vertices.as_ref(),
+            Self::Reusable(vertices) => vertices.as_slice(),
+            Self::Transient(vertices) => vertices.as_slice(),
+            Self::Arena { id, .. } => actor_meshes
+                .and_then(|meshes| meshes.get(id.0 as usize))
+                .map_or(&[], |vertices| vertices.as_ref()),
+            Self::SameAs { .. } | Self::Emitted { .. } => {
+                debug_assert!(false, "SameAs/Emitted cannot be read as raw slice");
+                &[]
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 struct TexturedMeshPayload {
     instance: renderer::TexturedMeshInstanceRaw,
-    vertices: renderer::TexturedMeshVertices,
+    vertices: PayloadVertices,
     geom_cache_key: renderer::TMeshCacheKey,
     depth_test: bool,
     depth_write: bool,
@@ -193,6 +264,7 @@ struct FrameBuilder {
     /// Payloads that kept fragments lend to this frame. See `LENT_PAYLOAD`.
     lent_meshes: Vec<Arc<Vec<TexturedMeshPayload>>>,
     has_encoded_vertex_colors: bool,
+    has_same_as: bool,
 }
 
 /// Marks the `payload_index` of a textured mesh that a kept fragment lends to
@@ -227,6 +299,66 @@ impl FrameBuilder {
         self.textured_meshes.clear();
         self.lent_meshes.clear();
         self.has_encoded_vertex_colors = false;
+        self.has_same_as = false;
+    }
+
+    fn clear_recycling(&mut self, recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>) {
+        // Recycle any unconsumed `Transient` vertex buffers in place without
+        // moving 224-byte `Option<TexturedMeshPayload>` entries out via `drain`.
+        for slot in &mut self.textured_meshes {
+            if let Some(payload) = slot
+                && let PayloadVertices::Transient(vertices) = &mut payload.vertices
+                && vertices.capacity() > 0
+                && recycled_vertices.len() < MAX_RECYCLED_TEXT_MESH_VERTEX_BUFFERS
+            {
+                let mut taken = std::mem::take(vertices);
+                taken.clear();
+                recycled_vertices.push(taken);
+            }
+        }
+        self.textured_meshes.clear();
+        self.items.clear();
+        self.meshes.clear();
+        self.lent_meshes.clear();
+        self.has_encoded_vertex_colors = false;
+        self.has_same_as = false;
+    }
+
+    /// Replaces any `PayloadVertices::SameAs` references in `start..` with
+    /// owned clones before a pass (clipping, masking, or vertex-color packing)
+    /// may mutate or take the referenced source payload in place.
+    fn materialize_same_as_in_range(&mut self, start: usize) {
+        if !self.has_same_as {
+            return;
+        }
+        for index in start..self.items.len() {
+            let item = self.items[index];
+            if item.kind != DrawKind::TexturedMesh || lent_payload(item.payload_index).is_some() {
+                continue;
+            }
+            let same_as = match &self.textured_mesh(item.payload_index).vertices {
+                PayloadVertices::SameAs { payload_index, .. } => Some(*payload_index),
+                _ => None,
+            };
+            if let Some(source_index) = same_as {
+                let cloned = match &self.textured_mesh(source_index).vertices {
+                    PayloadVertices::Shared(v) => PayloadVertices::Shared(Arc::clone(v)),
+                    PayloadVertices::Reusable(v) => PayloadVertices::Reusable(Arc::clone(v)),
+                    PayloadVertices::Transient(v) => PayloadVertices::Transient(v.clone()),
+                    PayloadVertices::Arena { id, len } => {
+                        PayloadVertices::Arena { id: *id, len: *len }
+                    }
+                    PayloadVertices::SameAs { .. } | PayloadVertices::Emitted { .. } => {
+                        debug_assert!(false, "SameAs must reference an unemitted payload");
+                        PayloadVertices::Transient(Vec::new())
+                    }
+                };
+                self.textured_meshes[item.payload_index as usize]
+                    .as_mut()
+                    .expect("draw item references live textured-mesh payload")
+                    .vertices = cloned;
+            }
+        }
     }
 
     fn reserve(&mut self, additional: usize) {
@@ -238,7 +370,9 @@ impl FrameBuilder {
     fn append_retained_meshes(&mut self, cached: &CachedRetainedFrame) -> [u32; 2] {
         self.has_encoded_vertex_colors |= cached.has_encoded_vertex_colors;
         let mesh_start = saturating_u32(self.meshes.len());
-        self.meshes.extend(cached.meshes.iter().cloned().map(Some));
+        if !cached.meshes.is_empty() {
+            self.meshes.extend(cached.meshes.iter().cloned().map(Some));
+        }
         let textured_mesh_start = cached
             .textured_meshes
             .as_ref()
@@ -272,20 +406,15 @@ impl FrameBuilder {
         }
     }
 
-    /// The vertices of a textured-mesh draw. The frame's own payload gives them
-    /// away; a lent one shares them.
+    /// Resolves `PayloadVertices::SameAs` to its owning payload's vertices.
     #[inline(always)]
-    fn take_vertices(&mut self, payload_index: u32) -> renderer::TexturedMeshVertices {
-        if lent_payload(payload_index).is_some() {
-            return self.textured_mesh(payload_index).vertices.clone();
+    fn resolved_vertices<'a>(&'a self, vertices: &'a PayloadVertices) -> &'a PayloadVertices {
+        match vertices {
+            &PayloadVertices::SameAs { payload_index, .. } => {
+                &self.textured_mesh(payload_index).vertices
+            }
+            other => other,
         }
-        let payload = self.textured_meshes[payload_index as usize]
-            .as_mut()
-            .expect("draw item references live textured-mesh payload");
-        std::mem::replace(
-            &mut payload.vertices,
-            renderer::TexturedMeshVertices::Transient(Vec::new()),
-        )
     }
 
     /// Gives draw `index` a payload of its own if a kept fragment lent it one.
@@ -461,7 +590,7 @@ impl FrameBuilder {
                 camera,
                 TexturedMeshPayload {
                     instance,
-                    vertices,
+                    vertices: PayloadVertices::from_render(vertices),
                     geom_cache_key,
                     depth_test,
                     depth_write,
@@ -543,7 +672,7 @@ impl FrameBuilder {
                 };
                 self.textured_meshes[slot as usize] = Some(TexturedMeshPayload {
                     instance,
-                    vertices,
+                    vertices: PayloadVertices::from_render(vertices),
                     geom_cache_key,
                     depth_test,
                     depth_write,
@@ -589,9 +718,35 @@ impl FrameBuilder {
                         .take()
                         .expect("draw item references live textured-mesh payload")
                 };
+                let vertices = match payload.vertices {
+                    PayloadVertices::Shared(v) => renderer::TexturedMeshVertices::Shared(v),
+                    PayloadVertices::Reusable(v) => renderer::TexturedMeshVertices::Reusable(v),
+                    PayloadVertices::Transient(v) => renderer::TexturedMeshVertices::Transient(v),
+                    PayloadVertices::SameAs { payload_index, .. } => {
+                        match &self.textured_mesh(payload_index).vertices {
+                            PayloadVertices::Shared(v) => {
+                                renderer::TexturedMeshVertices::Shared(Arc::clone(v))
+                            }
+                            PayloadVertices::Reusable(v) => {
+                                renderer::TexturedMeshVertices::Reusable(Arc::clone(v))
+                            }
+                            PayloadVertices::Transient(v) => clone_transient_vertices(v),
+                            PayloadVertices::Arena { .. }
+                            | PayloadVertices::SameAs { .. }
+                            | PayloadVertices::Emitted { .. } => {
+                                debug_assert!(false, "unexpected nested SameAs/Arena in clip path");
+                                renderer::TexturedMeshVertices::Transient(Vec::new())
+                            }
+                        }
+                    }
+                    PayloadVertices::Arena { .. } | PayloadVertices::Emitted { .. } => {
+                        debug_assert!(false, "arena/emitted mesh payload cannot enter clip path");
+                        renderer::TexturedMeshVertices::Transient(Vec::new())
+                    }
+                };
                 EditablePayload::TexturedMesh {
                     instance: payload.instance,
-                    vertices: payload.vertices,
+                    vertices,
                     geom_cache_key: payload.geom_cache_key,
                     depth_test: payload.depth_test,
                     depth_write: payload.depth_write,
@@ -998,6 +1153,7 @@ impl ActorXFold {
 
 impl<'a> ActorSegment<'a> {
     /// Applies a clip-space parent transform to every camera in this fragment.
+    #[inline]
     #[must_use]
     pub fn with_projection(mut self, prefix: &'a Matrix4) -> Self {
         self.projection_prefix = (*prefix != Matrix4::IDENTITY).then_some(prefix);
@@ -1005,6 +1161,7 @@ impl<'a> ActorSegment<'a> {
     }
 
     /// Translates this fragment, including its flat draw tail, without cloning actors.
+    #[inline]
     #[must_use]
     pub fn with_offset(mut self, offset: [f32; 2]) -> Self {
         if offset == [0.0; 2] {
@@ -1025,6 +1182,7 @@ impl<'a> ActorSegment<'a> {
         self
     }
 
+    #[inline]
     #[must_use]
     pub const fn new(actors: &'a [actors::Actor]) -> Self {
         Self {
@@ -1041,6 +1199,7 @@ impl<'a> ActorSegment<'a> {
         }
     }
 
+    #[inline]
     #[must_use]
     pub const fn shifted(actors: &'a [actors::Actor], z_shift: i16) -> Self {
         Self {
@@ -1103,6 +1262,7 @@ impl<'a> ActorSegment<'a> {
     /// Appends an already-resolved flat draw tail after this actor slice. The
     /// optional camera is the final view-projection matrix for those draws;
     /// actor camera scopes must be closed before the tail begins.
+    #[inline]
     #[must_use]
     pub const fn with_flat_draws(
         mut self,
@@ -1399,9 +1559,10 @@ where
     // Hold one immutable arena borrow for the whole composition pass. Resolving
     // an actor ID is then a bounds-checked slice access, not a RefCell borrow.
     let actor_textures = actor_resources.map(actors::ActorResourceArena::texture_keys);
+    let actor_meshes = actor_resources.map(actors::ActorResourceArena::mesh_geometries);
     let mut builder = std::mem::take(&mut scratch.frame_builder);
     builder.clear();
-    scratch.retained_frames.pass += 1;
+    scratch.retained_frames.begin_pass();
     let object_capacity = actor_segments
         .clone()
         .fold(0usize, |count, segment| match segment.source {
@@ -1464,6 +1625,7 @@ where
         texture_cache: &mut texture_cache,
         texture_ctx,
         actor_textures: actor_textures.as_deref(),
+        actor_meshes: actor_meshes.as_deref(),
         total_elapsed,
         last_font: None,
     };
@@ -1540,6 +1702,7 @@ where
         &mut builder,
         &mut sprite_instances,
         &mut scratch.recycled_text_mesh_vertices,
+        actor_meshes.as_deref(),
     );
     let needs_draw_order = !builder
         .items
@@ -1584,6 +1747,9 @@ where
         finish_frame(
             true,
             &mut builder,
+            actor_meshes.as_deref(),
+            &mut scratch.recycled_geometries,
+            &mut scratch.recycled_text_mesh_vertices,
             &mut mesh_vertices,
             &mut tmesh_instances,
             &mut tmesh_geometries,
@@ -1594,6 +1760,9 @@ where
         finish_frame(
             false,
             &mut builder,
+            actor_meshes.as_deref(),
+            &mut scratch.recycled_geometries,
+            &mut scratch.recycled_text_mesh_vertices,
             &mut mesh_vertices,
             &mut tmesh_instances,
             &mut tmesh_geometries,
@@ -1662,6 +1831,13 @@ pub struct ComposeScratch {
     transient_text_mesh_builders: Vec<TextMeshBatchBuilder>,
     text_attr_scratch: TextAttrScratch,
     recycled_text_mesh_vertices: Vec<Vec<renderer::TexturedMeshVertex>>,
+    /// `Shared` and `RetainedFrame`-owned `Reusable` textured-mesh buffers handed
+    /// back by `recycle_frame` so the immediately following frame can move
+    /// matching geometries back into `RenderFrame::tmesh_geometries` without
+    /// atomic refcount traffic. Unused entries are cleared at the end of
+    /// `finish_frame`, and `reusable` entries are cleared before any retained
+    /// frame rebuilds.
+    recycled_geometries: RecycledGeometryPool,
     retained_frames: RetainedFrameCache,
     collect_frame_stats: bool,
     frame_stats: ComposeFrameStats,
@@ -1742,6 +1918,7 @@ impl ComposeScratch {
         let ordered_items = &mut self.draw_layer_order.ordered_items;
         ordered_items.reserve_exact(ordered_capacity.saturating_sub(ordered_items.len()));
         reserve_vec_headroom(&mut self.frame_builder.textured_meshes, textured_mesh_floor);
+        self.recycled_geometries.reserve_headroom(textured_mesh_floor);
         reserve_vec_headroom(&mut self.sprite_instances, draw_floor);
         reserve_vec_headroom(&mut self.sorted_sprite_instances, sorted_sprite_floor);
         reserve_vec_headroom(&mut self.sparse_z_keys, lookup_floor);
@@ -1771,19 +1948,11 @@ impl ComposeScratch {
         }
         self.render_target_frames = targets;
         let mut geometries = std::mem::take(&mut render.tmesh_geometries);
-        for geometry in geometries.drain(..) {
-            let renderer::TexturedMeshVertices::Transient(mut vertices) = geometry.vertices else {
-                continue;
-            };
-            if self.recycled_text_mesh_vertices.len() >= MAX_RECYCLED_TEXT_MESH_VERTEX_BUFFERS {
-                continue;
-            }
-            vertices.clear();
-            self.recycled_text_mesh_vertices.push(vertices);
-        }
+        self.recycled_geometries
+            .recycle_from(&mut geometries, &mut self.recycled_text_mesh_vertices);
         self.tmesh_geometries = geometries;
         // These buffers contain plain values and are cleared before the next
-        // composition pass. Geometry above releases shared ownership now.
+        // composition pass.
         self.sprite_instances = std::mem::take(&mut render.sprite_instances);
         self.mesh_vertices = std::mem::take(&mut render.mesh_vertices);
         self.tmesh_instances = std::mem::take(&mut render.tmesh_instances);
@@ -1793,15 +1962,8 @@ impl ComposeScratch {
 
     fn recycle_target_frame(&mut self, mut target: renderer::RenderTargetFrame) {
         let mut geometries = std::mem::take(&mut target.tmesh_geometries);
-        for geometry in geometries.drain(..) {
-            let renderer::TexturedMeshVertices::Transient(mut vertices) = geometry.vertices else {
-                continue;
-            };
-            if self.recycled_text_mesh_vertices.len() < MAX_RECYCLED_TEXT_MESH_VERTEX_BUFFERS {
-                vertices.clear();
-                self.recycled_text_mesh_vertices.push(vertices);
-            }
-        }
+        self.recycled_geometries
+            .recycle_from(&mut geometries, &mut self.recycled_text_mesh_vertices);
         self.tmesh_geometries = geometries;
         self.sprite_instances = target.sprite_instances;
         self.mesh_vertices = target.mesh_vertices;
@@ -1812,8 +1974,8 @@ impl ComposeScratch {
 
     /// Starts a new song-lifetime retained presentation working set.
     pub fn clear_retained_frames(&mut self) {
-        self.retained_frames.entries.clear();
-        self.retained_frames.stats = RetainedFrameCacheStats::default();
+        self.retained_frames.clear();
+        self.recycled_geometries.clear_all();
         for target in &mut self.render_target_scratches {
             target.clear_retained_frames();
         }
@@ -1931,8 +2093,15 @@ struct CachedRetainedFrame {
     vertices: Vec<Arc<Vec<renderer::TexturedMeshVertex>>>,
     /// Where the moving children go, in drawing order.
     gaps: Vec<RetainedFrameGap>,
-    /// The last composition pass that drew this output.
+}
+
+struct RetainedFrameSlot {
+    key: RetainedFrameKey,
+    /// The last composition pass that drew this output. Stored outside
+    /// `CachedRetainedFrame` so taking `cached` while composing moving children
+    /// never makes the active slot appear stale to eviction.
     used: u64,
+    cached: CachedRetainedFrame,
 }
 
 /// The place of one moving child among the kept draws and sprites.
@@ -1968,7 +2137,13 @@ struct MovingOutput {
 /// `retained_frame_stats`. Hit cost is linear only in the fragment's final draw
 /// count; misses are bounded by the child count supplied by the screen.
 struct RetainedFrameCache {
-    entries: HashMap<RetainedFrameKey, CachedRetainedFrame, deadlib_hash::FxBuildHasher>,
+    /// Dense slot table (bounded by `MAX_RETAINED_FRAME_ENTRIES`).
+    entries: Vec<RetainedFrameSlot>,
+    /// Fallback key -> slot index map when `visit_order` does not match.
+    index: HashMap<RetainedFrameKey, u8, deadlib_hash::FxBuildHasher>,
+    /// Predicted slot index for the `i`-th retained frame lookup in a pass.
+    visit_order: Vec<u8>,
+    visit_cursor: usize,
     stats: RetainedFrameCacheStats,
     /// Composition passes so far.
     pass: u64,
@@ -1982,7 +2157,10 @@ struct RetainedFrameCache {
 impl Default for RetainedFrameCache {
     fn default() -> Self {
         Self {
-            entries: HashMap::default(),
+            entries: Vec::new(),
+            index: HashMap::default(),
+            visit_order: Vec::new(),
+            visit_cursor: 0,
             stats: RetainedFrameCacheStats::default(),
             pass: 0,
             turned_away: [0; MAX_RETAINED_FRAME_ENTRIES],
@@ -1993,25 +2171,78 @@ impl Default for RetainedFrameCache {
 }
 
 impl RetainedFrameCache {
-    /// Frees the entry of a full cache for `key`, and returns its buffers.
+    #[inline(always)]
+    fn begin_pass(&mut self) {
+        self.pass += 1;
+        self.visit_cursor = 0;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.visit_order.clear();
+        self.visit_cursor = 0;
+        self.stats = RetainedFrameCacheStats::default();
+    }
+
+    #[inline(always)]
+    fn record_visit(&mut self, visit_pos: usize, slot: u8) {
+        if visit_pos < self.visit_order.len() {
+            self.visit_order[visit_pos] = slot;
+        } else if visit_pos == self.visit_order.len()
+            && self.visit_order.len() < MAX_RETAINED_FRAME_ENTRIES * 2
+        {
+            self.visit_order.push(slot);
+        }
+    }
+
+    /// Look up `key`, checking the previous pass's visit order before probing
+    /// the hash index.
+    #[inline(always)]
+    fn lookup_slot(&mut self, key: &RetainedFrameKey) -> (usize, Option<usize>) {
+        let visit_pos = self.visit_cursor;
+        self.visit_cursor = self.visit_cursor.saturating_add(1);
+        if let Some(&slot) = self.visit_order.get(visit_pos)
+            && let Some(entry) = self.entries.get(usize::from(slot))
+            && entry.key == *key
+        {
+            return (visit_pos, Some(usize::from(slot)));
+        }
+        let found = self.index.get(key).copied().map(usize::from);
+        if let Some(slot) = found {
+            self.record_visit(visit_pos, slot as u8);
+        }
+        (visit_pos, found)
+    }
+
+    /// Chooses an entry to reuse in place when the cache is full.
     #[inline(never)]
-    fn make_room(
+    fn choose_eviction_slot(
         &mut self,
         key: &RetainedFrameKey,
         stamp: (u64, u64),
-    ) -> Option<CachedRetainedFrame> {
-        let hash = self.entries.hasher().hash_one((key, stamp));
+    ) -> Option<usize> {
+        let hash = self.index.hasher().hash_one((key, stamp));
         if !self.turned_away.contains(&hash) {
             self.turned_away[self.next_turned_away] = hash;
             self.next_turned_away = (self.next_turned_away + 1) % MAX_RETAINED_FRAME_ENTRIES;
             return None;
         }
-        let (&oldest, _) = self
+        let (slot_idx, _) = self
             .entries
             .iter()
-            .filter(|(_, cached)| cached.used + 1 < self.pass)
-            .min_by_key(|(_, cached)| cached.used)?;
-        self.entries.remove(&oldest)
+            .enumerate()
+            .filter(|(_, slot)| slot.used + 1 < self.pass)
+            .min_by_key(|(_, slot)| slot.used)?;
+        Some(slot_idx)
+    }
+
+    fn remove_slot(&mut self, slot_idx: usize) {
+        let removed = self.entries.swap_remove(slot_idx);
+        self.index.remove(&removed.key);
+        if let Some(moved) = self.entries.get(slot_idx) {
+            self.index.insert(moved.key, slot_idx as u8);
+        }
     }
 }
 
@@ -2055,14 +2286,15 @@ impl FrameGeometryIndex {
     }
 
     /// The geometry known under `identity`. Otherwise notes that it is `geometry`.
+    /// Returns `(existing, inserted_into_index)`.
     #[inline(always)]
-    fn find_or_add(&mut self, identity: TMeshGeomKey, geometry: u32) -> Option<u32> {
+    fn find_or_add_tracked(&mut self, identity: TMeshGeomKey, geometry: u32) -> (Option<u32>, bool) {
         let (TMeshGeomKey::Cached(bits) | TMeshGeomKey::Shared(bits)) = identity;
         let mut slot = (bits.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as u8;
         while self.slots[usize::from(slot)] != 0 {
             let entry = self.entries[usize::from(self.slots[usize::from(slot)]) - 1];
             if entry.0 == identity {
-                return Some(entry.1);
+                return (Some(entry.1), false);
             }
             slot = slot.wrapping_add(1);
         }
@@ -2073,8 +2305,15 @@ impl FrameGeometryIndex {
             }
             self.entries.push((identity, geometry));
             self.slots[usize::from(slot)] = known as u8 + 1;
+            return (None, true);
         }
-        None
+        (None, false)
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    fn find_or_add(&mut self, identity: TMeshGeomKey, geometry: u32) -> Option<u32> {
+        self.find_or_add_tracked(identity, geometry).0
     }
 }
 
@@ -2162,23 +2401,417 @@ fn sprite_runs_are_compatible(previous: renderer::SpriteRun, current: renderer::
         && previous.camera == current.camera
 }
 
-fma_leaf! {
-    fn finish_frame = finish_frame_core(
+#[cold]
+#[inline(never)]
+fn clone_transient_vertices(
+    vertices: &[renderer::TexturedMeshVertex],
+) -> renderer::TexturedMeshVertices {
+    renderer::TexturedMeshVertices::Transient(vertices.to_vec())
+}
+
+const MAX_RECYCLED_SHARED_GEOMETRIES: usize = 256;
+
+#[derive(Default)]
+struct RecycledGeometryPool {
+    shared: Vec<Option<Arc<[renderer::TexturedMeshVertex]>>>,
+    reusable: Vec<Option<Arc<Vec<renderer::TexturedMeshVertex>>>>,
+    retained_reusable_mask: [u64; 4],
+}
+
+impl RecycledGeometryPool {
+    fn reserve_headroom(&mut self, textured_mesh_floor: usize) {
+        let floor = textured_mesh_floor.min(MAX_RECYCLED_SHARED_GEOMETRIES);
+        reserve_vec_headroom(&mut self.shared, floor);
+        reserve_vec_headroom(&mut self.reusable, floor);
+    }
+
+    fn clear_reusable(&mut self) {
+        self.reusable.clear();
+    }
+
+    fn clear_all(&mut self) {
+        self.shared.clear();
+        self.reusable.clear();
+        self.retained_reusable_mask = [0; 4];
+    }
+
+    #[inline(always)]
+    fn mark_retained_reusable(&mut self, geometry: u32) {
+        let idx = geometry as usize;
+        if idx < MAX_RECYCLED_SHARED_GEOMETRIES {
+            self.retained_reusable_mask[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+
+    #[inline(always)]
+    fn is_retained_reusable(&self, idx: usize) -> bool {
+        idx < MAX_RECYCLED_SHARED_GEOMETRIES
+            && ((self.retained_reusable_mask[idx >> 6] >> (idx & 63)) & 1) != 0
+    }
+
+    fn recycle_from(
+        &mut self,
+        geometries: &mut Vec<renderer::TexturedMeshGeometry>,
+        recycled_text_mesh_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
+    ) {
+        self.shared.clear();
+        self.reusable.clear();
+        for (idx, geometry) in geometries.drain(..).enumerate() {
+            match geometry.vertices {
+                renderer::TexturedMeshVertices::Shared(vertices) => {
+                    if self.shared.len() < MAX_RECYCLED_SHARED_GEOMETRIES {
+                        self.shared.push(Some(vertices));
+                    }
+                }
+                renderer::TexturedMeshVertices::Transient(mut vertices) => {
+                    if recycled_text_mesh_vertices.len() < MAX_RECYCLED_TEXT_MESH_VERTEX_BUFFERS {
+                        vertices.clear();
+                        recycled_text_mesh_vertices.push(vertices);
+                    }
+                }
+                renderer::TexturedMeshVertices::Reusable(vertices) => {
+                    // Only retain `RetainedFrame`-owned `Reusable` buffers (which
+                    // hold 1 ref in `own_vertices`, 1 in `textured_meshes`, and 1
+                    // here -> strong_count >= 3). Caller-owned buffers like
+                    // `PreparedTextMeshes` and `HoldMeshScratch` drop immediately
+                    // so `Arc::get_mut` sees unique ownership.
+                    if self.is_retained_reusable(idx)
+                        && self.reusable.len() < MAX_RECYCLED_SHARED_GEOMETRIES
+                        && Arc::strong_count(&vertices) >= 3
+                    {
+                        self.reusable.push(Some(vertices));
+                    }
+                }
+            }
+        }
+        self.retained_reusable_mask = [0; 4];
+    }
+}
+
+#[inline(always)]
+fn take_recycled_arc<T: ?Sized>(
+    recycled: &mut [Option<Arc<T>>],
+    cursor: &mut usize,
+    target: &Arc<T>,
+) -> Option<Arc<T>> {
+    let len = recycled.len();
+    let start = *cursor;
+    if start < len
+        && let Some(arc) = &recycled[start]
+        && Arc::ptr_eq(arc, target)
+    {
+        *cursor = start + 1;
+        return recycled[start].take();
+    }
+    for i in start.saturating_add(1)..len {
+        if let Some(arc) = &recycled[i]
+            && Arc::ptr_eq(arc, target)
+        {
+            *cursor = i + 1;
+            return recycled[i].take();
+        }
+    }
+    for i in 0..start.min(len) {
+        if let Some(arc) = &recycled[i]
+            && Arc::ptr_eq(arc, target)
+        {
+            return recycled[i].take();
+        }
+    }
+    None
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn push_cloned_payload_vertices(
+    vertices: &PayloadVertices,
+    cache_key: renderer::TMeshCacheKey,
+    next_geometry: u32,
+    from_lent: bool,
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
+    recycled: &mut RecycledGeometryPool,
+    shared_cursor: &mut usize,
+    reusable_cursor: &mut usize,
+    geometries: &mut Vec<renderer::TexturedMeshGeometry>,
+) {
+    match vertices {
+        PayloadVertices::Shared(arc) => {
+            let shared = take_recycled_arc(&mut recycled.shared, shared_cursor, arc)
+                .unwrap_or_else(|| Arc::clone(arc));
+            geometries.push(renderer::TexturedMeshGeometry {
+                vertices: renderer::TexturedMeshVertices::Shared(shared),
+                cache_key,
+            });
+        }
+        PayloadVertices::Reusable(arc) => {
+            let reusable = if from_lent {
+                recycled.mark_retained_reusable(next_geometry);
+                take_recycled_arc(&mut recycled.reusable, reusable_cursor, arc)
+                    .unwrap_or_else(|| Arc::clone(arc))
+            } else {
+                Arc::clone(arc)
+            };
+            geometries.push(renderer::TexturedMeshGeometry {
+                vertices: renderer::TexturedMeshVertices::Reusable(reusable),
+                cache_key,
+            });
+        }
+        PayloadVertices::Transient(vertices) => {
+            geometries.push(renderer::TexturedMeshGeometry {
+                vertices: clone_transient_vertices(vertices),
+                cache_key,
+            });
+        }
+        PayloadVertices::Arena { id, .. } => {
+            if let Some(arc) = actor_meshes.and_then(|meshes| meshes.get(id.0 as usize)) {
+                let shared = take_recycled_arc(&mut recycled.shared, shared_cursor, arc)
+                    .unwrap_or_else(|| Arc::clone(arc));
+                geometries.push(renderer::TexturedMeshGeometry {
+                    vertices: renderer::TexturedMeshVertices::Shared(shared),
+                    cache_key,
+                });
+            } else {
+                geometries.push(renderer::TexturedMeshGeometry {
+                    vertices: renderer::TexturedMeshVertices::Transient(Vec::new()),
+                    cache_key,
+                });
+            }
+        }
+        PayloadVertices::SameAs { .. } | PayloadVertices::Emitted { .. } => {
+            debug_assert!(false, "unexpected SameAs/Emitted in push_cloned_payload_vertices");
+            geometries.push(renderer::TexturedMeshGeometry {
+                vertices: renderer::TexturedMeshVertices::Transient(Vec::new()),
+                cache_key,
+            });
+        }
+    }
+}
+
+/// Out-of-line geometry materializer called only on the first draw of each
+/// distinct `TexturedMeshGeometry` in a frame. Keeping this out of line keeps
+/// `finish_frame::fused` small and free of register spilling.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_tmesh_geometry_from_builder(
+    builder: &mut FrameBuilder,
+    mut payload_index: u32,
+    cache_key: renderer::TMeshCacheKey,
+    next_geometry: u32,
+    identity: Option<TMeshGeomKey>,
+    can_move_same_as: bool,
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
+    recycled: &mut RecycledGeometryPool,
+    shared_cursor: &mut usize,
+    reusable_cursor: &mut usize,
+    geometries: &mut Vec<renderer::TexturedMeshGeometry>,
+) {
+    let mut same_as_len = 0u32;
+    if lent_payload(payload_index).is_none()
+        && let PayloadVertices::SameAs {
+            payload_index: source_index,
+            len,
+        } = builder.textured_mesh(payload_index).vertices
+    {
+        if !can_move_same_as {
+            let source = &builder.textured_mesh(source_index).vertices;
+            push_cloned_payload_vertices(
+                source,
+                cache_key,
+                next_geometry,
+                lent_payload(source_index).is_some(),
+                actor_meshes,
+                recycled,
+                shared_cursor,
+                reusable_cursor,
+                geometries,
+            );
+            return;
+        }
+        payload_index = source_index;
+        same_as_len = len;
+    }
+
+    if let Some((fragment, payload)) = lent_payload(payload_index) {
+        push_cloned_payload_vertices(
+            &builder.lent_meshes[fragment][payload].vertices,
+            cache_key,
+            next_geometry,
+            true,
+            actor_meshes,
+            recycled,
+            shared_cursor,
+            reusable_cursor,
+            geometries,
+        );
+        return;
+    }
+
+    let payload = builder.textured_meshes[payload_index as usize]
+        .as_mut()
+        .expect("draw item references live textured-mesh payload");
+    if matches!(
+        payload.vertices,
+        PayloadVertices::Arena { .. }
+            | PayloadVertices::SameAs { .. }
+            | PayloadVertices::Emitted { .. }
+    ) {
+        push_cloned_payload_vertices(
+            &payload.vertices,
+            cache_key,
+            next_geometry,
+            false,
+            actor_meshes,
+            recycled,
+            shared_cursor,
+            reusable_cursor,
+            geometries,
+        );
+        return;
+    }
+
+    let replacement = if same_as_len != 0 {
+        let shared_ptr = match identity {
+            Some(TMeshGeomKey::Shared(ptr)) => ptr,
+            _ => 0,
+        };
+        PayloadVertices::Emitted {
+            geometry: next_geometry,
+            len: same_as_len,
+            shared_ptr,
+        }
+    } else {
+        PayloadVertices::Transient(Vec::new())
+    };
+    let vertices = match std::mem::replace(&mut payload.vertices, replacement) {
+        PayloadVertices::Shared(arc) => renderer::TexturedMeshVertices::Shared(arc),
+        PayloadVertices::Reusable(arc) => renderer::TexturedMeshVertices::Reusable(arc),
+        PayloadVertices::Transient(vec) => renderer::TexturedMeshVertices::Transient(vec),
+        _ => unreachable!("checked owned Render-equivalent variant above"),
+    };
+    geometries.push(renderer::TexturedMeshGeometry {
+        vertices,
+        cache_key,
+    });
+}
+
+#[inline(always)]
+#[allow(
+    unsafe_code,
+    clippy::too_many_arguments,
+    reason = "runtime FMA detection guards the specialized AVX/FMA call"
+)]
+fn finish_frame(
+    track_sprite_runs: bool,
+    builder: &mut FrameBuilder,
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
+    recycled_geometries: &mut RecycledGeometryPool,
+    recycled_text_mesh_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
+    mesh_vertices: &mut Vec<renderer::MeshVertex>,
+    tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
+    tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
+    ops: &mut Vec<renderer::DrawOp>,
+    geometry_index: &mut FrameGeometryIndex,
+) -> SpriteGatherStats {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[target_feature(enable = "fma")]
+        #[allow(
+            unsafe_code,
+            clippy::too_many_arguments,
+            reason = "entered only after runtime FMA detection"
+        )]
+        unsafe fn fused(
+            track_sprite_runs: bool,
+            builder: &mut FrameBuilder,
+            actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
+            recycled_geometries: &mut RecycledGeometryPool,
+            recycled_text_mesh_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
+            mesh_vertices: &mut Vec<renderer::MeshVertex>,
+            tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
+            tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
+            ops: &mut Vec<renderer::DrawOp>,
+            geometry_index: &mut FrameGeometryIndex,
+        ) -> SpriteGatherStats {
+            finish_frame_core::<true>(
+                track_sprite_runs,
+                builder,
+                actor_meshes,
+                recycled_geometries,
+                recycled_text_mesh_vertices,
+                mesh_vertices,
+                tmesh_instances,
+                tmesh_geometries,
+                ops,
+                geometry_index,
+            )
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: runtime detection checks CPU and OS support for FMA (which implies AVX).
+            return unsafe {
+                fused(
+                    track_sprite_runs,
+                    builder,
+                    actor_meshes,
+                    recycled_geometries,
+                    recycled_text_mesh_vertices,
+                    mesh_vertices,
+                    tmesh_instances,
+                    tmesh_geometries,
+                    ops,
+                    geometry_index,
+                )
+            };
+        }
+    }
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn portable(
         track_sprite_runs: bool,
         builder: &mut FrameBuilder,
+        actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
+        recycled_geometries: &mut RecycledGeometryPool,
+        recycled_text_mesh_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
         mesh_vertices: &mut Vec<renderer::MeshVertex>,
         tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
         tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
         ops: &mut Vec<renderer::DrawOp>,
         geometry_index: &mut FrameGeometryIndex,
-    ) -> SpriteGatherStats
+    ) -> SpriteGatherStats {
+        finish_frame_core::<false>(
+            track_sprite_runs,
+            builder,
+            actor_meshes,
+            recycled_geometries,
+            recycled_text_mesh_vertices,
+            mesh_vertices,
+            tmesh_instances,
+            tmesh_geometries,
+            ops,
+            geometry_index,
+        )
+    }
+    portable(
+        track_sprite_runs,
+        builder,
+        actor_meshes,
+        recycled_geometries,
+        recycled_text_mesh_vertices,
+        mesh_vertices,
+        tmesh_instances,
+        tmesh_geometries,
+        ops,
+        geometry_index,
+    )
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn finish_frame_core(
+fn finish_frame_core<const USE_AVX: bool>(
     track_sprite_runs: bool,
     builder: &mut FrameBuilder,
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
+    recycled_geometries: &mut RecycledGeometryPool,
+    recycled_text_mesh_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
     mesh_vertices: &mut Vec<renderer::MeshVertex>,
     tmesh_instances: &mut Vec<renderer::TexturedMeshInstanceRaw>,
     tmesh_geometries: &mut Vec<renderer::TexturedMeshGeometry>,
@@ -2188,9 +2821,12 @@ fn finish_frame_core(
     if ops.capacity() < builder.items.len() {
         ops.reserve(builder.items.len());
     }
+    recycled_geometries.retained_reusable_mask = [0; 4];
     let mut sprite_stats = SpriteGatherStats::default();
     let mut previous_sprite = None;
     let mut cursor = 0usize;
+    let mut shared_cursor = 0usize;
+    let mut reusable_cursor = 0usize;
     // Isolated models request depth resets around themselves. Every backend
     // starts a pass with cleared depth, and only depth-tested runs read or write
     // it, so a request resolves to one reset before the next depth-tested run,
@@ -2198,13 +2834,19 @@ fn finish_frame_core(
     let mut pending_clear = false;
     let mut depth_written = false;
     while cursor < builder.items.len() {
-        let item = builder.items[cursor];
+        // Borrow `DrawItem` in place rather than copying its 24 bytes onto the
+        // stack and immediately reloading sub-fields (store-to-load forwarding stall).
+        let item = &builder.items[cursor];
+        let kind = item.kind;
         let texture_handle = item.texture_handle;
+        let payload_index = item.payload_index;
+        let item_z = item.z;
         let blend = item.blend;
         let camera = item.camera;
-        match item.kind {
+        let vertex_color_encoding = item.vertex_color_encoding;
+        match kind {
             DrawKind::Sprite => {
-                let instance_start = item.payload_index;
+                let instance_start = payload_index;
                 if texture_handle == renderer::INVALID_TEXTURE_HANDLE {
                     cursor += 1;
                     continue;
@@ -2244,7 +2886,7 @@ fn finish_frame_core(
             }
             DrawKind::Mesh => {
                 // The final builder.clear() releases all copied mesh sources.
-                let payload = builder.meshes[item.payload_index as usize]
+                let payload = builder.meshes[payload_index as usize]
                     .as_ref()
                     .expect("draw item references live mesh payload");
                 if payload.vertices.is_empty() {
@@ -2253,18 +2895,18 @@ fn finish_frame_core(
                 }
                 let vertex_start = saturating_u32(mesh_vertices.len());
                 let transform = payload.transform;
-                append_mesh_vertices(
+                append_mesh_vertices::<USE_AVX>(
                     mesh_vertices,
                     &transform,
                     payload.tint,
-                    item.vertex_color_encoding,
+                    vertex_color_encoding,
                     payload.vertices.as_ref(),
                 );
                 let mut object_count = 1usize;
-                while let Some(next) = builder.items.get(cursor + object_count).copied() {
+                while let Some(next) = builder.items.get(cursor + object_count) {
                     // A layer boundary restarts triangle assembly if the preceding
                     // mesh run ends with one or two unused vertices.
-                    if next.z != item.z
+                    if next.z != item_z
                         || next.blend != blend
                         || next.camera != camera
                         || next.kind != DrawKind::Mesh
@@ -2278,7 +2920,7 @@ fn finish_frame_core(
                     else {
                         break;
                     };
-                    append_mesh_vertices(
+                    append_mesh_vertices::<USE_AVX>(
                         mesh_vertices,
                         &payload.transform,
                         payload.tint,
@@ -2300,7 +2942,7 @@ fn finish_frame_core(
             }
             DrawKind::TexturedMesh => {
                 // The instance is copied straight from its payload into the frame.
-                let payload = builder.textured_mesh(item.payload_index);
+                let payload = builder.textured_mesh(payload_index);
                 let &TexturedMeshPayload {
                     ref instance,
                     ref vertices,
@@ -2326,21 +2968,45 @@ fn finish_frame_core(
                     false
                 };
                 let mut clear_depth_after = clear_depth_after;
-                let identity = tmesh_identity(vertices, geom_cache_key);
+                let identity = tmesh_identity(builder, vertices, geom_cache_key, actor_meshes);
                 let additive_texture = instance.additive_texture;
                 let instance_start = saturating_u32(tmesh_instances.len());
                 push_copy(tmesh_instances, instance);
-                let geometry = push_tmesh_geometry(
-                    || builder.take_vertices(item.payload_index),
-                    geom_cache_key,
-                    identity,
-                    tmesh_geometries,
-                    geometry_index,
-                );
+                let geometry = if let &PayloadVertices::Emitted { geometry, .. } =
+                    builder.resolved_vertices(vertices)
+                {
+                    geometry
+                } else {
+                    let next_geometry = saturating_u32(tmesh_geometries.len());
+                    let (existing, inserted) = match identity {
+                        Some(identity) => {
+                            geometry_index.find_or_add_tracked(identity, next_geometry)
+                        }
+                        None => (None, false),
+                    };
+                    if let Some(known) = existing {
+                        known
+                    } else {
+                        push_tmesh_geometry_from_builder(
+                            builder,
+                            payload_index,
+                            geom_cache_key,
+                            next_geometry,
+                            identity,
+                            inserted,
+                            actor_meshes,
+                            recycled_geometries,
+                            &mut shared_cursor,
+                            &mut reusable_cursor,
+                            tmesh_geometries,
+                        );
+                        next_geometry
+                    }
+                };
                 let mut object_count = 1usize;
                 while !clear_depth_after
                     && identity.is_some()
-                    && let Some(next) = builder.items.get(cursor + object_count).copied()
+                    && let Some(next) = builder.items.get(cursor + object_count)
                 {
                     if next.texture_handle != texture_handle
                         || next.blend != blend
@@ -2357,7 +3023,12 @@ fn finish_frame_core(
                         || payload.depth_write != depth_write
                         || payload.depth_test_on_fail != depth_test_on_fail
                         || payload.sampler != sampler
-                        || tmesh_identity(&payload.vertices, payload.geom_cache_key) != identity
+                        || tmesh_identity(
+                            builder,
+                            &payload.vertices,
+                            payload.geom_cache_key,
+                            actor_meshes,
+                        ) != identity
                     {
                         break;
                     }
@@ -2388,7 +3059,9 @@ fn finish_frame_core(
             }
         }
     }
-    builder.clear();
+    builder.clear_recycling(recycled_text_mesh_vertices);
+    recycled_geometries.shared.clear();
+    recycled_geometries.reusable.clear();
     sprite_stats
 }
 
@@ -2399,6 +3072,7 @@ fn push_copy<T: Copy>(out: &mut Vec<T>, value: &T) {
     out.extend_from_slice(std::slice::from_ref(value));
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn push_tmesh_geometry(
     vertices: impl FnOnce() -> renderer::TexturedMeshVertices,
@@ -2422,25 +3096,111 @@ fn push_tmesh_geometry(
 
 #[inline(always)]
 fn tmesh_identity(
-    vertices: &renderer::TexturedMeshVertices,
+    builder: &FrameBuilder,
+    vertices: &PayloadVertices,
     cache_key: renderer::TMeshCacheKey,
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
 ) -> Option<TMeshGeomKey> {
     if cache_key != renderer::INVALID_TMESH_CACHE_KEY {
         return Some(TMeshGeomKey::Cached(cache_key));
     }
-    match vertices {
-        renderer::TexturedMeshVertices::Shared(vertices) => {
-            Some(TMeshGeomKey::Shared(vertices.as_ptr() as u64))
+    match builder.resolved_vertices(vertices) {
+        PayloadVertices::Shared(vertices) => Some(TMeshGeomKey::Shared(vertices.as_ptr() as u64)),
+        PayloadVertices::Reusable(vertices) => Some(TMeshGeomKey::Shared(vertices.as_ptr() as u64)),
+        PayloadVertices::Transient(_) => None,
+        PayloadVertices::Arena { id, .. } => actor_meshes
+            .and_then(|meshes| meshes.get(id.0 as usize))
+            .map(|vertices| TMeshGeomKey::Shared(vertices.as_ptr() as u64)),
+        PayloadVertices::SameAs { .. } => None,
+        PayloadVertices::Emitted { shared_ptr, .. } => {
+            (*shared_ptr != 0).then_some(TMeshGeomKey::Shared(*shared_ptr))
         }
-        renderer::TexturedMeshVertices::Reusable(vertices) => {
-            Some(TMeshGeomKey::Shared(vertices.as_ptr() as u64))
+    }
+}
+
+/// AVX1 kernel translating 4 `MeshVertex` (96 bytes = 3 × 256-bit vectors) per
+/// iteration: `pos = [x + tx, ty - y]`, leaving every `color` lane bit-exact
+/// via `vblendps`.
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "avx")]
+#[allow(
+    unsafe_code,
+    reason = "AVX1 4-vertex translate kernel for MeshVertex, entered only under FMA/AVX dispatch"
+)]
+unsafe fn append_mesh_vertices_translate_avx(
+    out: &mut Vec<renderer::MeshVertex>,
+    vertices: &[renderer::MeshVertex],
+    tx: f32,
+    ty: f32,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_blend_ps, _mm256_loadu_ps, _mm256_setr_ps, _mm256_storeu_ps,
+        _mm256_xor_ps,
+    };
+    const _: () = {
+        assert!(std::mem::size_of::<renderer::MeshVertex>() == 24);
+        assert!(std::mem::align_of::<renderer::MeshVertex>() == 4);
+        assert!(std::mem::offset_of!(renderer::MeshVertex, pos) == 0);
+        assert!(std::mem::offset_of!(renderer::MeshVertex, color) == 8);
+    };
+
+    let count = vertices.len();
+    out.reserve(count);
+    let old_len = out.len();
+    let dst_base = unsafe { out.as_mut_ptr().add(old_len) };
+    let src_base = vertices.as_ptr();
+
+    let sign = f32::from_bits(0x8000_0000);
+    // Four 24-byte MeshVertex records = 24 f32s packed across three 8-lane YMMs:
+    //   v0: [x0, y0, r0, g0,  b0, a0, x1, y1]
+    //   v1: [r1, g1, b1, a1,  x2, y2, r2, g2]
+    //   v2: [b2, a2, x3, y3,  r3, g3, b3, a3]
+    let xor0 = _mm256_setr_ps(0.0, sign, 0.0, 0.0, 0.0, 0.0, 0.0, sign);
+    let add0 = _mm256_setr_ps(tx, ty, 0.0, 0.0, 0.0, 0.0, tx, ty);
+    let xor1 = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, 0.0, sign, 0.0, 0.0);
+    let add1 = _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, tx, ty, 0.0, 0.0);
+    let xor2 = _mm256_setr_ps(0.0, 0.0, 0.0, sign, 0.0, 0.0, 0.0, 0.0);
+    let add2 = _mm256_setr_ps(0.0, 0.0, tx, ty, 0.0, 0.0, 0.0, 0.0);
+
+    let chunks = count / 4;
+    let mut src_f32 = src_base.cast::<f32>();
+    let mut dst_f32 = dst_base.cast::<f32>();
+    for _ in 0..chunks {
+        // SAFETY: `chunks * 4 <= count`, `src_f32` reads 24 f32s (4 vertices)
+        // and `dst_f32` writes 24 f32s within reserved spare capacity.
+        unsafe {
+            let v0 = _mm256_loadu_ps(src_f32);
+            let v1 = _mm256_loadu_ps(src_f32.add(8));
+            let v2 = _mm256_loadu_ps(src_f32.add(16));
+            let t0 = _mm256_add_ps(_mm256_xor_ps(v0, xor0), add0);
+            let t1 = _mm256_add_ps(_mm256_xor_ps(v1, xor1), add1);
+            let t2 = _mm256_add_ps(_mm256_xor_ps(v2, xor2), add2);
+            _mm256_storeu_ps(dst_f32, _mm256_blend_ps(v0, t0, 0b1100_0011));
+            _mm256_storeu_ps(dst_f32.add(8), _mm256_blend_ps(v1, t1, 0b0011_0000));
+            _mm256_storeu_ps(dst_f32.add(16), _mm256_blend_ps(v2, t2, 0b0000_1100));
+            src_f32 = src_f32.add(24);
+            dst_f32 = dst_f32.add(24);
         }
-        renderer::TexturedMeshVertices::Transient(_) => None,
+    }
+    let done = chunks * 4;
+    for i in done..count {
+        // SAFETY: `i < count` and `dst_base` has room for `count` vertices.
+        unsafe {
+            let v = *src_base.add(i);
+            dst_base.add(i).write(renderer::MeshVertex {
+                pos: [v.pos[0] + tx, ty - v.pos[1]],
+                color: v.color,
+            });
+        }
+    }
+    // SAFETY: all `count` vertices in `old_len..old_len + count` were initialized.
+    unsafe {
+        out.set_len(old_len + count);
     }
 }
 
 #[inline(always)]
-fn append_mesh_vertices(
+fn append_mesh_vertices<const USE_AVX: bool>(
     out: &mut Vec<renderer::MeshVertex>,
     transform: &Matrix4,
     tint: [f32; 4],
@@ -2457,21 +3217,38 @@ fn append_mesh_vertices(
     {
         let translate_x = transform.w_axis.x;
         let translate_y = transform.w_axis.y;
-        out.extend(vertices.iter().map(|vertex| renderer::MeshVertex {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        #[allow(
+            unsafe_code,
+            reason = "USE_AVX is true only inside finish_frame::fused after runtime FMA/AVX detection"
+        )]
+        if USE_AVX {
+            // SAFETY: caller verified FMA (and thus AVX) support at runtime.
+            unsafe {
+                append_mesh_vertices_translate_avx(out, vertices, translate_x, translate_y);
+            }
+            return;
+        }
+        out.extend(vertices.iter().map(move |vertex| renderer::MeshVertex {
             pos: [vertex.pos[0] + translate_x, translate_y - vertex.pos[1]],
             color: vertex.color,
         }));
         return;
     }
 
-    out.extend(vertices.iter().map(|vertex| {
-        let pos = *transform * Vector4::new(vertex.pos[0], vertex.pos[1], 0.0, 1.0);
+    let transform = *transform;
+    out.extend(vertices.iter().map(move |vertex| {
+        let pos = transform * Vector4::new(vertex.pos[0], vertex.pos[1], 0.0, 1.0);
         renderer::MeshVertex {
             pos: [pos.x, pos.y],
             color: match encoding {
                 actors::VertexColorEncoding::Float => mul_rgba(vertex.color, tint),
-                actors::VertexColorEncoding::RageVColor => rage_vertex_color(mul_rgba(vertex.color, tint)),
-                actors::VertexColorEncoding::RageMultiVertex => rage_multi_vertex_color(vertex.color, tint),
+                actors::VertexColorEncoding::RageVColor => {
+                    rage_vertex_color(mul_rgba(vertex.color, tint))
+                }
+                actors::VertexColorEncoding::RageMultiVertex => {
+                    rage_multi_vertex_color(vertex.color, tint)
+                }
             },
         }
     }));
@@ -3319,6 +4096,7 @@ type TextureLookupMap = HashMap<usize, TextureCacheEntry, TextLayoutHasher>;
 struct TextureLookupCache {
     generation: u64,
     frame: u64,
+    white_handle: Option<renderer::TextureHandle>,
     entries: TextureLookupMap,
 }
 
@@ -3339,6 +4117,14 @@ impl TextureLookupCache {
 
     fn clear_entries(&mut self) {
         self.entries.clear();
+        self.white_handle = None;
+    }
+
+    #[inline(always)]
+    fn white_handle<T: TextureContext + ?Sized>(&mut self, texture_ctx: &T) -> renderer::TextureHandle {
+        *self
+            .white_handle
+            .get_or_insert_with(|| texture_ctx.texture_handle("__white"))
     }
 
     #[inline(always)]
@@ -3430,6 +4216,14 @@ impl<'c, T: TextureContext + ?Sized> TextureLookup<'c, T> {
     fn handle(&mut self) -> renderer::TextureHandle {
         let (texture_ctx, key) = (self.texture_ctx, self.key);
         self.entry().handle(texture_ctx, key)
+    }
+
+    #[inline(always)]
+    fn white_handle(&mut self) -> renderer::TextureHandle {
+        if let Some(cache) = self.cache.as_deref_mut() {
+            return cache.white_handle(self.texture_ctx);
+        }
+        self.handle()
     }
 }
 
@@ -3764,11 +4558,39 @@ pub struct TextLayoutFrameStats {
 /// never enters the per-value GPU cache. Prewarmed-u16 domains are bounded dense
 /// lookup tables populated at a transition; live hits are one bounds check and
 /// never hash, allocate, evict, or rebuild.
+struct OwnedLayoutBucket {
+    key: TextLayoutKey,
+    /// Direct lookup for single-byte ASCII strings (such as segmented score
+    /// counter digits `"0".."9"` and `"."`). Stored as `layout_index + 1` (`0` = empty).
+    ascii_single: [u32; 128],
+    entries: OwnedLayoutMap,
+}
+
+impl OwnedLayoutBucket {
+    fn new(key: TextLayoutKey) -> Self {
+        Self {
+            key,
+            ascii_single: [0; 128],
+            entries: HashMap::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, text: &[u8]) -> Option<usize> {
+        if text.len() == 1 && text[0] < 128 {
+            let slot = self.ascii_single[usize::from(text[0])];
+            return (slot != 0).then(|| (slot - 1) as usize);
+        }
+        self.entries.get(text).map(|entry| entry.layout_index)
+    }
+}
+
 pub struct TextLayoutCache {
     // Keep arena growth moving pointers instead of large layouts with initialized OnceCells.
     #[allow(clippy::vec_box)]
     layouts: Vec<Box<CachedTextLayout>>,
-    owned_entries: HashMap<TextLayoutKey, OwnedLayoutMap, TextLayoutHasher>,
+    owned_buckets: Vec<OwnedLayoutBucket>,
+    last_owned_bucket: usize,
     shared_aliases: SharedAliasMap,
     entry_count: usize,
     alias_count: usize,
@@ -3819,7 +4641,8 @@ impl TextLayoutCache {
         let max_entries = max_entries.max(1);
         Self {
             layouts: Vec::new(),
-            owned_entries: HashMap::default(),
+            owned_buckets: Vec::new(),
+            last_owned_bucket: 0,
             shared_aliases: HashMap::default(),
             entry_count: 0,
             alias_count: 0,
@@ -3873,7 +4696,8 @@ impl TextLayoutCache {
 
     pub fn clear(&mut self) {
         self.layouts.clear();
-        self.owned_entries.clear();
+        self.owned_buckets.clear();
+        self.last_owned_bucket = 0;
         self.shared_aliases.clear();
         self.entry_count = 0;
         self.alias_count = 0;
@@ -3920,8 +4744,8 @@ impl TextLayoutCache {
 
     #[cfg(test)]
     fn owned_layout(&self, key: TextLayoutKey, text: &str) -> Option<&CachedTextLayout> {
-        let entries = self.owned_entries.get(&key)?;
-        let layout_index = entries.get(text.as_bytes())?.layout_index;
+        let bucket = self.owned_buckets.iter().find(|bucket| bucket.key == key)?;
+        let layout_index = bucket.get(text.as_bytes())?;
         Some(self.layouts.get(layout_index)?.as_ref())
     }
 
@@ -3957,13 +4781,36 @@ impl TextLayoutCache {
             return None;
         }
         let layout_index = self.layouts.len();
-        let replaced = self
-            .owned_entries
-            .entry(key)
-            .or_default()
-            .insert(text.as_bytes().into(), OwnedLayoutEntry { layout_index });
-        debug_assert!(replaced.is_none());
-        self.entry_count += usize::from(replaced.is_none());
+        let bucket_index = if let Some(idx) = self
+            .owned_buckets
+            .iter()
+            .position(|bucket| bucket.key == key)
+        {
+            idx
+        } else {
+            let idx = self.owned_buckets.len();
+            self.owned_buckets.push(OwnedLayoutBucket::new(key));
+            idx
+        };
+        self.last_owned_bucket = bucket_index;
+        let bucket = &mut self.owned_buckets[bucket_index];
+        let bytes = text.as_bytes();
+        let is_new = if bytes.len() == 1
+            && bytes[0] < 128
+            && let Ok(encoded) = u32::try_from(layout_index.saturating_add(1))
+        {
+            let slot = &mut bucket.ascii_single[usize::from(bytes[0])];
+            let was_empty = *slot == 0;
+            *slot = encoded;
+            was_empty
+        } else {
+            bucket
+                .entries
+                .insert(bytes.into(), OwnedLayoutEntry { layout_index })
+                .is_none()
+        };
+        debug_assert!(is_new);
+        self.entry_count += usize::from(is_new);
         self.layouts.push(layout);
         Some(layout_index)
     }
@@ -4023,6 +4870,28 @@ impl TextLayoutCache {
             wrap_width_pixels: wrap_width_pixels.unwrap_or(-1),
         };
         let _ = self.get_or_build_owned(key, font, fonts, text);
+    }
+
+    /// Prewarm both the layout and fill mesh batches for a known alignment so
+    /// first-use rendering performs zero lazy batch allocations.
+    pub fn prewarm_text_aligned(
+        &mut self,
+        fonts: &font::FontMap,
+        font_name: &'static str,
+        text: &str,
+        wrap_width_pixels: Option<i32>,
+        align: actors::TextAlign,
+    ) {
+        let Some(font) = fonts.get(font_name) else {
+            return;
+        };
+        let key = TextLayoutKey {
+            font_key: font_chain_key(font, fonts),
+            line_spacing: font.line_spacing,
+            wrap_width_pixels: wrap_width_pixels.unwrap_or(-1),
+        };
+        let layout = self.get_or_build_owned(key, font, fonts, text);
+        let _ = layout.fill_batches(align);
     }
 
     /// Prepares a dense decimal layout domain and its fill geometry. Live actors
@@ -4121,9 +4990,23 @@ impl TextLayoutCache {
                     .as_ref()
                     .is_some_and(|old| old.key == key && Arc::ptr_eq(&old.text, text))
                 {
-                    let mut layout = Box::new(CachedTextLayout::frame_inline_scratch());
+                    let layout = match slot.as_mut() {
+                        Some(existing) => {
+                            existing.key = key;
+                            existing.text = Arc::clone(text);
+                            &mut existing.layout
+                        }
+                        None => {
+                            let inserted = slot.insert(DynamicTextLayoutSlot {
+                                key,
+                                text: Arc::clone(text),
+                                layout: Box::new(CachedTextLayout::frame_inline_scratch()),
+                            });
+                            &mut inserted.layout
+                        }
+                    };
                     rebuild_cached_text_layout(
-                        &mut layout,
+                        layout,
                         font,
                         fonts,
                         &text.text,
@@ -4140,11 +5023,6 @@ impl TextLayoutCache {
                             .built_glyphs
                             .saturating_add(saturating_u32(layout.glyphs.len()));
                     }
-                    *slot = Some(DynamicTextLayoutSlot {
-                        key,
-                        text: Arc::clone(text),
-                        layout,
-                    });
                 }
                 ResolvedTextLayout::cached(&slot.as_ref().unwrap().layout)
             }
@@ -4300,7 +5178,21 @@ impl TextLayoutCache {
 
     #[inline(always)]
     fn find_owned_layout(&mut self, key: TextLayoutKey, text: &[u8]) -> Option<usize> {
-        let layout_index = self.owned_entries.get(&key)?.get(text)?.layout_index;
+        let bucket_idx = if self
+            .owned_buckets
+            .get(self.last_owned_bucket)
+            .is_some_and(|bucket| bucket.key == key)
+        {
+            self.last_owned_bucket
+        } else {
+            let idx = self
+                .owned_buckets
+                .iter()
+                .position(|bucket| bucket.key == key)?;
+            self.last_owned_bucket = idx;
+            idx
+        };
+        let layout_index = self.owned_buckets[bucket_idx].get(text)?;
         if let Some(frame_stats) = self.frame_stats.as_mut() {
             frame_stats.owned_hits = frame_stats.owned_hits.saturating_add(1);
         }
@@ -5801,6 +6693,7 @@ fn capture_retained_frame(
     cached: &mut CachedRetainedFrame,
     objects: &FrameBuilder,
     sprite_instances: &[renderer::SpriteInstanceRaw],
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
     start: [usize; 2],
     moving: &[MovingOutput],
 ) -> Option<()> {
@@ -5825,6 +6718,7 @@ fn capture_retained_frame(
             cached,
             objects,
             sprite_instances,
+            actor_meshes,
             from,
             output.start,
             &mut own_used,
@@ -5837,7 +6731,15 @@ fn capture_retained_frame(
         from = output.end;
     }
     let end = [objects.items.len(), sprite_instances.len()];
-    capture_retained_range(cached, objects, sprite_instances, from, end, &mut own_used)
+    capture_retained_range(
+        cached,
+        objects,
+        sprite_instances,
+        actor_meshes,
+        from,
+        end,
+        &mut own_used,
+    )
 }
 
 /// Copies the draws and sprites between two pairs of list lengths.
@@ -5845,6 +6747,7 @@ fn capture_retained_range(
     cached: &mut CachedRetainedFrame,
     objects: &FrameBuilder,
     sprite_instances: &[renderer::SpriteInstanceRaw],
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
     [object_start, sprite_start]: [usize; 2],
     [object_end, sprite_end]: [usize; 2],
     own_used: &mut usize,
@@ -5883,18 +6786,26 @@ fn capture_retained_range(
             }
             DrawKind::TexturedMesh => {
                 let payload = objects.textured_mesh(source.payload_index);
-                let vertices = match &payload.vertices {
-                    renderer::TexturedMeshVertices::Shared(vertices) => {
-                        renderer::TexturedMeshVertices::Shared(Arc::clone(vertices))
+                let resolved_vertices = objects.resolved_vertices(&payload.vertices);
+                let vertices = match resolved_vertices {
+                    PayloadVertices::Shared(vertices) => {
+                        PayloadVertices::Shared(Arc::clone(vertices))
                     }
                     // Prepared text rotates its buffers and a transient buffer
                     // returns to the pool, so neither may be held here. The copy
                     // gets the same capacity, so longer text needs no growth.
-                    renderer::TexturedMeshVertices::Transient(source) => {
-                        retained_vertex_copy(own_vertices, own_used, source)
+                    PayloadVertices::Transient(source) => {
+                        PayloadVertices::from_render(retained_vertex_copy(own_vertices, own_used, source))
                     }
-                    renderer::TexturedMeshVertices::Reusable(source) => {
-                        retained_vertex_copy(own_vertices, own_used, source)
+                    PayloadVertices::Reusable(source) => {
+                        PayloadVertices::from_render(retained_vertex_copy(own_vertices, own_used, source))
+                    }
+                    PayloadVertices::Arena { id, .. } => {
+                        let shared = actor_meshes?.get(id.0 as usize)?;
+                        PayloadVertices::Shared(Arc::clone(shared))
+                    }
+                    PayloadVertices::SameAs { .. } | PayloadVertices::Emitted { .. } => {
+                        return None;
                     }
                 };
                 let payloads = Arc::get_mut(textured_meshes.get_or_insert_default())?;
@@ -6312,9 +7223,10 @@ fn push_shadow_objects_for_range(
                 shadow_tint[3] *= instance.tint[3];
                 instance.tint = shadow_tint;
                 instance.set_transform(t_world * instance.transform());
+                let mut used_same_as = false;
                 let vertices = if native_sprite {
                     let mut vertices = take_recycled_text_mesh_vertices(recycled_vertices);
-                    vertices.extend_from_slice(&source.vertices);
+                    vertices.extend_from_slice(out.resolved_vertices(&source.vertices).as_slice(None));
                     // Sprite::DrawTexture uses the first corner's diffuse alpha
                     // for all four shadow corners, separately for each fade quad.
                     for quad in vertices.chunks_mut(6) {
@@ -6323,43 +7235,76 @@ fn push_shadow_objects_for_range(
                             vertex.color = [1.0, 1.0, 1.0, alpha];
                         }
                     }
-                    renderer::TexturedMeshVertices::Transient(vertices)
+                    PayloadVertices::Transient(vertices)
                 } else {
+                    let is_owned = lent_payload(item.payload_index).is_none() && z < item.z;
                     match &source.vertices {
-                        renderer::TexturedMeshVertices::Shared(vertices) => {
-                            renderer::TexturedMeshVertices::Shared(Arc::clone(vertices))
+                        PayloadVertices::Shared(vertices) => {
+                            if is_owned
+                                && let Ok(len) = u32::try_from(vertices.len())
+                                && len != 0
+                            {
+                                used_same_as = true;
+                                PayloadVertices::SameAs {
+                                    payload_index: item.payload_index,
+                                    len,
+                                }
+                            } else {
+                                PayloadVertices::Shared(Arc::clone(vertices))
+                            }
                         }
-                        renderer::TexturedMeshVertices::Reusable(vertices) => {
-                            renderer::TexturedMeshVertices::Reusable(Arc::clone(vertices))
+                        PayloadVertices::Reusable(vertices) => {
+                            if is_owned
+                                && let Ok(len) = u32::try_from(vertices.len())
+                                && len != 0
+                            {
+                                used_same_as = true;
+                                PayloadVertices::SameAs {
+                                    payload_index: item.payload_index,
+                                    len,
+                                }
+                            } else {
+                                PayloadVertices::Reusable(Arc::clone(vertices))
+                            }
                         }
-                        renderer::TexturedMeshVertices::Transient(vertices) => {
+                        PayloadVertices::Transient(vertices) => {
                             let mut copy = take_recycled_text_mesh_vertices(recycled_vertices);
                             copy.extend_from_slice(vertices);
-                            renderer::TexturedMeshVertices::Transient(copy)
+                            PayloadVertices::Transient(copy)
+                        }
+                        &PayloadVertices::Arena { id, len } => PayloadVertices::Arena { id, len },
+                        &PayloadVertices::SameAs { payload_index, len } => {
+                            used_same_as = true;
+                            PayloadVertices::SameAs { payload_index, len }
+                        }
+                        PayloadVertices::Emitted { .. } => {
+                            unreachable!("shadows are pushed before finish_frame emits geometries")
                         }
                     }
                 };
+                let payload = TexturedMeshPayload {
+                    instance,
+                    vertices,
+                    geom_cache_key: if native_sprite {
+                        renderer::INVALID_TMESH_CACHE_KEY
+                    } else {
+                        source.geom_cache_key
+                    },
+                    depth_test: source.depth_test,
+                    depth_write: source.depth_write,
+                    depth_test_on_fail: source.depth_test_on_fail,
+                    clear_depth: source.clear_depth,
+                    clear_depth_after: source.clear_depth_after,
+                    sampler: source.sampler,
+                };
+                out.has_same_as |= used_same_as;
                 out.push_textured_mesh(
                     item.texture_handle,
                     item.order,
                     z,
                     item.blend,
                     item.camera,
-                    TexturedMeshPayload {
-                        instance,
-                        vertices,
-                        geom_cache_key: if native_sprite {
-                            renderer::INVALID_TMESH_CACHE_KEY
-                        } else {
-                            source.geom_cache_key
-                        },
-                        depth_test: source.depth_test,
-                        depth_write: source.depth_write,
-                        depth_test_on_fail: source.depth_test_on_fail,
-                        clear_depth: source.clear_depth,
-                        clear_depth_after: source.clear_depth_after,
-                        sampler: source.sampler,
-                    },
+                    payload,
                 );
             }
         }
@@ -6391,6 +7336,7 @@ struct ComposePass<'p, T: TextureContext + ?Sized> {
     texture_cache: &'p mut TextureLookupCache,
     texture_ctx: &'p T,
     actor_textures: Option<&'p [Arc<str>]>,
+    actor_meshes: Option<&'p [Arc<[renderer::TexturedMeshVertex]>]>,
     total_elapsed: f32,
     /// The font of the previous text actor. Neighbors tend to share it.
     last_font: Option<(&'static str, &'p font::Font)>,
@@ -6520,40 +7466,48 @@ fn pack_draw_vertex_colors(
     builder: &mut FrameBuilder,
     sprites: &mut [renderer::SpriteInstanceRaw],
     recycled_vertices: &mut Vec<Vec<renderer::TexturedMeshVertex>>,
+    actor_meshes: Option<&[Arc<[renderer::TexturedMeshVertex]>]>,
 ) {
     if !std::mem::take(&mut builder.has_encoded_vertex_colors) {
         return;
     }
+    builder.materialize_same_as_in_range(0);
     // Every parent/proxy tint and generated shadow is now present. Visibility
     // decisions used the original float alpha, even when its packed byte is 0.
     for index in 0..builder.items.len() {
-        let item = &mut builder.items[index];
-        if item.kind == DrawKind::Mesh {
+        let kind = builder.items[index].kind;
+        if kind == DrawKind::Mesh {
             // Colored meshes are copied to the final vertex buffer below;
             // encode during that copy, preserving their shared source buffers.
             continue;
         }
-        let encoding = std::mem::take(&mut item.vertex_color_encoding);
+        let encoding = std::mem::take(&mut builder.items[index].vertex_color_encoding);
         if encoding == actors::VertexColorEncoding::Float {
             continue;
         }
-        match item.kind {
+        let payload_index = builder.items[index].payload_index;
+        match kind {
             DrawKind::Sprite => {
-                let sprite = &mut sprites[item.payload_index as usize];
+                let sprite = &mut sprites[payload_index as usize];
                 sprite.tint = rage_vertex_color(sprite.tint);
             }
             DrawKind::TexturedMesh => {
-                let mesh = builder.own_textured_mesh(index);
-                // Binary corner colors commute with packing. Ordinary sprite
-                // quads, glow, and full-length fades retain their shared geometry.
-                let glow = mesh.instance.texture_mask > 0.5;
-                let modulate = encoding == actors::VertexColorEncoding::RageMultiVertex && !glow;
-                if mesh.vertices.iter().all(|vertex| {
-                    vertex
-                        .color
-                        .iter()
-                        .all(|&channel| channel == 1.0 || (!glow && channel == 0.0))
-                }) {
+                let (glow, modulate, all_binary) = {
+                    let mesh = builder.textured_mesh(payload_index);
+                    let glow = mesh.instance.texture_mask > 0.5;
+                    let modulate =
+                        encoding == actors::VertexColorEncoding::RageMultiVertex && !glow;
+                    let slice = mesh.vertices.as_slice(actor_meshes);
+                    let all_binary = slice.iter().all(|vertex| {
+                        vertex
+                            .color
+                            .iter()
+                            .all(|&channel| channel == 1.0 || (!glow && channel == 0.0))
+                    });
+                    (glow, modulate, all_binary)
+                };
+                if all_binary {
+                    let mesh = builder.own_textured_mesh(index);
                     mesh.instance.tint = if modulate {
                         rage_multi_vertex_color([1.0; 4], mesh.instance.tint)
                     } else {
@@ -6561,15 +7515,13 @@ fn pack_draw_vertex_colors(
                     };
                     continue;
                 }
-                let source = std::mem::replace(
-                    &mut mesh.vertices,
-                    renderer::TexturedMeshVertices::Transient(Vec::new()),
-                );
+                let mesh = builder.own_textured_mesh(index);
+                let source = std::mem::replace(&mut mesh.vertices, PayloadVertices::Transient(Vec::new()));
                 let mut vertices = match source {
-                    renderer::TexturedMeshVertices::Transient(vertices) => vertices,
+                    PayloadVertices::Transient(vertices) => vertices,
                     source => {
                         let mut vertices = take_recycled_text_mesh_vertices(recycled_vertices);
-                        vertices.extend_from_slice(&source);
+                        vertices.extend_from_slice(source.as_slice(actor_meshes));
                         vertices
                     }
                 };
@@ -6582,7 +7534,7 @@ fn pack_draw_vertex_colors(
                         rage_vertex_color(mul_rgba(vertex.color, mesh.instance.tint))
                     };
                 }
-                mesh.vertices = renderer::TexturedMeshVertices::Transient(vertices);
+                mesh.vertices = PayloadVertices::Transient(vertices);
                 mesh.instance.tint = [1.0; 4];
                 mesh.geom_cache_key = renderer::INVALID_TMESH_CACHE_KEY;
             }
@@ -6682,14 +7634,189 @@ fn resolved_sprite_source<'a>(
     })
 }
 
-fma_leaf! {
-    #[allow(clippy::too_many_arguments)]
-    fn build_flat_sprite = flat_sprite_core<T>(
+#[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "runtime FMA detection hoisted once per flat draw slice"
+)]
+fn build_flat_draw_slice<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    draws: &[actors::FlatDraw],
+    tints: &FlatTintStack,
+    place: &ActorPlace<'_>,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[inline(never)]
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
+        unsafe fn sprite_fma<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            sprite: &actors::FlatSprite,
+            tints: &FlatTintStack,
+            place: &ActorPlace<'_>,
+        ) {
+            flat_sprite_core(pass, sprite, tints, place);
+        }
+        #[inline(never)]
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
+        unsafe fn textured_mesh_fma<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            mesh: &actors::FlatTexturedMesh,
+            tints: &FlatTintStack,
+            place: &ActorPlace<'_>,
+        ) {
+            flat_textured_mesh_core(pass, mesh, tints, place);
+        }
+        #[inline(never)]
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
+        unsafe fn prepared_text_fma<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            text: &FlatPreparedTextView,
+            place: &ActorPlace<'_>,
+        ) {
+            flat_prepared_text_core(pass, text, place);
+        }
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
+        unsafe fn fused<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            draws: &[actors::FlatDraw],
+            tints: &FlatTintStack,
+            place: &ActorPlace<'_>,
+        ) {
+            for draw in draws {
+                match draw {
+                    actors::FlatDraw::Sprite(sprite) => {
+                        // SAFETY: caller holds FMA target feature.
+                        unsafe { sprite_fma(pass, sprite, tints, place) };
+                    }
+                    actors::FlatDraw::TexturedMesh(mesh) => {
+                        // SAFETY: caller holds FMA target feature.
+                        unsafe { textured_mesh_fma(pass, mesh, tints, place) };
+                    }
+                    actors::FlatDraw::PreparedU32(text) => {
+                        let view = FlatPreparedTextView {
+                            align: text.align,
+                            offset: text.offset,
+                            color: tints.apply(text.color),
+                            font: text.font,
+                            content: actors::TextContent::PreparedU32 {
+                                text: text.text,
+                                slot: text.slot,
+                            },
+                            align_text: text.align_text,
+                            z: text.z,
+                            scale: text.scale,
+                            blend: text.blend,
+                            shadow_len: text.shadow_len,
+                            shadow_color: tints.apply(text.shadow_color),
+                        };
+                        // SAFETY: caller holds FMA target feature.
+                        unsafe { prepared_text_fma(pass, &view, place) };
+                    }
+                    actors::FlatDraw::PreparedInline(text) => {
+                        let view = FlatPreparedTextView {
+                            align: text.align,
+                            offset: text.offset,
+                            color: tints.apply(text.color),
+                            font: text.font,
+                            content: actors::TextContent::FrameInline {
+                                text: text.text,
+                                slot: text.slot,
+                            },
+                            align_text: text.align_text,
+                            z: text.z,
+                            scale: text.scale,
+                            blend: text.blend,
+                            shadow_len: text.shadow_len,
+                            shadow_color: tints.apply(text.shadow_color),
+                        };
+                        // SAFETY: caller holds FMA target feature.
+                        unsafe { prepared_text_fma(pass, &view, place) };
+                    }
+                }
+            }
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: runtime detection checks CPU and OS support for FMA.
+            return unsafe { fused(pass, draws, tints, place) };
+        }
+    }
+    #[inline(never)]
+    fn sprite_portable<T: TextureContext + ?Sized>(
         pass: &mut ComposePass<'_, T>,
         sprite: &actors::FlatSprite,
         tints: &FlatTintStack,
         place: &ActorPlace<'_>,
-    )
+    ) {
+        flat_sprite_core(pass, sprite, tints, place);
+    }
+    #[inline(never)]
+    fn textured_mesh_portable<T: TextureContext + ?Sized>(
+        pass: &mut ComposePass<'_, T>,
+        mesh: &actors::FlatTexturedMesh,
+        tints: &FlatTintStack,
+        place: &ActorPlace<'_>,
+    ) {
+        flat_textured_mesh_core(pass, mesh, tints, place);
+    }
+    #[inline(never)]
+    fn prepared_text_portable<T: TextureContext + ?Sized>(
+        pass: &mut ComposePass<'_, T>,
+        text: &FlatPreparedTextView,
+        place: &ActorPlace<'_>,
+    ) {
+        flat_prepared_text_core(pass, text, place);
+    }
+    for draw in draws {
+        match draw {
+            actors::FlatDraw::Sprite(sprite) => sprite_portable(pass, sprite, tints, place),
+            actors::FlatDraw::TexturedMesh(mesh) => textured_mesh_portable(pass, mesh, tints, place),
+            actors::FlatDraw::PreparedU32(text) => prepared_text_portable(
+                pass,
+                &FlatPreparedTextView {
+                    align: text.align,
+                    offset: text.offset,
+                    color: tints.apply(text.color),
+                    font: text.font,
+                    content: actors::TextContent::PreparedU32 {
+                        text: text.text,
+                        slot: text.slot,
+                    },
+                    align_text: text.align_text,
+                    z: text.z,
+                    scale: text.scale,
+                    blend: text.blend,
+                    shadow_len: text.shadow_len,
+                    shadow_color: tints.apply(text.shadow_color),
+                },
+                place,
+            ),
+            actors::FlatDraw::PreparedInline(text) => prepared_text_portable(
+                pass,
+                &FlatPreparedTextView {
+                    align: text.align,
+                    offset: text.offset,
+                    color: tints.apply(text.color),
+                    font: text.font,
+                    content: actors::TextContent::FrameInline {
+                        text: text.text,
+                        slot: text.slot,
+                    },
+                    align_text: text.align_text,
+                    z: text.z,
+                    scale: text.scale,
+                    blend: text.blend,
+                    shadow_len: text.shadow_len,
+                    shadow_color: tints.apply(text.shadow_color),
+                },
+                place,
+            ),
+        }
+    }
 }
 
 #[inline(always)]
@@ -6849,56 +7976,7 @@ fn build_flat_draws<T: TextureContext + ?Sized>(
             x_fold,
             camera_prefix: None,
         };
-        for draw in draws {
-            match draw {
-                actors::FlatDraw::Sprite(sprite) => {
-                    build_flat_sprite(pass, sprite, &tints, &place);
-                }
-                actors::FlatDraw::TexturedMesh(mesh) => {
-                    build_flat_textured_mesh(pass, mesh, &tints, &place);
-                }
-                actors::FlatDraw::PreparedU32(text) => build_flat_prepared_text(
-                    pass,
-                    &FlatPreparedTextView {
-                        align: text.align,
-                        offset: text.offset,
-                        color: tints.apply(text.color),
-                        font: text.font,
-                        content: actors::TextContent::PreparedU32 {
-                            text: text.text,
-                            slot: text.slot,
-                        },
-                        align_text: text.align_text,
-                        z: text.z,
-                        scale: text.scale,
-                        blend: text.blend,
-                        shadow_len: text.shadow_len,
-                        shadow_color: tints.apply(text.shadow_color),
-                    },
-                    &place,
-                ),
-                actors::FlatDraw::PreparedInline(text) => build_flat_prepared_text(
-                    pass,
-                    &FlatPreparedTextView {
-                        align: text.align,
-                        offset: text.offset,
-                        color: tints.apply(text.color),
-                        font: text.font,
-                        content: actors::TextContent::FrameInline {
-                            text: text.text,
-                            slot: text.slot,
-                        },
-                        align_text: text.align_text,
-                        z: text.z,
-                        scale: text.scale,
-                        blend: text.blend,
-                        shadow_len: text.shadow_len,
-                        shadow_color: tints.apply(text.shadow_color),
-                    },
-                    &place,
-                ),
-            }
-        }
+        build_flat_draw_slice(pass, draws, &tints, &place);
         if fixed_z {
             let items = &mut pass.out.items[proxy_start..];
             // Flat draws allocate increasing orders; shadows reuse their source
@@ -6930,6 +8008,7 @@ struct FlatPreparedTextView {
     shadow_color: [f32; 4],
 }
 
+#[cfg(test)]
 fma_leaf! {
     fn build_flat_prepared_text = flat_prepared_text_core<T>(
         pass: &mut ComposePass<'_, T>,
@@ -7148,6 +8227,7 @@ struct TexturedMeshActorView<'a> {
 enum TexturedMeshActorVertices<'a> {
     Shared(&'a Arc<[renderer::TexturedMeshVertex]>),
     Reusable(&'a Arc<Vec<renderer::TexturedMeshVertex>>),
+    Arena { id: actors::ActorMeshId, len: u32 },
 }
 
 impl TexturedMeshActorVertices<'_> {
@@ -7156,16 +8236,16 @@ impl TexturedMeshActorVertices<'_> {
         match self {
             Self::Shared(vertices) => vertices.is_empty(),
             Self::Reusable(vertices) => vertices.is_empty(),
+            Self::Arena { len, .. } => len == 0,
         }
     }
 
     #[inline(always)]
-    fn clone_for_render(self) -> renderer::TexturedMeshVertices {
+    fn to_payload_vertices(self) -> PayloadVertices {
         match self {
-            Self::Shared(vertices) => renderer::TexturedMeshVertices::Shared(Arc::clone(vertices)),
-            Self::Reusable(vertices) => {
-                renderer::TexturedMeshVertices::Reusable(Arc::clone(vertices))
-            }
+            Self::Shared(vertices) => PayloadVertices::Shared(Arc::clone(vertices)),
+            Self::Reusable(vertices) => PayloadVertices::Reusable(Arc::clone(vertices)),
+            Self::Arena { id, len } => PayloadVertices::Arena { id, len },
         }
     }
 }
@@ -7487,13 +8567,37 @@ fn push_textured_mesh_passes<T: TextureContext + ?Sized>(
     } else {
         placement() * *mesh.local_transform
     };
-    let texture_handle = mesh.texture.texture_handle().unwrap_or_else(|| {
-        let key = mesh
-            .texture
-            .texture_key()
-            .expect("asset-backed mesh has a key");
-        texture_cache.entry(key).handle(texture_ctx, key)
-    });
+    let texture_handle = match mesh.texture {
+        actors::MeshTexture::Handle(handle) => *handle,
+        actors::MeshTexture::TextureHandle {
+            handle,
+            generation,
+            ..
+        }
+        | actors::MeshTexture::ArenaHandle {
+            handle,
+            generation,
+            ..
+        } if *handle != renderer::INVALID_TEXTURE_HANDLE
+            && *generation == texture_cache.generation =>
+        {
+            *handle
+        }
+        actors::MeshTexture::Key(key) | actors::MeshTexture::TextureHandle { key, .. } => {
+            texture_cache.entry(key).handle(texture_ctx, key)
+        }
+        actors::MeshTexture::ArenaHandle { id, .. } => {
+            if let Some(key) = pass
+                .actor_textures
+                .and_then(|textures| textures.get(id.0 as usize))
+            {
+                texture_cache.entry(key).handle(texture_ctx, key)
+            } else {
+                debug_assert!(false, "arena mesh texture composed without valid arena entry");
+                renderer::INVALID_TEXTURE_HANDLE
+            }
+        }
+    };
     let mut sphere_rows = [[0.0; 4]; 3];
     let mut additive_texture = 0;
     let mut additive_uv = [1.0, 1.0, 0.0, 0.0];
@@ -7542,7 +8646,7 @@ fn push_textured_mesh_passes<T: TextureContext + ?Sized>(
                         false,
                     )
                 },
-                vertices: mesh.vertices.clone_for_render(),
+                vertices: mesh.vertices.to_payload_vertices(),
                 geom_cache_key: mesh.geom_cache_key,
                 depth_test: mesh.depth_test,
                 depth_write: mesh.depth_write,
@@ -7574,7 +8678,7 @@ fn push_textured_mesh_passes<T: TextureContext + ?Sized>(
                         true,
                     )
                 },
-                vertices: mesh.vertices.clone_for_render(),
+                vertices: mesh.vertices.to_payload_vertices(),
                 geom_cache_key: mesh.geom_cache_key,
                 depth_test: mesh.depth_test,
                 depth_write: mesh.depth_write,
@@ -7607,15 +8711,6 @@ fn textured_mesh_actor_core<T: TextureContext + ?Sized>(
     }
 }
 
-fma_leaf! {
-    fn build_flat_textured_mesh = flat_textured_mesh_core<T>(
-        pass: &mut ComposePass<'_, T>,
-        mesh: &actors::FlatTexturedMesh,
-        tints: &FlatTintStack,
-        place: &ActorPlace<'_>,
-    )
-}
-
 #[inline(always)]
 fn flat_textured_mesh_core<T: TextureContext + ?Sized>(
     pass: &mut ComposePass<'_, T>,
@@ -7643,6 +8738,9 @@ fn flat_textured_mesh_core<T: TextureContext + ?Sized>(
                 }
                 actors::FlatMeshVertices::Reusable(vertices) => {
                     TexturedMeshActorVertices::Reusable(vertices)
+                }
+                &actors::FlatMeshVertices::Arena { id, len } => {
+                    TexturedMeshActorVertices::Arena { id, len }
                 }
             },
             geom_cache_key: mesh.geom_cache_key,
@@ -7890,19 +8988,21 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
         ..*place
     };
 
+    let mut visit_pos = None;
     if cacheable {
-        let RetainedFrameCache {
-            entries,
-            stats,
-            pass: pass_number,
-            ..
-        } = &mut pass.scratch.retained_frames;
-        if let Some(cached) = entries.get_mut(&key).filter(|cached| cached.stamp == stamp) {
-            stats.hits = stats.hits.saturating_add(1);
-            cached.used = *pass_number;
-            if cached.gaps.is_empty() {
+        let cache = &mut pass.scratch.retained_frames;
+        let (pos, slot_idx) = cache.lookup_slot(&key);
+        visit_pos = Some(pos);
+        if let Some(slot_idx) = slot_idx
+            && cache.entries[slot_idx].cached.stamp == stamp
+        {
+            cache.stats.hits = cache.stats.hits.saturating_add(1);
+            let pass_number = cache.pass;
+            let slot = &mut cache.entries[slot_idx];
+            slot.used = pass_number;
+            if slot.cached.gaps.is_empty() {
                 append_retained_frame(
-                    cached,
+                    &slot.cached,
                     place.camera,
                     pass.order_counter,
                     pass.out,
@@ -7910,15 +9010,22 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
                 );
                 return;
             }
-            // Composing a child borrows the whole pass.
-            let kept = std::mem::take(cached);
+            // Composing a child borrows the whole pass. `slot.used` stays set
+            // on the slot so nested frames cannot treat it as stale.
+            let kept = std::mem::take(&mut slot.cached);
             append_retained_frame_around_moving(pass, &kept, frame.children(), &child_place);
-            if let Some(cached) = pass.scratch.retained_frames.entries.get_mut(&key) {
-                *cached = kept;
+            if let Some(slot) = pass
+                .scratch
+                .retained_frames
+                .entries
+                .get_mut(slot_idx)
+                .filter(|slot| slot.key == key)
+            {
+                slot.cached = kept;
             }
             return;
         }
-        stats.misses = stats.misses.saturating_add(1);
+        cache.stats.misses = cache.stats.misses.saturating_add(1);
     }
 
     let start = [pass.out.len(), pass.sprite_instances.len()];
@@ -7942,7 +9049,7 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
     compose(pass, &frame.children()[next..]);
 
     if cacheable && pass.cameras.len() == camera_start && pass.masks.len() == mask_start {
-        retain_composed_frame(pass, key, stamp, start, &moving);
+        retain_composed_frame(pass, key, stamp, start, &moving, visit_pos);
     }
     pass.scratch.retained_frames.moving = moving;
 }
@@ -7954,25 +9061,50 @@ fn retain_composed_frame<T: TextureContext + ?Sized>(
     stamp: (u64, u64),
     start: [usize; 2],
     moving: &[MovingOutput],
+    visit_pos: Option<usize>,
 ) {
+    // Release any recycled `RetainedFrame` `Reusable` buffers before
+    // `capture_retained_frame` mutates `own_vertices` via `Arc::get_mut`.
+    pass.scratch.recycled_geometries.clear_reusable();
     let cache = &mut pass.scratch.retained_frames;
-    let mut buffers = CachedRetainedFrame::default();
-    if cache.entries.len() >= MAX_RETAINED_FRAME_ENTRIES && !cache.entries.contains_key(&key) {
-        let Some(freed) = cache.make_room(&key, stamp) else {
+    let slot_idx = if let Some(&existing) = cache.index.get(&key) {
+        usize::from(existing)
+    } else if cache.entries.len() < MAX_RETAINED_FRAME_ENTRIES {
+        let idx = cache.entries.len();
+        cache.entries.push(RetainedFrameSlot {
+            key,
+            used: cache.pass,
+            cached: CachedRetainedFrame::default(),
+        });
+        cache.index.insert(key, idx as u8);
+        idx
+    } else {
+        let Some(evict_idx) = cache.choose_eviction_slot(&key, stamp) else {
             cache.stats.saturated = cache.stats.saturated.saturating_add(1);
             return;
         };
-        buffers = freed;
-    }
-    let mut entry = match cache.entries.entry(key) {
-        Entry::Occupied(entry) => entry,
-        Entry::Vacant(entry) => entry.insert_entry(buffers),
+        let old_key = cache.entries[evict_idx].key;
+        cache.index.remove(&old_key);
+        cache.entries[evict_idx].key = key;
+        cache.index.insert(key, evict_idx as u8);
+        evict_idx
     };
-    let cached = entry.get_mut();
-    cached.stamp = stamp;
-    cached.used = cache.pass;
-    if capture_retained_frame(cached, pass.out, pass.sprite_instances, start, moving).is_none() {
-        entry.remove();
+    let slot = &mut cache.entries[slot_idx];
+    slot.used = cache.pass;
+    slot.cached.stamp = stamp;
+    if capture_retained_frame(
+        &mut slot.cached,
+        pass.out,
+        pass.sprite_instances,
+        pass.actor_meshes,
+        start,
+        moving,
+    )
+    .is_none()
+    {
+        cache.remove_slot(slot_idx);
+    } else if let Some(pos) = visit_pos {
+        cache.record_visit(pos, slot_idx as u8);
     }
 }
 
@@ -9022,6 +10154,7 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
 
     let texture_handle = match texture_handle {
         Some(handle) => handle,
+        None if is_solid => texture.white_handle(),
         None => texture.handle(),
     };
 
@@ -9077,7 +10210,7 @@ fn push_sprite_passes<T: TextureContext + ?Sized>(
                 camera,
                 TexturedMeshPayload {
                     instance,
-                    vertices: renderer::TexturedMeshVertices::Shared(Arc::clone(&vertices)),
+                    vertices: PayloadVertices::Shared(Arc::clone(&vertices)),
                     geom_cache_key: renderer::INVALID_TMESH_CACHE_KEY,
                     depth_test: false,
                     depth_write: false,
@@ -9403,7 +10536,7 @@ fn push_resolved_text_mesh_batches<T: TextureContext + ?Sized>(
                     [0.0, 0.0],
                     false,
                 ),
-                vertices,
+                vertices: PayloadVertices::from_render(vertices),
                 geom_cache_key,
                 depth_test: false,
                 depth_write: false,
@@ -9449,7 +10582,7 @@ fn push_prepared_text_mesh_batches<T: TextureContext + ?Sized>(
                     [0.0, 0.0],
                     false,
                 ),
-                vertices: renderer::TexturedMeshVertices::Reusable(Arc::clone(&batch.vertices)),
+                vertices: PayloadVertices::Reusable(Arc::clone(&batch.vertices)),
                 geom_cache_key: batch.geom_cache_key,
                 depth_test: false,
                 depth_write: false,
@@ -9497,7 +10630,7 @@ fn push_transient_text_mesh_builders<T: TextureContext + ?Sized>(
                     [0.0, 0.0],
                     false,
                 ),
-                vertices: renderer::TexturedMeshVertices::Transient(builder.vertices),
+                vertices: PayloadVertices::Transient(builder.vertices),
                 geom_cache_key: renderer::INVALID_TMESH_CACHE_KEY,
                 depth_test: false,
                 depth_write: false,
@@ -9556,6 +10689,7 @@ fn clip_objects_range_to_world_masks(
     if start >= objects.len() {
         return;
     }
+    objects.materialize_same_as_in_range(start);
     if masks.is_empty() {
         for index in start..objects.len() {
             let object = objects.take_object(index);
@@ -9784,6 +10918,7 @@ fn clip_objects_range_to_world_rect(
     if start >= objects.len() {
         return;
     }
+    objects.materialize_same_as_in_range(start);
     if clip.left >= clip.right || clip.bottom >= clip.top {
         for index in start..objects.len() {
             let object = objects.take_object(index);
@@ -10959,9 +12094,14 @@ mod tests {
         let mut tmesh_geometries = Vec::new();
         let mut ops = Vec::new();
         let mut geometry_index = super::FrameGeometryIndex::default();
+        let mut recycled_geometries = super::RecycledGeometryPool::default();
+        let mut recycled_text = Vec::new();
         let stats = finish_frame(
             TRACK_SPRITE_RUNS,
             &mut builder,
+            None,
+            &mut recycled_geometries,
+            &mut recycled_text,
             &mut mesh_vertices,
             &mut tmesh_instances,
             &mut tmesh_geometries,
@@ -11535,9 +12675,14 @@ mod tests {
         let mut ops = Vec::new();
         let mut geometry_index = super::FrameGeometryIndex::default();
 
+        let mut recycled_geometries = super::RecycledGeometryPool::default();
+        let mut recycled_text = Vec::new();
         super::finish_frame(
             false,
             &mut builder,
+            None,
+            &mut recycled_geometries,
+            &mut recycled_text,
             &mut mesh_vertices,
             &mut instances,
             &mut geometries,
@@ -13180,6 +14325,7 @@ mod tests {
                     textured_meshes: builder.textured_meshes.clone(),
                     lent_meshes: Vec::new(),
                     has_encoded_vertex_colors: builder.has_encoded_vertex_colors,
+                    has_same_as: builder.has_same_as,
                 },
                 sprites.clone(),
             );
@@ -13268,6 +14414,7 @@ mod tests {
                 texture_cache: &mut texture_cache,
                 texture_ctx: &TestDrawTextureContext,
                 actor_textures: None,
+                actor_meshes: None,
                 total_elapsed: 0.25,
                 last_font: None,
             };
@@ -15084,7 +16231,7 @@ mod tests {
             .and_then(Option::as_ref)
             .expect("shadow should remain a textured mesh");
         let vertices = &shadow.vertices;
-        let deadlib_render_core::TexturedMeshVertices::Transient(vertices) = vertices else {
+        let super::PayloadVertices::Transient(vertices) = vertices else {
             panic!("transient shadow should keep recyclable ownership");
         };
         assert_eq!(vertices.as_ptr(), recycled_ptr);
@@ -16180,9 +17327,7 @@ mod tests {
                         [0.0; 2],
                         false,
                     ),
-                    vertices: deadlib_render_core::TexturedMeshVertices::Shared(Arc::clone(
-                        &vertices,
-                    )),
+                    vertices: super::PayloadVertices::Shared(Arc::clone(&vertices)),
                     geom_cache_key: 7,
                     depth_test: false,
                     depth_write: false,
@@ -16999,6 +18144,7 @@ mod tests {
                     texture_cache: &mut TextureLookupCache::default(),
                     texture_ctx: &TestDrawTextureContext,
                     actor_textures: None,
+                    actor_meshes: None,
                     total_elapsed: 0.0,
                     last_font: None,
                 },
@@ -17723,5 +18869,550 @@ mod tests {
         assert_eq!(second.cache_key, INVALID_TMESH_CACHE_KEY);
         assert_eq!(first.vertices[0].color, [1.0; 4]);
         assert_eq!(second.vertices[0].color, [0.0, 1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn append_mesh_vertices_translate_avx_is_bit_exact_with_scalar() {
+        let mut transform = Matrix4::IDENTITY;
+        transform.y_axis = -super::Vector4::Y;
+        let special = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            0.125,
+            -42.75,
+            1e-38,
+            -1e-38,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for (tx, ty) in [(0.0f32, 0.0f32), (-0.0, -0.0), (123.5, -456.25), (-0.0, 0.0)] {
+            transform.w_axis = super::Vector4::new(tx, ty, 0.0, 1.0);
+            for len in 0..=33usize {
+                let input: Vec<super::renderer::MeshVertex> = (0..len)
+                    .map(|i| super::renderer::MeshVertex {
+                        pos: [special[i % special.len()], special[(i * 3 + 1) % special.len()]],
+                        color: [
+                            special[(i + 2) % special.len()],
+                            -0.0,
+                            f32::from_bits(0x7fc0_0001 + (i as u32)),
+                            1.0,
+                        ],
+                    })
+                    .collect();
+                let mut scalar = Vec::new();
+                super::append_mesh_vertices::<false>(
+                    &mut scalar,
+                    &transform,
+                    [1.0; 4],
+                    super::actors::VertexColorEncoding::Float,
+                    &input,
+                );
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                if std::arch::is_x86_feature_detected!("avx") {
+                    let mut simd = Vec::new();
+                    super::append_mesh_vertices::<true>(
+                        &mut simd,
+                        &transform,
+                        [1.0; 4],
+                        super::actors::VertexColorEncoding::Float,
+                        &input,
+                    );
+                    assert_eq!(simd.len(), scalar.len());
+                    for (idx, (a, b)) in simd.iter().zip(scalar.iter()).enumerate() {
+                        assert_eq!(
+                            a.pos.map(f32::to_bits),
+                            b.pos.map(f32::to_bits),
+                            "pos mismatch tx={tx} ty={ty} len={len} idx={idx}"
+                        );
+                        assert_eq!(
+                            a.color.map(f32::to_bits),
+                            b.color.map(f32::to_bits),
+                            "color mismatch tx={tx} ty={ty} len={len} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recycled_shared_geometries_reuse_arc_and_clear_unused() {
+        let metrics = Metrics {
+            left: 0.0,
+            right: 200.0,
+            top: 100.0,
+            bottom: 0.0,
+        };
+        let fonts = font::FontMap::from_iter([("test", test_font())]);
+        let mut text_cache = TextLayoutCache::new(64);
+        let mut scratch = ComposeScratch::default();
+        let mesh_a: Arc<[TexturedMeshVertex]> = Arc::from([
+            TexturedMeshVertex {
+                pos: [0.0, 0.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [1.0; 4],
+                ..TexturedMeshVertex::default()
+            };
+            3
+        ]);
+        let mesh_b: Arc<[TexturedMeshVertex]> = Arc::from([
+            TexturedMeshVertex {
+                pos: [1.0, 1.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [1.0; 4],
+                ..TexturedMeshVertex::default()
+            };
+            3
+        ]);
+        let make_actor = |verts: &Arc<[TexturedMeshVertex]>, key: TMeshCacheKey| Actor::TexturedMesh {
+            environment: None,
+            align: [0.5, 0.5],
+            offset: [10.0, 10.0],
+            world_z: 0.0,
+            size: [SizeSpec::Px(10.0), SizeSpec::Px(10.0)],
+            local_transform: Matrix4::IDENTITY,
+            texture: crate::actors::MeshTexture::Key("tex".into()),
+            tint: [1.0; 4],
+            vertex_color_encoding: crate::actors::VertexColorEncoding::Float,
+            glow: [0.0; 4],
+            vertices: Arc::clone(verts),
+            geom_cache_key: key,
+            uv_scale: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
+            uv_tex_shift: [0.0, 0.0],
+            depth_test: false,
+            depth_write: false,
+            depth_test_on_fail: false,
+            clear_depth: false,
+            clear_depth_after: false,
+            cull_mode: deadlib_render_core::CullMode::None,
+            visible: true,
+            blend: BlendMode::Alpha,
+            z: 0,
+        };
+        let mut frame = build_screen_cached_with_scratch_and_texture_context(
+            &[make_actor(&mesh_a, 42), make_actor(&mesh_b, 43)],
+            [0.0; 4],
+            &metrics,
+            &fonts,
+            0.0,
+            &mut text_cache,
+            &mut scratch,
+            &TestDrawTextureContext,
+        );
+        assert_eq!(Arc::strong_count(&mesh_a), 2);
+        assert_eq!(Arc::strong_count(&mesh_b), 2);
+        scratch.recycle_frame(&mut frame);
+        assert_eq!(Arc::strong_count(&mesh_a), 2);
+        assert_eq!(Arc::strong_count(&mesh_b), 2);
+
+        // Next frame drops `mesh_b` and keeps `mesh_a`: `mesh_a` is reused,
+        // `mesh_b` is cleared by `finish_frame` so no stale Arc leaks.
+        let frame2 = build_screen_cached_with_scratch_and_texture_context(
+            &[make_actor(&mesh_a, 42)],
+            [0.0; 4],
+            &metrics,
+            &fonts,
+            0.0,
+            &mut text_cache,
+            &mut scratch,
+            &TestDrawTextureContext,
+        );
+        assert_eq!(Arc::strong_count(&mesh_a), 2);
+        assert_eq!(Arc::strong_count(&mesh_b), 1);
+        assert_eq!(frame2.tmesh_geometries.len(), 1);
+        let deadlib_render_core::TexturedMeshVertices::Shared(ref emitted) =
+            frame2.tmesh_geometries[0].vertices
+        else {
+            panic!("expected Shared geometry");
+        };
+        assert!(Arc::ptr_eq(emitted, &mesh_a));
+    }
+
+    #[test]
+    fn shadowed_text_same_as_handles_dedup_overflow_and_parent_clip() {
+        let metrics = Metrics {
+            left: 0.0,
+            right: 200.0,
+            top: 100.0,
+            bottom: 0.0,
+        };
+        let fonts = font::FontMap::from_iter([("test", test_font())]);
+
+        // 1. Standard shadowed text: shadow + foreground share one geometry entry.
+        let shadowed = Actor::Text {
+            align: [0.0, 0.0],
+            offset: [10.0, 20.0],
+            local_transform: Matrix4::IDENTITY,
+            color: [1.0, 0.5, 0.25, 1.0],
+            stroke_color: None,
+            glow: [0.0; 4],
+            font: "test",
+            content: TextContent::static_str("A"),
+            attributes: TextAttributes::default(),
+            align_text: TextAlign::Left,
+            z: 5,
+            scale: [1.0, 1.0],
+            fit_width: None,
+            fit_height: None,
+            line_spacing: None,
+            wrap_width_pixels: None,
+            max_width: None,
+            max_height: None,
+            max_w_pre_zoom: false,
+            max_h_pre_zoom: false,
+            jitter: false,
+            distortion: 0.0,
+            clip: None,
+            glyph_crop: [0.0; 2],
+            mask_dest: false,
+            blend: BlendMode::Alpha,
+            shadow_len: [2.0, 3.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.5],
+            effect: EffectState::default(),
+        };
+        let render = build_screen(&[shadowed.clone()], [0.0; 4], &metrics, &fonts, 0.0);
+        assert_eq!(render.tmesh_geometries.len(), 1);
+        assert_eq!(render.ops.len(), 1);
+        let DrawOp::TexturedMesh(run) = render.ops[0] else {
+            panic!("expected TexturedMesh op");
+        };
+        assert_eq!(run.instance_count, 2);
+        assert_eq!(
+            render.tmesh_instances[run.instance_start as usize].tint,
+            [0.0, 0.0, 0.0, 0.5]
+        );
+        assert_eq!(
+            render.tmesh_instances[run.instance_start as usize + 1].tint,
+            [1.0, 0.5, 0.25, 1.0]
+        );
+        assert!(!render.tmesh_geometries[run.geometry as usize].vertices.is_empty());
+
+        // 2. Overflow > FRAME_TMESH_GEOMS_MAX (128) distinct geometries:
+        //    both shadow and foreground must still emit valid non-empty geometry.
+        let many: Vec<Actor> = (0..132)
+            .map(|i| {
+                let mut a = shadowed.clone();
+                if let Actor::Text { content, z, .. } = &mut a {
+                    *content = TextContent::Owned(format!("A{}", "A".repeat(i % 4) + &i.to_string()));
+                    *z = (i as i16) * 2 + 2;
+                }
+                a
+            })
+            .collect();
+        let many_render = build_screen(&many, [0.0; 4], &metrics, &fonts, 0.0);
+        assert_eq!(many_render.tmesh_instances.len(), 264);
+        let mut total_instances = 0u32;
+        for op in &many_render.ops {
+            let DrawOp::TexturedMesh(run) = op else {
+                panic!("expected TexturedMesh op");
+            };
+            assert!(
+                !many_render.tmesh_geometries[run.geometry as usize]
+                    .vertices
+                    .is_empty(),
+                "empty geometry at geom {}",
+                run.geometry
+            );
+            total_instances += run.instance_count;
+        }
+        assert_eq!(total_instances, 264);
+
+        // 3. Clipping a range containing a shadowed text (`SameAs`) must
+        //    materialize `SameAs` before taking/clipping foreground in place.
+        let shared_quad: Arc<[TexturedMeshVertex]> = Arc::from([
+            TexturedMeshVertex {
+                pos: [-10.0, 10.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [1.0; 4],
+                ..TexturedMeshVertex::default()
+            },
+            TexturedMeshVertex {
+                pos: [10.0, 10.0, 0.0],
+                uv: [1.0, 0.0],
+                color: [1.0; 4],
+                ..TexturedMeshVertex::default()
+            },
+            TexturedMeshVertex {
+                pos: [10.0, -10.0, 0.0],
+                uv: [1.0, 1.0],
+                color: [1.0; 4],
+                ..TexturedMeshVertex::default()
+            },
+        ]);
+        let mut builder = FrameBuilder::default();
+        let mut sprites = Vec::new();
+        let mut recycled = Vec::new();
+        builder.push_textured_mesh(
+            7,
+            0,
+            5,
+            BlendMode::Alpha,
+            0,
+            super::TexturedMeshPayload {
+                instance: TexturedMeshInstanceRaw::new(
+                    Matrix4::IDENTITY,
+                    [1.0; 4],
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    false,
+                ),
+                vertices: super::PayloadVertices::Shared(Arc::clone(&shared_quad)),
+                geom_cache_key: 99,
+                depth_test: false,
+                depth_write: false,
+                depth_test_on_fail: false,
+                clear_depth: false,
+                clear_depth_after: false,
+                sampler: None,
+            },
+        );
+        push_shadow_objects_for_range(
+            &mut builder,
+            &mut sprites,
+            &mut recycled,
+            0,
+            1,
+            [2.0, 3.0],
+            [0.0, 0.0, 0.0, 0.5],
+        );
+        assert!(builder.has_same_as);
+        super::clip_objects_range_to_world_rect(
+            &mut builder,
+            &mut sprites,
+            0,
+            0,
+            WorldRect {
+                left: -5.0,
+                right: 5.0,
+                bottom: -5.0,
+                top: 5.0,
+            },
+            &mut recycled,
+        );
+        assert_eq!(builder.len(), 2);
+    }
+
+    #[test]
+    fn clear_recycling_recovers_transient_vertices_on_invalid_texture() {
+        let mut builder = FrameBuilder::default();
+        let mut buf = Vec::with_capacity(24);
+        buf.push(TexturedMeshVertex::default());
+        builder.push_textured_mesh(
+            INVALID_TEXTURE_HANDLE,
+            0,
+            0,
+            BlendMode::Alpha,
+            0,
+            super::TexturedMeshPayload {
+                instance: TexturedMeshInstanceRaw::new(
+                    Matrix4::IDENTITY,
+                    [1.0; 4],
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    false,
+                ),
+                vertices: super::PayloadVertices::Transient(buf),
+                geom_cache_key: INVALID_TMESH_CACHE_KEY,
+                depth_test: false,
+                depth_write: false,
+                depth_test_on_fail: false,
+                clear_depth: false,
+                clear_depth_after: false,
+                sampler: None,
+            },
+        );
+        let mut recycled = Vec::new();
+        let mut recycled_geometries = super::RecycledGeometryPool::default();
+        let mut mesh_vertices = Vec::new();
+        let mut tmesh_instances = Vec::new();
+        let mut tmesh_geometries = Vec::new();
+        let mut ops = Vec::new();
+        let mut geometry_index = super::FrameGeometryIndex::default();
+        finish_frame(
+            false,
+            &mut builder,
+            None,
+            &mut recycled_geometries,
+            &mut recycled,
+            &mut mesh_vertices,
+            &mut tmesh_instances,
+            &mut tmesh_geometries,
+            &mut ops,
+            &mut geometry_index,
+        );
+        assert!(ops.is_empty());
+        assert_eq!(recycled.len(), 1);
+        assert!(recycled[0].is_empty());
+        assert!(recycled[0].capacity() >= 24);
+    }
+
+    #[test]
+    fn retained_frame_reusable_geometries_recycle_and_release_on_refill() {
+        let metrics = Metrics {
+            left: 0.0,
+            right: 200.0,
+            top: 100.0,
+            bottom: 0.0,
+        };
+        let fonts = font::FontMap::from_iter([("test", test_font())]);
+        let mut text_cache = TextLayoutCache::new(64);
+        let mut scratch = ComposeScratch::default();
+        let mut live = RetainedActorFrame::live();
+        let make_text = |s: &'static str| Actor::Text {
+            align: [0.0, 0.0],
+            offset: [10.0, 20.0],
+            local_transform: Matrix4::IDENTITY,
+            color: [1.0; 4],
+            stroke_color: None,
+            glow: [0.0; 4],
+            font: "test",
+            content: TextContent::static_str(s),
+            attributes: vec![TextAttribute {
+                start: 0,
+                length: 1,
+                color: [1.0, 0.5, 0.25, 1.0],
+                vertex_colors: None,
+                glow: None,
+            }]
+            .into(),
+            align_text: TextAlign::Left,
+            z: 0,
+            scale: [1.0, 1.0],
+            fit_width: None,
+            fit_height: None,
+            line_spacing: None,
+            wrap_width_pixels: None,
+            max_width: None,
+            max_height: None,
+            max_w_pre_zoom: false,
+            max_h_pre_zoom: false,
+            jitter: false,
+            distortion: 0.0,
+            clip: None,
+            glyph_crop: [0.0; 2],
+            mask_dest: false,
+            blend: BlendMode::Alpha,
+            shadow_len: [0.0, 0.0],
+            shadow_color: [0.0; 4],
+            effect: EffectState::default(),
+        };
+        RetainedActorFrame::refill(&mut live, |children| {
+            children.clear();
+            children.push(make_text("A"));
+        });
+        let external_reusable: Arc<Vec<TexturedMeshVertex>> =
+            Arc::new(vec![TexturedMeshVertex::default(); 3]);
+        let make_frame_actors = |live: &Arc<RetainedActorFrame>| {
+            [
+                Actor::RetainedFrame {
+                    align: [0.0, 0.0],
+                    offset: [0.0, 0.0],
+                    size: [SizeSpec::Fill, SizeSpec::Fill],
+                    frame: Arc::clone(live),
+                    tint: [1.0; 4],
+                    blend: None,
+                    visible: true,
+                    z: 0,
+                },
+                Actor::ReusableTexturedMesh {
+                    environment: None,
+                    align: [0.5, 0.5],
+                    offset: [10.0, 10.0],
+                    world_z: 0.0,
+                    size: [SizeSpec::Px(10.0), SizeSpec::Px(10.0)],
+                    local_transform: Matrix4::IDENTITY,
+                    texture: crate::actors::MeshTexture::Key("tex".into()),
+                    tint: [1.0; 4],
+                    vertex_color_encoding: crate::actors::VertexColorEncoding::Float,
+                    glow: [0.0; 4],
+                    vertices: Arc::clone(&external_reusable),
+                    geom_cache_key: INVALID_TMESH_CACHE_KEY,
+                    uv_scale: [1.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                    uv_tex_shift: [0.0, 0.0],
+                    depth_test: false,
+                    depth_write: false,
+                    depth_test_on_fail: false,
+                    clear_depth: false,
+                    clear_depth_after: false,
+                    cull_mode: deadlib_render_core::CullMode::None,
+                    visible: true,
+                    blend: BlendMode::Alpha,
+                    z: 1,
+                },
+            ]
+        };
+
+        // Frame 1 populates retained cache; Frame 2 hits retained cache and sets mask.
+        let mut frame1 = build_screen_cached_with_scratch_and_texture_context(
+            &make_frame_actors(&live),
+            [0.0; 4],
+            &metrics,
+            &fonts,
+            0.0,
+            &mut text_cache,
+            &mut scratch,
+            &TestDrawTextureContext,
+        );
+        scratch.recycle_frame(&mut frame1);
+        assert_eq!(Arc::strong_count(&external_reusable), 1);
+
+        let mut frame2 = build_screen_cached_with_scratch_and_texture_context(
+            &make_frame_actors(&live),
+            [0.0; 4],
+            &metrics,
+            &fonts,
+            0.0,
+            &mut text_cache,
+            &mut scratch,
+            &TestDrawTextureContext,
+        );
+        let retained_ptr_before = match &frame2.tmesh_geometries[0].vertices {
+            deadlib_render_core::TexturedMeshVertices::Reusable(arc) => Arc::as_ptr(arc),
+            _ => panic!("expected RetainedFrame Reusable geometry"),
+        };
+        scratch.recycle_frame(&mut frame2);
+        // External reusable drops immediately; retained reusable is cached in pool.
+        assert_eq!(Arc::strong_count(&external_reusable), 1);
+        assert_eq!(scratch.recycled_geometries.reusable.len(), 1);
+
+        // Refilling the live retained frame must clear recycled reusables before
+        // `retained_vertex_copy`, reusing the exact same buffer in place!
+        RetainedActorFrame::refill(&mut live, |children| {
+            children.clear();
+            children.push(make_text("A"));
+        });
+        let mut frame3 = build_screen_cached_with_scratch_and_texture_context(
+            &make_frame_actors(&live),
+            [0.0; 4],
+            &metrics,
+            &fonts,
+            0.0,
+            &mut text_cache,
+            &mut scratch,
+            &TestDrawTextureContext,
+        );
+        assert_eq!(scratch.recycled_geometries.reusable.len(), 0);
+        scratch.recycle_frame(&mut frame3);
+        let frame4 = build_screen_cached_with_scratch_and_texture_context(
+            &make_frame_actors(&live),
+            [0.0; 4],
+            &metrics,
+            &fonts,
+            0.0,
+            &mut text_cache,
+            &mut scratch,
+            &TestDrawTextureContext,
+        );
+        let retained_ptr_after = match &frame4.tmesh_geometries[0].vertices {
+            deadlib_render_core::TexturedMeshVertices::Reusable(arc) => Arc::as_ptr(arc),
+            _ => panic!("expected RetainedFrame Reusable geometry on hit"),
+        };
+        assert_eq!(retained_ptr_before, retained_ptr_after);
     }
 }

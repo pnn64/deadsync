@@ -4,9 +4,15 @@ use crate::note_layers::NoteLayerPlan;
 use crate::notes::LaneWindowCursor;
 use deadlib_math::Fma;
 use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3, Vec4};
-use deadlib_present::actors::{Actor, FlatDraw, FlatTexturedMesh, MeshEnvironment, SizeSpec};
+use deadlib_present::actors::{
+    Actor, ActorMeshId, ActorResourceArena, ActorTextureId, FlatDraw, FlatMeshVertices,
+    FlatTexturedMesh, MeshEnvironment, MeshTexture, SizeSpec,
+};
 use deadlib_present::compose::flat_mesh_supports_affine_placement;
-use deadlib_render_core::{BlendMode, CullMode, TMeshCacheKey, TexturedMeshVertex};
+use deadlib_present::texture::TextureContext;
+use deadlib_render_core::{
+    BlendMode, CullMode, INVALID_TEXTURE_HANDLE, TMeshCacheKey, TextureHandle, TexturedMeshVertex,
+};
 use deadsync_core::input::MAX_COLS;
 use deadsync_noteskin::{
     ModelDrawState, ModelMesh, ModelTweenCursor, NoteskinRuntime, NoteskinSlot,
@@ -80,6 +86,7 @@ struct FlatModelProperties {
     model_height: f32,
     depth: bool,
     cull_mode: CullMode,
+    has_environment: bool,
 }
 
 impl FlatModelProperties {
@@ -94,8 +101,24 @@ impl FlatModelProperties {
             } else {
                 CullMode::None
             },
+            has_environment: slot.model_texture_mode() != 0,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ArenaMeshBinding {
+    arena_id: u32,
+    mesh_id: ActorMeshId,
+    len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ArenaTextureBinding {
+    arena_id: u32,
+    texture_id: ActorTextureId,
+    generation: u64,
+    handle: TextureHandle,
 }
 
 #[derive(Clone)]
@@ -133,6 +156,10 @@ struct FlatModelDrawState {
     transform: Option<(FlatModelTransformKey, (Matrix4, bool))>,
     material: Option<(u32, FlatModelMaterial)>,
     plain_note: Option<PlainModelNoteTemplate>,
+    arena_mesh: Option<ArenaMeshBinding>,
+    /// Static diffuse key when the slot's model texture never varies with time.
+    static_diffuse_key: Option<Arc<str>>,
+    static_diffuse_arena: Option<ArenaTextureBinding>,
 }
 
 impl FlatModelDrawState {
@@ -166,16 +193,17 @@ impl FlatModelDrawState {
     }
 
     #[inline]
-    fn material<S: NoteskinSlot>(&mut self, slot: &S, seconds: f32) -> FlatModelMaterial {
+    fn material<S: NoteskinSlot>(&mut self, slot: &S, seconds: f32) -> &FlatModelMaterial {
         let clock = seconds.to_bits();
-        if let Some((cached_clock, sample)) = &self.material
-            && *cached_clock == clock
+        if !self
+            .material
+            .as_ref()
+            .is_some_and(|(cached_clock, _)| *cached_clock == clock)
         {
-            return sample.clone();
+            let sample = FlatModelMaterial::sample(slot, seconds);
+            self.material = Some((clock, sample));
         }
-        let sample = FlatModelMaterial::sample(slot, seconds);
-        self.material = Some((clock, sample.clone()));
-        sample
+        &self.material.as_ref().expect("sampled model material").1
     }
 
     #[cold]
@@ -258,6 +286,12 @@ pub struct ModelMeshCache {
     note_layer_plans: Vec<(usize, Arc<NoteLayerPlan>)>,
     note_window_cursors: [LaneWindowCursor; MAX_COLS],
     hold_window_cursors: [LaneWindowCursor; MAX_COLS],
+    frame_has_environment: bool,
+    bound_arena_id: u32,
+    bound_texture_generation: u64,
+    frame_use_arena: bool,
+    frame_collect_arena_hits: bool,
+    frame_arena_texture_hits: u32,
 }
 
 impl Default for ModelMeshCache {
@@ -318,7 +352,121 @@ impl ModelMeshCache {
             note_layer_plans: Vec::new(),
             note_window_cursors: [LaneWindowCursor::default(); MAX_COLS],
             hold_window_cursors: [LaneWindowCursor::default(); MAX_COLS],
+            frame_has_environment: false,
+            bound_arena_id: 0,
+            bound_texture_generation: 0,
+            frame_use_arena: false,
+            frame_collect_arena_hits: false,
+            frame_arena_texture_hits: 0,
         }
+    }
+
+    /// Intern all warmed model geometries and static diffuse textures in `arena`
+    /// before growth is locked, so live frames emit zero-`Arc` arena references.
+    pub fn prewarm_actor_resources(&mut self, arena: &ActorResourceArena) {
+        let arena_id = arena.id();
+        for slot in &self.slots {
+            let Some(geometry) = slot.geometry.as_ref() else {
+                continue;
+            };
+            let state = &mut self.flat_model_draws[geometry.flat_draw_index];
+            if let Ok(len) = u32::try_from(geometry.vertices.len())
+                && let Some(mesh_id) = arena.intern_mesh(&geometry.vertices)
+            {
+                state.arena_mesh = Some(ArenaMeshBinding {
+                    arena_id,
+                    mesh_id,
+                    len,
+                });
+            }
+            if let Some(key) = state.static_diffuse_key.as_ref()
+                && let Some(texture_id) = arena.intern_texture(key)
+            {
+                state.static_diffuse_arena = Some(ArenaTextureBinding {
+                    arena_id,
+                    texture_id,
+                    generation: 0,
+                    handle: INVALID_TEXTURE_HANDLE,
+                });
+            }
+        }
+    }
+
+    /// Bind this frame's arena and texture registry generation. Rebinds model
+    /// handles only when the arena or texture registry generation changes.
+    #[inline(always)]
+    pub(crate) fn bind_frame_resources(
+        &mut self,
+        arena: &ActorResourceArena,
+        textures: &dyn TextureContext,
+        allow_arena: bool,
+    ) {
+        self.frame_use_arena = allow_arena;
+        self.frame_collect_arena_hits = allow_arena && arena.collecting_hit_stats();
+        self.frame_arena_texture_hits = 0;
+        if !allow_arena {
+            return;
+        }
+        let arena_id = arena.id();
+        let generation = textures.texture_registry_generation();
+        if self.bound_arena_id == arena_id && self.bound_texture_generation == generation {
+            return;
+        }
+        self.rebind_frame_resources(arena, textures, arena_id, generation);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rebind_frame_resources(
+        &mut self,
+        arena: &ActorResourceArena,
+        textures: &dyn TextureContext,
+        arena_id: u32,
+        generation: u64,
+    ) {
+        for slot in &self.slots {
+            let Some(geometry) = slot.geometry.as_ref() else {
+                continue;
+            };
+            let state = &mut self.flat_model_draws[geometry.flat_draw_index];
+            if !state
+                .arena_mesh
+                .is_some_and(|binding| binding.arena_id == arena_id)
+                && let Ok(len) = u32::try_from(geometry.vertices.len())
+            {
+                state.arena_mesh = arena.intern_mesh(&geometry.vertices).map(|mesh_id| {
+                    ArenaMeshBinding {
+                        arena_id,
+                        mesh_id,
+                        len,
+                    }
+                });
+            }
+            if let Some(key) = state.static_diffuse_key.as_ref() {
+                let texture_id = if let Some(binding) = state.static_diffuse_arena
+                    && binding.arena_id == arena_id
+                {
+                    Some(binding.texture_id)
+                } else {
+                    arena.intern_texture(key)
+                };
+                state.static_diffuse_arena = texture_id.map(|texture_id| ArenaTextureBinding {
+                    arena_id,
+                    texture_id,
+                    generation,
+                    handle: textures.texture_handle(key),
+                });
+            }
+        }
+        self.bound_arena_id = arena_id;
+        self.bound_texture_generation = generation;
+    }
+
+    #[inline(always)]
+    pub(crate) fn unbind_frame_resources(&mut self) -> u32 {
+        self.frame_use_arena = false;
+        self.frame_collect_arena_hits = false;
+        std::mem::take(&mut self.frame_arena_texture_hits)
     }
 
     pub(crate) fn note_layer_plan<S>(&self, skin: &NoteskinRuntime<S>) -> Option<Arc<NoteLayerPlan>> {
@@ -361,6 +509,12 @@ impl ModelMeshCache {
     pub fn begin_frame(&mut self) {
         self.frame = self.frame.wrapping_add(1).max(1);
         self.note_animation.begin_frame();
+        self.frame_has_environment = false;
+    }
+
+    #[inline(always)]
+    pub(crate) const fn frame_has_environment(&self) -> bool {
+        self.frame_has_environment
     }
 
     #[inline(always)]
@@ -594,11 +748,24 @@ impl ModelMeshCache {
     ) -> RetainedModelGeometry {
         let model_size = slot.model().expect("retained noteskin model").size();
         let flat_draw_index = self.flat_model_draws.len();
+        let model_keys = slot.model_texture_keys();
+        let static_diffuse_key = if model_keys.is_empty() {
+            Some(slot.texture_key_shared())
+        } else if model_keys.len() == 1
+            && (slot.frame_count() <= 1 || Arc::ptr_eq(&model_keys[0], &slot.texture_key_shared()))
+        {
+            Some(Arc::clone(&model_keys[0]))
+        } else {
+            None
+        };
         self.flat_model_draws.push(FlatModelDrawState {
             properties: FlatModelProperties::new(slot, model_size[1]),
             transform: None,
             material: None,
             plain_note: None,
+            arena_mesh: None,
+            static_diffuse_key,
+            static_diffuse_arena: None,
         });
         RetainedModelGeometry {
             key,
@@ -983,10 +1150,10 @@ fn actor_from_vertices<S: NoteskinSlot>(
 fn push_flat_mesh(
     draws: &mut Vec<FlatDraw>,
     properties: &FlatModelProperties,
-    texture: Arc<str>,
+    texture: MeshTexture,
     xy: [f32; 2],
     tint: &[f32; 4],
-    vertices: Arc<[TexturedMeshVertex]>,
+    vertices: FlatMeshVertices,
     geom_cache_key: TMeshCacheKey,
     transform: &(Matrix4, bool),
     uv_scale: [f32; 2],
@@ -1007,10 +1174,10 @@ fn push_flat_mesh(
             world_z,
             local_transform,
             direct_affine_placement,
-            texture: texture.into(),
+            texture,
             tint: *tint,
             glow: [1.0, 1.0, 1.0, 0.0],
-            vertices: deadlib_present::actors::FlatMeshVertices::Shared(vertices),
+            vertices,
             geom_cache_key,
             uv_scale,
             uv_offset,
@@ -1148,6 +1315,10 @@ pub(crate) fn compose_plain_model_note<S: NoteskinSlot>(
     if !slot_state.fixed_draw || !slot_state.draw.visible || geometry.vertices.is_empty() {
         return false;
     }
+    let use_arena = cache.frame_use_arena;
+    let bound_arena_id = cache.bound_arena_id;
+    let bound_generation = cache.bound_texture_generation;
+    let collect_arena_hits = cache.frame_collect_arena_hits;
     let state = &mut cache.flat_model_draws[geometry.flat_draw_index];
     if state
         .plain_note
@@ -1159,16 +1330,57 @@ pub(crate) fn compose_plain_model_note<S: NoteskinSlot>(
     {
         return false;
     }
-    let texture_seconds = if slot.actor_frame_child() {
-        elapsed
+    let (texture, has_environment, additive) = if use_arena
+        && !state.properties.has_environment
+        && let Some(binding) = state.static_diffuse_arena
+        && binding.arena_id == bound_arena_id
+        && binding.generation == bound_generation
+    {
+        if collect_arena_hits {
+            cache.frame_arena_texture_hits = cache.frame_arena_texture_hits.saturating_add(1);
+        }
+        (
+            MeshTexture::ArenaHandle {
+                id: binding.texture_id,
+                handle: binding.handle,
+                generation: binding.generation,
+            },
+            false,
+            None,
+        )
     } else {
-        slot.model_seconds_from_phase(phase)
+        let texture_seconds = if slot.actor_frame_child() {
+            elapsed
+        } else {
+            slot.model_seconds_from_phase(phase)
+        };
+        let material = state.material(slot, texture_seconds);
+        (
+            MeshTexture::Key(Arc::clone(&material.diffuse)),
+            material.has_environment,
+            material.additive.clone(),
+        )
     };
-    let material = state.material(slot, texture_seconds);
+    let vertices = if use_arena
+        && let Some(binding) = state.arena_mesh
+        && binding.arena_id == bound_arena_id
+    {
+        FlatMeshVertices::Arena {
+            id: binding.mesh_id,
+            len: binding.len,
+        }
+    } else {
+        FlatMeshVertices::Shared(Arc::clone(&geometry.vertices))
+    };
     let template = state
         .plain_note
         .as_ref()
         .expect("prepared plain note template");
+    let properties = state.properties;
+    let template_offset = template.offset;
+    let template_tint = template.tint;
+    let template_transform = template.transform;
+    let template_blend = template.blend;
     let uv = cache
         .note_animation
         .note_uv(slot, phase, elapsed, translation);
@@ -1179,28 +1391,26 @@ pub(crate) fn compose_plain_model_note<S: NoteskinSlot>(
     }
     push_flat_mesh(
         draws,
-        &state.properties,
-        material.diffuse,
-        [
-            center[0] + template.offset[0],
-            center[1] + template.offset[1],
-        ],
-        &template.tint,
-        Arc::clone(&geometry.vertices),
+        &properties,
+        texture,
+        [center[0] + template_offset[0], center[1] + template_offset[1]],
+        &template_tint,
+        vertices,
         geometry.key,
-        &template.transform,
+        &template_transform,
         uv_scale,
         uv_offset,
         uv_tex_shift,
-        template.blend,
+        template_blend,
         z,
         world_z,
     );
-    if material.has_environment {
+    if has_environment {
+        cache.frame_has_environment = true;
         set_last_environment(
             draws,
-            template.transform.0,
-            material.additive,
+            template_transform.0,
+            additive,
             uv_scale,
             uv_tex_shift,
         );
@@ -1252,23 +1462,75 @@ pub(crate) fn push_cached_model_draw<S: NoteskinSlot>(
     }
 
     let tint = deadsync_noteskin::model_unlit_color(model.material, model_tint(color, draw));
-    let (geom_cache_key, vertices, draw_index) = slot_index
-        .and_then(|index| cache.retained_geometry(index.get()))
-        .unwrap_or_else(|| cache.get_or_insert_with(slot, || build_model_geometry(slot)));
+    let use_arena = cache.frame_use_arena;
+    let bound_arena_id = cache.bound_arena_id;
+    let bound_generation = cache.bound_texture_generation;
+    let collect_arena_hits = cache.frame_collect_arena_hits;
+    let (geom_cache_key, vertices, draw_index) = if let Some(index) = slot_index
+        && let Some(geometry) = cache.slots[index.get()].geometry.as_ref()
+    {
+        if cache.collect_hit_stats {
+            cache.stats.hits = cache.stats.hits.saturating_add(1);
+        }
+        let draw_index = geometry.flat_draw_index;
+        let vertices = if use_arena
+            && let Some(binding) = cache.flat_model_draws[draw_index].arena_mesh
+            && binding.arena_id == bound_arena_id
+        {
+            FlatMeshVertices::Arena {
+                id: binding.mesh_id,
+                len: binding.len,
+            }
+        } else {
+            FlatMeshVertices::Shared(Arc::clone(&geometry.vertices))
+        };
+        (geometry.key, vertices, Some(draw_index))
+    } else {
+        let (key, vertices, draw_index) =
+            cache.get_or_insert_with(slot, || build_model_geometry(slot));
+        (key, FlatMeshVertices::Shared(vertices), draw_index)
+    };
     let fixed_pose = slot_pose_is_unmodified
         && slot_index.is_some_and(|index| cache.slots[index.get()].fixed_draw);
-    let (transform, material, properties) = if let Some(index) = draw_index {
+    let (transform, texture, has_environment, additive, properties) = if let Some(index) = draw_index {
         let state = &mut cache.flat_model_draws[index];
-        (
-            state.transform(size, rotation_deg, draw, fixed_pose),
-            state.material(slot, draw.texture_seconds),
-            state.properties,
-        )
+        let transform = state.transform(size, rotation_deg, draw, fixed_pose);
+        let properties = state.properties;
+        let (texture, has_environment, additive) = if use_arena
+            && !properties.has_environment
+            && let Some(binding) = state.static_diffuse_arena
+            && binding.arena_id == bound_arena_id
+            && binding.generation == bound_generation
+        {
+            if collect_arena_hits {
+                cache.frame_arena_texture_hits = cache.frame_arena_texture_hits.saturating_add(1);
+            }
+            (
+                MeshTexture::ArenaHandle {
+                    id: binding.texture_id,
+                    handle: binding.handle,
+                    generation: binding.generation,
+                },
+                false,
+                None,
+            )
+        } else {
+            let material = state.material(slot, draw.texture_seconds);
+            (
+                MeshTexture::Key(Arc::clone(&material.diffuse)),
+                material.has_environment,
+                material.additive.clone(),
+            )
+        };
+        (transform, texture, has_environment, additive, properties)
     } else {
         let properties = FlatModelProperties::new(slot, model.size()[1]);
+        let material = FlatModelMaterial::sample(slot, draw.texture_seconds);
         (
             (flat_model_transform(properties.model_height, size, rotation_deg, draw), false),
-            FlatModelMaterial::sample(slot, draw.texture_seconds),
+            MeshTexture::Key(material.diffuse),
+            material.has_environment,
+            material.additive,
             properties,
         )
     };
@@ -1276,7 +1538,7 @@ pub(crate) fn push_cached_model_draw<S: NoteskinSlot>(
     push_flat_mesh(
         draws,
         &properties,
-        material.diffuse,
+        texture,
         xy,
         &tint,
         vertices,
@@ -1289,11 +1551,12 @@ pub(crate) fn push_cached_model_draw<S: NoteskinSlot>(
         z,
         world_z,
     );
-    if material.has_environment {
+    if has_environment {
+        cache.frame_has_environment = true;
         set_last_environment(
             draws,
             transform.0,
-            material.additive,
+            additive,
             uv_scale,
             uv_tex_shift,
         );

@@ -14,6 +14,9 @@ static NEXT_RETAINED_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActorTextureId(pub(crate) u32);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActorMeshId(pub(crate) u32);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActorResourceStats {
     pub texture_hits: u32,
@@ -25,6 +28,8 @@ pub struct ActorResourceStats {
 struct ActorResourceStorage {
     textures: Vec<Arc<str>>,
     texture_ids: FxHashMap<usize, ActorTextureId>,
+    meshes: Vec<Arc<[TexturedMeshVertex]>>,
+    mesh_ids: FxHashMap<usize, ActorMeshId>,
 }
 
 /// Song-lifetime ownership arena for resources referenced by transient actors.
@@ -65,6 +70,8 @@ impl ActorResourceArena {
                     max_textures.min(256),
                     FxBuildHasher,
                 ),
+                meshes: Vec::new(),
+                mesh_ids: FxHashMap::with_hasher(FxBuildHasher),
             }),
             texture_hits: Cell::new(0),
             collect_hit_stats: Cell::new(false),
@@ -134,8 +141,82 @@ impl ActorResourceArena {
     }
 
     #[inline(always)]
+    pub const fn id(&self) -> u32 {
+        self.arena_id
+    }
+
+    #[inline(always)]
+    pub fn collecting_hit_stats(&self) -> bool {
+        self.collect_hit_stats.get()
+    }
+
+    #[inline(always)]
+    pub fn add_texture_hits(&self, count: u32) {
+        if self.collect_hit_stats.get() && count != 0 {
+            self.texture_hits
+                .set(self.texture_hits.get().saturating_add(count));
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_texture_hit(&self) {
+        if self.collect_hit_stats.get() {
+            self.texture_hits
+                .set(self.texture_hits.get().saturating_add(1));
+        }
+    }
+
+    /// Intern a texture key in this arena and return its handle-backed ID if capacity permits.
+    #[inline(always)]
+    pub fn intern_texture(&self, key: &Arc<str>) -> Option<ActorTextureId> {
+        let key_ptr = key.as_ptr() as usize;
+        let mut storage = self.storage.borrow_mut();
+        if let Some(id) = storage.texture_ids.get(&key_ptr).copied() {
+            if self.collect_hit_stats.get() {
+                self.texture_hits
+                    .set(self.texture_hits.get().saturating_add(1));
+            }
+            return Some(id);
+        }
+        if !self.growth_locked.get() && storage.textures.len() < self.max_textures {
+            let id = ActorTextureId(storage.textures.len() as u32);
+            storage.textures.push(Arc::clone(key));
+            storage.texture_ids.insert(key_ptr, id);
+            self.texture_misses
+                .set(self.texture_misses.get().saturating_add(1));
+            return Some(id);
+        }
+        self.texture_saturated
+            .set(self.texture_saturated.get().saturating_add(1));
+        None
+    }
+
+    /// Intern a shared textured-mesh vertex buffer in this arena so flat draws
+    /// can reference it by index without per-draw `Arc::clone` / `Arc::drop`.
+    #[inline(always)]
+    pub fn intern_mesh(&self, vertices: &Arc<[TexturedMeshVertex]>) -> Option<ActorMeshId> {
+        let key_ptr = vertices.as_ptr() as usize;
+        let mut storage = self.storage.borrow_mut();
+        if let Some(id) = storage.mesh_ids.get(&key_ptr).copied() {
+            return Some(id);
+        }
+        if !self.growth_locked.get() && storage.meshes.len() < self.max_textures {
+            let id = ActorMeshId(storage.meshes.len() as u32);
+            storage.meshes.push(Arc::clone(vertices));
+            storage.mesh_ids.insert(key_ptr, id);
+            return Some(id);
+        }
+        None
+    }
+
+    #[inline(always)]
     pub(crate) fn texture_keys(&self) -> Ref<'_, [Arc<str>]> {
         Ref::map(self.storage.borrow(), |storage| storage.textures.as_slice())
+    }
+
+    #[inline(always)]
+    pub(crate) fn mesh_geometries(&self) -> Ref<'_, [Arc<[TexturedMeshVertex]>]> {
+        Ref::map(self.storage.borrow(), |storage| storage.meshes.as_slice())
     }
 
     pub fn stats(&self) -> ActorResourceStats {
@@ -219,20 +300,30 @@ pub enum SpriteSource {
 pub enum MeshTexture {
     Key(Arc<str>),
     Handle(TextureHandle),
+    TextureHandle {
+        key: Arc<str>,
+        handle: TextureHandle,
+        generation: u64,
+    },
+    ArenaHandle {
+        id: ActorTextureId,
+        handle: TextureHandle,
+        generation: u64,
+    },
 }
 
 impl MeshTexture {
     pub fn texture_key(&self) -> Option<&str> {
         match self {
-            Self::Key(key) => Some(key),
-            Self::Handle(_) => None,
+            Self::Key(key) | Self::TextureHandle { key, .. } => Some(key),
+            Self::Handle(_) | Self::ArenaHandle { .. } => None,
         }
     }
 
     pub const fn texture_handle(&self) -> Option<TextureHandle> {
         match self {
             Self::Handle(handle) => Some(*handle),
-            Self::Key(_) => None,
+            Self::Key(_) | Self::TextureHandle { .. } | Self::ArenaHandle { .. } => None,
         }
     }
 }
@@ -655,6 +746,7 @@ pub struct FlatSprite {
 pub enum FlatMeshVertices {
     Shared(Arc<[TexturedMeshVertex]>),
     Reusable(Arc<Vec<TexturedMeshVertex>>),
+    Arena { id: ActorMeshId, len: u32 },
 }
 
 /// Material texture stages and an affine transform before model projection.

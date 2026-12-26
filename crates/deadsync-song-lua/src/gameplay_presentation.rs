@@ -211,6 +211,13 @@ where
                     .actor_texture_source(slot, actor_resources, textures)
             };
             hud.reserve(prepared.frame_plan.hud_actor_reserve);
+            // Actor captures materialize standalone `Actor::TexturedMesh` trees that
+            // must remain self-contained outside the arena.
+            scratch.bind_frame_actor_resources(
+                actor_resources,
+                textures,
+                !request.capture_requests.note_field && !request.capture_requests.player,
+            );
             let field_result = scratch.compose(
                 &stage.gameplay,
                 field,
@@ -223,6 +230,7 @@ where
                 style.countdown_text_slot,
                 &sprite_source,
             );
+            scratch.finish_frame_actor_resources(actor_resources);
             let hud_result = presenter.draw_field_hud(
                 context,
                 &stage.gameplay,

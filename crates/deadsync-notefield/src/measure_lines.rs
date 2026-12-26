@@ -6,7 +6,8 @@ use deadlib_present::actors::{Actor, FlatDraw};
 use deadsync_core::timing::{beat_to_note_row, note_row_to_beat};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::timing::{
-    DelaySegment, ScrollSegment, StopSegment, TimeSignatureSegment, default_time_signature,
+    BeatTimeCache, DelaySegment, ScrollSegment, StopSegment, TimeSignatureSegment,
+    default_time_signature,
 };
 use deadsync_core::hud_style::NotefieldHudStyle;
 use std::ops::Range;
@@ -58,9 +59,17 @@ struct MeasureGroup {
 }
 
 impl MeasureGroup {
-    fn y_for_beat(self, request: &MeasureComposeRequest<'_, '_>, beat: f32) -> f32 {
+    #[inline(always)]
+    fn y_for_beat(
+        self,
+        request: &MeasureComposeRequest<'_, '_>,
+        beat: f32,
+        beat_cache: &mut BeatTimeCache,
+    ) -> f32 {
         self.direction.fma(
-            request.travel.adjusted(request.travel.raw_beat(beat)),
+            request
+                .travel
+                .adjusted(request.travel.raw_beat_cached(beat, beat_cache)),
             self.receptor_y,
         ) + request.lane_offset
     }
@@ -533,6 +542,7 @@ fn append_group_lines(
     let start = (request.current_beat / plan.line_step).floor() as i64;
     let mut backward_cursor = edit_cursor;
     let mut forward_cursor = edit_cursor;
+    let mut beat_cache = BeatTimeCache::new(request.travel.timing());
 
     let mut unit = if plan.edit { start.max(0) } else { start };
     let mut iterations = 0;
@@ -543,7 +553,7 @@ fn append_group_lines(
         let Some((beat, info)) = candidate_for_unit(unit, plan, backward_cursor.as_mut()) else {
             break;
         };
-        let y = group.y_for_beat(request, beat);
+        let y = group.y_for_beat(request, beat, &mut beat_cache);
         if !y.is_finite() {
             break;
         }
@@ -576,7 +586,7 @@ fn append_group_lines(
         let Some((beat, info)) = candidate_for_unit(unit, plan, forward_cursor.as_mut()) else {
             break;
         };
-        let y = group.y_for_beat(request, beat);
+        let y = group.y_for_beat(request, beat, &mut beat_cache);
         if !y.is_finite() {
             break;
         }
@@ -626,8 +636,9 @@ fn append_group_cues(
     };
     let y_min = -crate::style::MEASURE_LINE_OVERSCAN_Y;
     let y_max = request.screen_height + crate::style::MEASURE_LINE_OVERSCAN_Y;
+    let mut beat_cache = BeatTimeCache::new(request.travel.timing());
     let mut append_cue = |beat: f32, color: [f32; 3]| {
-        let y = group.y_for_beat(request, beat);
+        let y = group.y_for_beat(request, beat, &mut beat_cache);
         if y.is_finite() && y >= y_min && y <= y_max {
             append_cue_bar(
                 draws,
@@ -676,20 +687,45 @@ pub fn cue_segment_ranges(
     }
 }
 
-fn visible_cue_beat_range(request: &MeasureComposeRequest<'_, '_>) -> Option<(f32, f32)> {
-    if !matches!(
-        request.scroll_speed,
-        ScrollSpeedSetting::XMod(_) | ScrollSpeedSetting::MMod(_)
-    ) || !request.displayed_beat_monotonic
-    {
-        return None;
+fn visible_cue_beat_range(
+    request: &MeasureComposeRequest<'_, '_>,
+    groups: &[Option<MeasureGroup>; 2],
+) -> Option<(f32, f32)> {
+    match request.scroll_speed {
+        ScrollSpeedSetting::XMod(_) | ScrollSpeedSetting::MMod(_) => {
+            if !request.displayed_beat_monotonic {
+                return None;
+            }
+            request.cue_visible_row_range.map(|(low, high)| {
+                (
+                    note_row_to_beat(low.min(high)),
+                    note_row_to_beat(low.max(high)),
+                )
+            })
+        }
+        ScrollSpeedSetting::CMod(_) => {
+            let y_min = -crate::style::MEASURE_LINE_OVERSCAN_Y;
+            let y_max = request.screen_height + crate::style::MEASURE_LINE_OVERSCAN_Y;
+            let mut travel_min = f32::INFINITY;
+            let mut travel_max = f32::NEG_INFINITY;
+            for group in groups.iter().flatten() {
+                if !group.direction.is_finite() || group.direction.abs() <= 1e-6 {
+                    return None;
+                }
+                let a = (y_min - request.lane_offset - group.receptor_y) / group.direction;
+                let b = (y_max - request.lane_offset - group.receptor_y) / group.direction;
+                if !(a.is_finite() && b.is_finite()) {
+                    return None;
+                }
+                travel_min = travel_min.min(a.min(b));
+                travel_max = travel_max.max(a.max(b));
+            }
+            if !(travel_min.is_finite() && travel_max.is_finite() && travel_min <= travel_max) {
+                return None;
+            }
+            request.travel.constant_cue_beat_range(travel_min, travel_max)
+        }
     }
-    request.cue_visible_row_range.map(|(low, high)| {
-        (
-            note_row_to_beat(low.min(high)),
-            note_row_to_beat(low.max(high)),
-        )
-    })
 }
 
 fn transition_segment_range<T>(
@@ -749,13 +785,18 @@ pub(crate) fn compose_measure_lines(
             );
         }
     }
-    if request.show_cues {
+    if request.show_cues
+        && (request.scrolls.len() > 1
+            || request.bpms.len() > 1
+            || !request.delays.is_empty()
+            || !request.stops.is_empty())
+    {
         let ranges = cue_segment_ranges(
             request.scrolls,
             request.bpms,
             request.delays,
             request.stops,
-            visible_cue_beat_range(&request),
+            visible_cue_beat_range(&request, &groups),
         );
         for group in groups.into_iter().flatten() {
             append_group_cues(draws, &request, group, &ranges);
@@ -1464,5 +1505,88 @@ mod tests {
                 [1.0, 0.0, 0.0, 0.7],
             ]
         );
+    }
+
+    #[test]
+    fn cmod_cue_culling_matches_unculled_scan_across_bpm_stops_delays_and_rates() {
+        let bpms: Vec<(f32, f32)> = (0..64)
+            .map(|i| (i as f32 * 4.0, if i % 3 == 0 { 95.0 } else if i % 3 == 1 { 210.0 } else { 150.0 }))
+            .collect();
+        let stops: Vec<StopSegment> = (0..20)
+            .map(|i| StopSegment {
+                beat: i as f32 * 11.0 + 2.5,
+                duration: 0.15 + (i % 4) as f32 * 0.05,
+            })
+            .collect();
+        let delays: Vec<DelaySegment> = (0..15)
+            .map(|i| DelaySegment {
+                beat: i as f32 * 15.0 + 6.0,
+                duration: 0.1 + (i % 3) as f32 * 0.07,
+            })
+            .collect();
+        let scrolls: Vec<ScrollSegment> = (0..24)
+            .map(|i| ScrollSegment {
+                beat: i as f32 * 9.0,
+                ratio: if i % 2 == 0 { 1.0 } else { 0.5 },
+            })
+            .collect();
+        let timing = TimingData::from_segments(
+            0.0,
+            0.0,
+            &TimingSegments {
+                bpms: bpms.clone(),
+                stops: stops.clone(),
+                delays: delays.clone(),
+                scrolls: scrolls.clone(),
+                ..TimingSegments::default()
+            },
+            &[],
+        );
+        let dirs_sets = [[1.0, 1.0, 1.0, 1.0], [-1.0, -1.0, -1.0, -1.0], [1.0, 1.0, -1.0, -1.0]];
+        let receptors_sets = [[100.0; 4], [380.0; 4], [100.0, 100.0, 380.0, 380.0]];
+        for (dirs, receptors) in dirs_sets.into_iter().zip(receptors_sets) {
+            for rate in [0.75, 1.0, 1.4] {
+                for beat in [0.0, 12.25, 47.5, 123.75, 220.0] {
+                    let speed = ScrollSpeedSetting::CMod(650.0);
+                    let mut req = travel_request(&timing, speed);
+                    req.visible_beat = beat;
+                    req.search_beat = beat;
+                    req.current_time_ns = timing.get_time_for_beat_ns(beat);
+                    req.music_rate = rate;
+                    let travel = scroll_travel(req);
+                    let mut mreq = request(MeasureLineMode::Off, &travel, &dirs, &receptors);
+                    mreq.current_beat = beat;
+                    mreq.scroll_speed = speed;
+                    mreq.music_rate = rate;
+                    mreq.show_cues = true;
+                    mreq.bpms = &bpms;
+                    mreq.stops = &stops;
+                    mreq.delays = &delays;
+                    mreq.scrolls = &scrolls;
+
+                    let groups = measure_groups(&mreq);
+                    let culled = visible_cue_beat_range(&mreq, &groups);
+                    assert!(culled.is_some(), "expected CMod cue range for beat={beat} rate={rate}");
+                    let culled_ranges = cue_segment_ranges(&scrolls, &bpms, &delays, &stops, culled);
+                    let full_ranges = cue_segment_ranges(&scrolls, &bpms, &delays, &stops, None);
+
+                    let mut culled_draws = Vec::new();
+                    let mut full_draws = Vec::new();
+                    for group in groups.into_iter().flatten() {
+                        append_group_cues(&mut culled_draws, &mreq, group, &culled_ranges);
+                        append_group_cues(&mut full_draws, &mreq, group, &full_ranges);
+                    }
+                    let culled_bits: Vec<_> = culled_draws
+                        .iter()
+                        .map(|d| sprite_parts(d).map(|(c, s, t, z)| (c.map(f32::to_bits), s.map(f32::to_bits), t.map(f32::to_bits), z)))
+                        .collect();
+                    let full_bits: Vec<_> = full_draws
+                        .iter()
+                        .map(|d| sprite_parts(d).map(|(c, s, t, z)| (c.map(f32::to_bits), s.map(f32::to_bits), t.map(f32::to_bits), z)))
+                        .collect();
+                    assert_eq!(culled_bits, full_bits, "CMod cue culling mismatch beat={beat} rate={rate}");
+                }
+            }
+        }
     }
 }

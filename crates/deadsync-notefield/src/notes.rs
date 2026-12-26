@@ -23,7 +23,7 @@ use deadsync_gameplay::ChartNoteIndex;
 use deadsync_noteskin::{ModelDrawState, NoteskinSlot};
 use deadsync_rules::note::{MineResult, Note, NoteCountStat};
 use deadsync_rules::scroll::ScrollSpeedSetting;
-use deadsync_rules::timing::TimingData;
+use deadsync_rules::timing::{BeatTimeCache, TimingData};
 /// Canonical inputs for one complete noteskin layer, including its diffuse and
 /// white ITG Actor glow passes.
 pub(crate) struct NoteLayerRequest<'a, S> {
@@ -583,7 +583,7 @@ pub(crate) fn scroll_travel(request: ScrollTravelRequest<'_>) -> ScrollTravel<'_
     }
 }
 
-impl ScrollTravel<'_> {
+impl<'a> ScrollTravel<'a> {
     #[inline(always)]
     pub(crate) const fn supports_sparse_measure_line_candidates(
         &self,
@@ -596,6 +596,11 @@ impl ScrollTravel<'_> {
                 | RawTravel::ConstantOneRate { .. }
                 | RawTravel::Constant { .. } => true,
             }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn timing(&self) -> &'a TimingData {
+        self.request.timing
     }
 
     #[must_use]
@@ -615,6 +620,37 @@ impl ScrollTravel<'_> {
                 beats_per_second,
             } => {
                 let note_time_ns = self.request.timing.get_time_for_beat_ns(beat);
+                rated_constant_travel(note_time_ns, current_time_ns, beats_per_second, rate)
+            }
+            RawTravel::Beat {
+                current_displayed_beat,
+                displayed_speed_percent,
+            } => beat_scroll_travel(
+                self.request.timing.get_displayed_beat(beat),
+                current_displayed_beat,
+                displayed_speed_percent,
+            ),
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn raw_beat_cached(&self, beat: f32, cache: &mut BeatTimeCache) -> f32 {
+        match self.raw {
+            RawTravel::Edit { current_beat } => edit_beat_scroll_travel(beat, current_beat),
+            RawTravel::ConstantOneRate {
+                current_time_ns,
+                beats_per_second,
+            } => {
+                let note_time_ns = self.request.timing.get_time_for_beat_ns_cached(beat, cache);
+                constant_travel(note_time_ns, current_time_ns, beats_per_second)
+            }
+            RawTravel::Constant {
+                current_time_ns,
+                rate,
+                beats_per_second,
+            } => {
+                let note_time_ns = self.request.timing.get_time_for_beat_ns_cached(beat, cache);
                 rated_constant_travel(note_time_ns, current_time_ns, beats_per_second, rate)
             }
             RawTravel::Beat {
@@ -893,28 +929,145 @@ impl ScrollTravel<'_> {
 
     #[must_use]
     pub fn visible_row_range(&self) -> Option<(i32, i32)> {
-        self.visible_row_range_for_distances(
+        self.visible_row_range_for_distances_with_bounds(
             self.request.draw_distance_after_targets,
             self.request.draw_distance_before_targets,
+            None,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn visible_row_range_with_extra(&self, extra_distance: f32) -> Option<(i32, i32)> {
         let extra_distance = if extra_distance.is_finite() {
             extra_distance.max(0.0)
         } else {
             0.0
         };
-        self.visible_row_range_for_distances(
+        self.visible_row_range_for_distances_with_bounds(
             self.request.draw_distance_after_targets + extra_distance,
             self.request.draw_distance_before_targets + extra_distance,
+            None,
         )
     }
 
+    /// Compute the note row range and, when requested, the widened cue row range
+    /// while sharing the `NoteCountStat` bounds lookup across both queries.
+    pub(crate) fn visible_row_ranges(
+        &self,
+        want_notes: bool,
+        cue_extra_distance: Option<f32>,
+    ) -> (Option<(i32, i32)>, Option<(i32, i32)>) {
+        if !want_notes && cue_extra_distance.is_none() {
+            return (None, None);
+        }
+        let shared_bounds = (want_notes && cue_extra_distance.is_some())
+            .then(|| first_displayed_beat_bounds(self.request.search_beat, self.request.note_count_stats));
+        let notes = want_notes.then(|| {
+            self.visible_row_range_for_distances_with_bounds(
+                self.request.draw_distance_after_targets,
+                self.request.draw_distance_before_targets,
+                shared_bounds,
+            )
+        }).flatten();
+        let cues = cue_extra_distance.and_then(|extra| {
+            let extra = if extra.is_finite() { extra.max(0.0) } else { 0.0 };
+            self.visible_row_range_for_distances_with_bounds(
+                self.request.draw_distance_after_targets + extra,
+                self.request.draw_distance_before_targets + extra,
+                shared_bounds,
+            )
+        });
+        (notes, cues)
+    }
+
+    /// Return a proven superset beat range `[low, high]` covering every beat whose
+    /// CMod adjusted travel can land within `[travel_min, travel_max]`.
+    pub(crate) fn constant_cue_beat_range(
+        &self,
+        travel_min: f32,
+        travel_max: f32,
+    ) -> Option<(f32, f32)> {
+        let (time_ns, beats_per_second, rate) = match self.raw {
+            RawTravel::ConstantOneRate {
+                current_time_ns,
+                beats_per_second,
+            } => (current_time_ns, beats_per_second, 1.0),
+            RawTravel::Constant {
+                current_time_ns,
+                beats_per_second,
+                rate,
+            } => (current_time_ns, beats_per_second, rate),
+            _ => return None,
+        };
+        if !self.accel_is_identity
+            || !self.request.timing.row_times_are_monotonic()
+            || song_time_ns_invalid(time_ns)
+            || !(beats_per_second.is_finite() && beats_per_second > 0.0)
+            || !(self.post_accel_scale.is_finite() && self.post_accel_scale > 0.0)
+            || !(rate.is_finite() && rate > 0.0)
+            || !(travel_min.is_finite() && travel_max.is_finite() && travel_min <= travel_max)
+        {
+            return None;
+        }
+        let ns_per_pixel = 1_000_000_000.0 * f64::from(rate)
+            / (f64::from(beats_per_second)
+                * f64::from(ScrollSpeedSetting::ARROW_SPACING)
+                * f64::from(self.post_accel_scale));
+        let delta_low = f64::from(travel_min) * ns_per_pixel;
+        let delta_high = f64::from(travel_max) * ns_per_pixel;
+        if !(delta_low.abs() < (SongTimeNs::MAX / 2) as f64
+            && delta_high.abs() < (SongTimeNs::MAX / 2) as f64)
+        {
+            return None;
+        }
+        // Pad by 100 ms in both directions so warps, stops, and float rounding
+        // cannot place a visible cue outside the estimated beat endpoints.
+        const PAD_NS: SongTimeNs = 100_000_000;
+        let t_low_ns = time_ns.checked_add(delta_low.floor() as SongTimeNs)?;
+        let t_high_ns = time_ns.checked_add(delta_high.ceil() as SongTimeNs)?;
+        let b_low = self
+            .request
+            .timing
+            .get_beat_for_time_ns(t_low_ns.saturating_sub(PAD_NS))
+            - 1.0;
+        let b_high = self
+            .request
+            .timing
+            .get_beat_for_time_ns(t_high_ns.saturating_add(PAD_NS))
+            + 1.0;
+        if !(b_low.is_finite() && b_high.is_finite() && b_low <= b_high) {
+            return None;
+        }
+        // Directly certify both endpoints against the exact adjusted travel formula.
+        // Because `row_times_are_monotonic()` holds and `accel_is_identity` is true,
+        // no beat `< b_low` or `> b_high` can fall inside `[travel_min, travel_max]`.
+        let low_travel = self.raw_beat(b_low) * self.post_accel_scale;
+        let high_travel = self.raw_beat(b_high) * self.post_accel_scale;
+        (low_travel.is_finite()
+            && high_travel.is_finite()
+            && low_travel < travel_min
+            && high_travel > travel_max)
+            .then_some((b_low, b_high))
+    }
+
+    #[cfg(test)]
     fn visible_row_range_for_distances(
         &self,
         draw_distance_after_targets: f32,
         draw_distance_before_targets: f32,
+    ) -> Option<(i32, i32)> {
+        self.visible_row_range_for_distances_with_bounds(
+            draw_distance_after_targets,
+            draw_distance_before_targets,
+            None,
+        )
+    }
+
+    fn visible_row_range_for_distances_with_bounds(
+        &self,
+        draw_distance_after_targets: f32,
+        draw_distance_before_targets: f32,
+        shared_bounds: Option<(f32, f32, f32)>,
     ) -> Option<(i32, i32)> {
         let stop_at_row_precision = matches!(
             self.raw,
@@ -930,35 +1083,63 @@ impl ScrollTravel<'_> {
             )
         } else {
             (
-                self.linear_visible_rows(draw_distance_after_targets, draw_distance_before_targets),
+                self.linear_visible_rows_with_bounds(
+                    draw_distance_after_targets,
+                    draw_distance_before_targets,
+                    shared_bounds,
+                ),
                 [None; 2],
             )
         };
         let first_row = first.or_else(|| {
-            find_first_displayed_beat_inner(
-                self.request.search_beat,
-                draw_distance_after_targets,
-                self.request.note_count_stats,
-                |beat| match first_cutoff {
-                    Some(row) => beat_to_note_row(beat) < row,
-                    None => self.adjusted(self.raw_beat(beat)) < -draw_distance_after_targets,
-                },
+            if !self.request.search_beat.is_finite() || !draw_distance_after_targets.is_finite() {
+                return None;
+            }
+            let bounds = shared_bounds.unwrap_or_else(|| {
+                first_displayed_beat_bounds(self.request.search_beat, self.request.note_count_stats)
+            });
+            if let Some(row) = first_cutoff
+                && let Some(thresh) = row_threshold_beat(row)
+            {
+                if let Some(direct) = resolve_first_row_from_threshold(bounds, thresh) {
+                    return Some(direct);
+                }
+                return find_first_displayed_beat_with_bounds(
+                    bounds,
+                    |beat| beat < thresh,
+                    false,
+                )
+                .map(beat_to_note_row);
+            }
+            find_first_displayed_beat_with_bounds(
+                bounds,
+                |beat| self.adjusted(self.raw_beat(beat)) < -draw_distance_after_targets,
                 stop_at_row_precision,
             )
             .map(beat_to_note_row)
         });
         let boomerang = self.request.accel.boomerang != 0.0;
         let last_row = last.or_else(|| {
+            if let Some(row) = last_cutoff
+                && let Some(thresh) = row_threshold_beat(row)
+            {
+                if !self.request.search_beat.is_finite() || !draw_distance_before_targets.is_finite()
+                {
+                    return None;
+                }
+                return Some(find_last_row_from_threshold(
+                    self.request.search_beat,
+                    self.displayed_speed_percent,
+                    thresh,
+                ));
+            }
             find_last_displayed_beat_inner(
                 self.request.search_beat,
                 draw_distance_before_targets,
                 self.displayed_speed_percent,
-                |beat| match last_cutoff {
-                    Some(row) => beat_to_note_row(beat) >= row,
-                    None => {
-                        let (travel, before_peak) = self.adjusted_with_peak(self.raw_beat(beat));
-                        (!boomerang || before_peak) && travel > draw_distance_before_targets
-                    }
+                |beat| {
+                    let (travel, before_peak) = self.adjusted_with_peak(self.raw_beat(beat));
+                    (!boomerang || before_peak) && travel > draw_distance_before_targets
                 },
                 stop_at_row_precision,
             )
@@ -1036,7 +1217,17 @@ impl ScrollTravel<'_> {
         ]
     }
 
+    #[cfg(test)]
     fn linear_visible_rows(&self, after: f32, before: f32) -> [Option<i32>; 2] {
+        self.linear_visible_rows_with_bounds(after, before, None)
+    }
+
+    fn linear_visible_rows_with_bounds(
+        &self,
+        after: f32,
+        before: f32,
+        shared_bounds: Option<(f32, f32, f32)>,
+    ) -> [Option<i32>; 2] {
         let RawTravel::Beat {
             current_displayed_beat,
             displayed_speed_percent,
@@ -1066,8 +1257,8 @@ impl ScrollTravel<'_> {
             beat_scroll_travel(beat, current_displayed_beat, displayed_speed_percent)
                 * self.post_accel_scale
         };
-        let (low, high, cutoff) =
-            first_displayed_beat_bounds(search_beat, self.request.note_count_stats);
+        let (low, high, cutoff) = shared_bounds
+            .unwrap_or_else(|| first_displayed_beat_bounds(search_beat, self.request.note_count_stats));
         let [low, high] = [f64::from(low), f64::from(high)];
         // Bisection returns the low edge of its final bracket. Each midpoint
         // rounds by at most half an ULP, and each later step halves its effect.
@@ -1371,17 +1562,82 @@ pub(crate) fn find_first_displayed_beat<F: FnMut(f32) -> f32>(
     )
 }
 
-fn find_first_displayed_beat_inner(
+/// Smallest finite `f32` beat such that `beat_to_note_row(beat) >= row`.
+/// For all finite `x`, `beat_to_note_row(x) < row` iff `x < thresh`.
+#[inline(always)]
+fn row_threshold_beat(row: i32) -> Option<f32> {
+    if row <= i32::MIN + 1 || row >= i32::MAX - 1 {
+        return None;
+    }
+    let mut b = ((f64::from(row) - 0.5) / 48.0) as f32;
+    while beat_to_note_row(b) < row {
+        b = b.next_up();
+        if !b.is_finite() {
+            return None;
+        }
+    }
+    while beat_to_note_row(b.next_down()) >= row {
+        b = b.next_down();
+        if !b.is_finite() {
+            return None;
+        }
+    }
+    Some(b)
+}
+
+/// Resolve `find_first_displayed_beat_with_bounds` in O(1) when the bisection's
+/// final `low` is guaranteed to fall inside a single note row.
+#[inline(always)]
+fn resolve_first_row_from_threshold(bounds: (f32, f32, f32), thresh: f32) -> Option<i32> {
+    let (low, high, cutoff) = bounds;
+    let effective = cutoff.max(thresh);
+    if low >= effective {
+        return Some(beat_to_note_row(low));
+    }
+    let low_f64 = f64::from(low);
+    let high_f64 = f64::from(high);
+    let uncertainty = (high_f64 - low_f64) / f64::from(1u32 << FIRST_DISPLAY_SEARCH_STEPS)
+        + f64::from(f32::EPSILON) * low_f64.abs().max(high_f64.abs()).max(1.0);
+    if high < effective {
+        let r_high = beat_to_note_row(high);
+        let min_low = (high_f64 - uncertainty).max(low_f64) as f32;
+        return (beat_to_note_row(min_low.next_down()) == r_high).then_some(r_high);
+    }
+    // `low < effective <= high`: `low` stays strictly below `effective` and
+    // finishes within `uncertainty` of `effective`.
+    let upper = effective.next_down();
+    let r_upper = beat_to_note_row(upper);
+    let lower = (f64::from(effective) - uncertainty).max(low_f64) as f32;
+    (beat_to_note_row(lower.next_down()) == r_upper).then_some(r_upper)
+}
+
+#[inline(always)]
+fn find_last_row_from_threshold(
     current_beat: f32,
-    draw_distance: f32,
-    stats: &[NoteCountStat],
+    displayed_speed_percent: f32,
+    thresh: f32,
+) -> i32 {
+    let mut search_distance = LAST_DISPLAY_SEARCH_STEP;
+    let mut last = current_beat + search_distance;
+    let cap = last_displayed_beat_cap(current_beat, displayed_speed_percent);
+    for _ in 0..LAST_DISPLAY_SEARCH_STEPS {
+        if last >= thresh {
+            last -= search_distance;
+        } else {
+            last += search_distance;
+        }
+        search_distance *= 0.5;
+    }
+    beat_to_note_row(last.min(cap))
+}
+
+#[inline(always)]
+fn find_first_displayed_beat_with_bounds(
+    bounds: (f32, f32, f32),
     mut before_draw_range: impl FnMut(f32) -> bool,
     stop_at_row_precision: bool,
 ) -> Option<f32> {
-    if !current_beat.is_finite() || !draw_distance.is_finite() {
-        return None;
-    }
-    let (mut low, mut high, note_count_cutoff) = first_displayed_beat_bounds(current_beat, stats);
+    let (mut low, mut high, note_count_cutoff) = bounds;
     for _ in 0..FIRST_DISPLAY_SEARCH_STEPS {
         let mid = f32::midpoint(low, high);
         if mid < note_count_cutoff || before_draw_range(mid) {
@@ -1394,6 +1650,21 @@ fn find_first_displayed_beat_inner(
         }
     }
     Some(low)
+}
+
+#[cfg(test)]
+fn find_first_displayed_beat_inner(
+    current_beat: f32,
+    draw_distance: f32,
+    stats: &[NoteCountStat],
+    before_draw_range: impl FnMut(f32) -> bool,
+    stop_at_row_precision: bool,
+) -> Option<f32> {
+    if !current_beat.is_finite() || !draw_distance.is_finite() {
+        return None;
+    }
+    let bounds = first_displayed_beat_bounds(current_beat, stats);
+    find_first_displayed_beat_with_bounds(bounds, before_draw_range, stop_at_row_precision)
 }
 
 #[cfg(test)]
@@ -1460,7 +1731,9 @@ mod tests {
     use super::{
         LaneWindowCursor, MineLayerRequest, NoteLayerRequest, RawTravel, ScrollTravel, ScrollTravelRequest,
         compose_flat_mine_layers, compose_flat_note_layer, compose_flat_note_layers,
-        find_first_displayed_beat_inner, find_last_displayed_beat_inner, hold_overlaps_visible_window,
+        find_first_displayed_beat_inner, find_first_displayed_beat_with_bounds,
+        find_last_displayed_beat_inner, find_last_row_from_threshold, first_displayed_beat_bounds,
+        hold_overlaps_visible_window, resolve_first_row_from_threshold, row_threshold_beat,
         lane_hold_window_bounds_by_note_row_from_cursor,
         lane_window_bounds_by_note_row_from_cursor, random_speed_lane_seed, random_speed_seed,
         random_speed_seed_from_lane_seed, scroll_travel, song_time_ns_delta_seconds,
@@ -3186,5 +3459,86 @@ mod tests {
             travel.adjusted(raw),
         );
         assert_near(travel.arrow_effect_time_s(), 2.25);
+    }
+
+    #[test]
+    fn cutoff_threshold_shortcuts_match_exact_bisection() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let stats = [
+            NoteCountStat {
+                beat: 0.0,
+                notes_lower: 0,
+                notes_upper: 0,
+            },
+            NoteCountStat {
+                beat: 64.0,
+                notes_lower: 300,
+                notes_upper: 300,
+            },
+            NoteCountStat {
+                beat: 128.0,
+                notes_lower: 1200,
+                notes_upper: 1200,
+            },
+            NoteCountStat {
+                beat: 512.0,
+                notes_lower: 3500,
+                notes_upper: 3500,
+            },
+        ];
+        for _ in 0..4096 {
+            let current_beat = ((next() >> 40) as i32 - 500) as f32 * 0.125;
+            let row_offset = ((next() >> 42) as i32 % 40_000) - 20_000;
+            let row = beat_to_note_row(current_beat).saturating_add(row_offset);
+            let Some(thresh) = row_threshold_beat(row) else {
+                continue;
+            };
+            assert!(beat_to_note_row(thresh) >= row);
+            assert!(beat_to_note_row(thresh.next_down()) < row);
+
+            let bounds = first_displayed_beat_bounds(current_beat, &stats);
+            let expected_first = find_first_displayed_beat_inner(
+                current_beat,
+                100.0,
+                &stats,
+                |beat| beat_to_note_row(beat) < row,
+                true,
+            )
+            .map(beat_to_note_row)
+            .unwrap();
+            let actual_first = resolve_first_row_from_threshold(bounds, thresh).unwrap_or_else(
+                || {
+                    find_first_displayed_beat_with_bounds(bounds, |beat| beat < thresh, false)
+                        .map(beat_to_note_row)
+                        .unwrap()
+                },
+            );
+            assert_eq!(
+                actual_first, expected_first,
+                "first mismatch beat={current_beat} row={row} bounds={bounds:?}"
+            );
+
+            let speed = 0.25 + ((next() >> 48) as f32 / 65536.0) * 6.0;
+            let expected_last = find_last_displayed_beat_inner(
+                current_beat,
+                500.0,
+                speed,
+                |beat| beat_to_note_row(beat) >= row,
+                true,
+            )
+            .map(beat_to_note_row)
+            .unwrap();
+            let actual_last = find_last_row_from_threshold(current_beat, speed, thresh);
+            assert_eq!(
+                actual_last, expected_last,
+                "last mismatch beat={current_beat} row={row} speed={speed}"
+            );
+        }
     }
 }

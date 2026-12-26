@@ -2743,6 +2743,7 @@ mod tests {
                             Some(match &mesh.vertices {
                                 FlatMeshVertices::Shared(v) => v.as_ref(),
                                 FlatMeshVertices::Reusable(v) => v.as_slice(),
+                        FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                             })
                         }
                         _ => None,
@@ -2904,6 +2905,7 @@ mod tests {
                             let vertices = match &m.vertices {
                                 FlatMeshVertices::Shared(v) => v.as_ref(),
                                 FlatMeshVertices::Reusable(v) => v.as_slice(),
+                        FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                             };
                             for v in vertices {
                                 assert!(v.pos[1] >= bounds[0] && v.pos[1] <= bounds[1]);
@@ -3067,6 +3069,9 @@ mod tests {
                                     let vertices = match &mesh.vertices {
                                         FlatMeshVertices::Shared(vertices) => vertices.as_ref(),
                                         FlatMeshVertices::Reusable(vertices) => vertices.as_slice(),
+                                        FlatMeshVertices::Arena { .. } => {
+                                            unreachable!("unbound test draw")
+                                        }
                                     };
                                     let left = vertices
                                         .iter()
@@ -3094,6 +3099,9 @@ mod tests {
                                             FlatMeshVertices::Shared(vertices) => vertices.as_ref(),
                                             FlatMeshVertices::Reusable(vertices) => {
                                                 vertices.as_slice()
+                                            }
+                                            FlatMeshVertices::Arena { .. } => {
+                                                unreachable!("unbound test draw")
                                             }
                                         };
                                         let first = vertices[0];
@@ -3231,6 +3239,7 @@ mod tests {
                                 let vertices = match &mesh.vertices {
                                     FlatMeshVertices::Shared(v) => v.as_ref(),
                                     FlatMeshVertices::Reusable(v) => v.as_slice(),
+                        FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                 };
                                 assert!(vertices.iter().all(|v| v.pos[1] <= 0.0));
                             }
@@ -3278,6 +3287,7 @@ mod tests {
                     let vertices = match &mesh.vertices {
                         FlatMeshVertices::Shared(v) => v.as_ref(),
                         FlatMeshVertices::Reusable(v) => v.as_slice(),
+                        FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                     };
                     // Strip winding repeats left/right vertices in each six-vertex quad.
                     for quad in vertices.chunks_exact(6) {
@@ -4697,6 +4707,7 @@ mod tests {
                                 let vertices = match &mesh.vertices {
                                     FlatMeshVertices::Shared(vertices) => vertices.as_ref(),
                                     FlatMeshVertices::Reusable(vertices) => vertices.as_slice(),
+                                    FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                 };
                                 vertices
                                     .iter()

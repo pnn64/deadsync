@@ -170,6 +170,27 @@ pub(super) fn advance_step(
     index
 }
 
+/// Retreats a valid cursor over nearby steps that `visited` no longer accepts,
+/// falling back to binary search for longer backward jumps.
+#[inline(always)]
+pub(super) fn retreat_step(
+    steps: &[TimingStep],
+    from: usize,
+    visited: impl Fn(&TimingStep) -> bool,
+) -> usize {
+    if from.saturating_add(1) >= steps.len() {
+        return find_step(steps, visited);
+    }
+    let mut index = from;
+    for _ in 0..8 {
+        if index == 0 || visited(&steps[index]) {
+            return index;
+        }
+        index -= 1;
+    }
+    find_step(steps, visited)
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub(super) struct BpmPoint {

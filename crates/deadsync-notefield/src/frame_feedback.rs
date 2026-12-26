@@ -4382,6 +4382,7 @@ mod tests {
                         Some(match &mesh.vertices {
                             FlatMeshVertices::Shared(v) => v.as_ref(),
                             FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                         })
                     }
                     _ => None,
@@ -5281,6 +5282,7 @@ mod tests {
                                 let vertices = match &mesh.vertices {
                                     FlatMeshVertices::Shared(v) => v.as_ref(),
                                     FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                 };
                                 assert!(!vertices.is_empty());
                                 // Native cap rows keep the same beat and advance one unit
@@ -5402,6 +5404,7 @@ mod tests {
                                     let vertices = match &mesh.vertices {
                                         FlatMeshVertices::Shared(v) => v.as_ref(),
                                         FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                     };
                                     let min_x = vertices.iter().map(|v| v.pos[0]).fold(f32::INFINITY, f32::min);
                                     let max_x = vertices.iter().map(|v| v.pos[0]).fold(f32::NEG_INFINITY, f32::max);
@@ -5719,6 +5722,7 @@ mod tests {
                                 let v = match &mesh.vertices {
                                     FlatMeshVertices::Shared(v) => v.as_ref(),
                                     FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                 };
                                 for vertex in v {
                                     assert!(
@@ -6173,6 +6177,7 @@ mod tests {
                                             let vertices = match &mesh.vertices {
                                                 deadlib_present::actors::FlatMeshVertices::Shared(v) => v.as_ref(),
                                                 deadlib_present::actors::FlatMeshVertices::Reusable(v) => v.as_slice(),
+                                                deadlib_present::actors::FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                             };
                                             let geometry = mesh
                                                 .offset
@@ -6657,6 +6662,7 @@ mod tests {
                                         let vertices = match &mesh.vertices {
                                             FlatMeshVertices::Shared(v) => v.as_ref(),
                                             FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                         };
                                         for quad in vertices.chunks_exact(6) {
                                             for (left, right) in
@@ -6960,6 +6966,7 @@ mod tests {
                                 let vertices = match &mesh.vertices {
                                     FlatMeshVertices::Shared(v) => v.as_ref(),
                                     FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                 };
                                 for quad in vertices.chunks_exact(6) {
                                     for (left, right) in
@@ -7554,6 +7561,7 @@ mod tests {
                         let vertices = match &mesh.vertices {
                             FlatMeshVertices::Shared(v) => v.as_ref(),
                             FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                         };
                         for quad in vertices.chunks_exact(6) {
                             for (left, right) in [(&quad[0], &quad[1]), (&quad[5], &quad[4])] {
@@ -7812,6 +7820,7 @@ mod tests {
                                     let vertices = match &mesh.vertices {
                                         FlatMeshVertices::Shared(v) => v.as_ref(),
                                         FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                                     };
                                     for quad in vertices.chunks_exact(6) {
                                         for (left, right) in
@@ -8005,6 +8014,7 @@ mod tests {
                             let vertices = match &mesh.vertices {
                                 FlatMeshVertices::Shared(v) => v.as_ref(),
                                 FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                             };
                             for quad in vertices.chunks_exact(6) {
                                 for (left, right) in [(&quad[0], &quad[1]), (&quad[5], &quad[4])] {
@@ -8196,6 +8206,7 @@ mod tests {
                             let vertices = match &mesh.vertices {
                                 FlatMeshVertices::Shared(v) => v.as_ref(),
                                 FlatMeshVertices::Reusable(v) => v.as_slice(),
+                            FlatMeshVertices::Arena { .. } => unreachable!("unbound test draw"),
                             };
                             for quad in vertices.chunks_exact(6) {
                                 for (left, right) in [(&quad[0], &quad[1]), (&quad[5], &quad[4])] {

@@ -15,7 +15,7 @@ mod tables;
 
 use tables::{
     BpmPoint, RowSegment, TableFacts, TimingStep, TimingTables, advance_step, find_step,
-    marker_key, row_in_range, times_in_range,
+    marker_key, retreat_step, row_in_range, times_in_range,
 };
 
 // --- ITGMania Parity Constants and Helpers ---
@@ -1509,29 +1509,35 @@ impl TimingData {
             return self.get_time_for_beat_internal_ns(target_beat);
         }
         let target_row = beat_to_note_row(target_beat);
-        let restart = cache.global_offset_ns != self.global_offset_ns
-            || cache.beat_start_time_ns != self.beat_start_ns
-            || target_row < cache.last_row;
-        if restart {
-            cache.reset(self);
-        }
-        cache.last_row = target_row;
-
-        let origin_ns = cache.beat_start_time_ns;
+        let invalid = cache.global_offset_ns != self.global_offset_ns
+            || cache.beat_start_time_ns != self.beat_start_ns;
+        let backward = target_row < cache.last_row;
         let steps = self.resumable_steps();
         if steps.is_empty() {
+            if invalid || backward {
+                cache.reset(self);
+            }
+            cache.last_row = target_row;
             return self.walk_to_beat(&mut cache.start, target_beat, false);
         }
+        if invalid {
+            cache.reset(self);
+        }
+        let origin_ns = cache.beat_start_time_ns;
         if !row_in_range(target_row) || !times_in_range(origin_ns, origin_ns) {
+            cache.last_row = i32::MIN;
             return self.walk_to_beat(&mut cache.start.clone(), target_beat, false);
         }
         let last_key = marker_key(target_row);
         let passed = |step: &TimingStep| step.key <= last_key;
-        cache.step = if restart {
+        cache.step = if invalid || cache.last_row == i32::MIN {
             find_step(steps, passed)
+        } else if backward {
+            retreat_step(steps, cache.step, passed)
         } else {
             advance_step(steps, cache.step, passed)
         };
+        cache.last_row = target_row;
         time_at_row(&steps[cache.step], origin_ns, target_row)
     }
 
@@ -5300,6 +5306,112 @@ mod tests {
                 assert_eq!(original.get_time_for_beat_ns(beat),separate.get_time_for_beat_ns(beat));
                 assert_eq!(original.get_time_for_beat_exact(beat).to_bits(),separate.get_time_for_beat_exact(beat).to_bits());
             }
+        }
+    }
+
+    #[test]
+    fn beat_time_cache_matches_uncached_on_forward_backward_and_random_jumps() {
+        let segments = TimingSegments {
+            bpms: vec![
+                (0.0, 120.0),
+                (4.0, 180.0),
+                (8.0, 90.0),
+                (8.0, 150.0),
+                (12.0, 240.0),
+                (16.0, 135.0),
+                (24.0, 200.0),
+                (32.0, 60.0),
+                (48.0, 300.0),
+            ],
+            stops: vec![
+                StopSegment {
+                    beat: 4.0,
+                    duration: 0.25,
+                },
+                StopSegment {
+                    beat: 12.0,
+                    duration: 0.5,
+                },
+                StopSegment {
+                    beat: 24.0,
+                    duration: 0.125,
+                },
+            ],
+            delays: vec![
+                DelaySegment {
+                    beat: 8.0,
+                    duration: 0.3,
+                },
+                DelaySegment {
+                    beat: 12.0,
+                    duration: 0.2,
+                },
+                DelaySegment {
+                    beat: 32.0,
+                    duration: 0.4,
+                },
+            ],
+            warps: vec![
+                WarpSegment {
+                    beat: 16.0,
+                    length: 4.0,
+                },
+                WarpSegment {
+                    beat: 40.0,
+                    length: 2.0,
+                },
+            ],
+            ..TimingSegments::default()
+        };
+        let timing = TimingData::from_segments(0.123, -0.009, &segments, &[]);
+        let mut cache = BeatTimeCache::new(&timing);
+
+        // Sweep forward, then backward across every 1/4 beat (triggers advance_step & retreat_step).
+        for step in -16..=220 {
+            let beat = step as f32 * 0.25;
+            assert_eq!(
+                timing.get_time_for_beat_ns_cached(beat, &mut cache),
+                timing.get_time_for_beat_ns(beat),
+                "forward beat={beat}"
+            );
+        }
+        for step in (-16..=220).rev() {
+            let beat = step as f32 * 0.25;
+            assert_eq!(
+                timing.get_time_for_beat_ns_cached(beat, &mut cache),
+                timing.get_time_for_beat_ns(beat),
+                "backward beat={beat}"
+            );
+        }
+
+        // Pseudo-random zig-zags including edge values (out-of-range, non-finite, duplicate rows).
+        let mut state: u64 = 0x5EED_CAFE_1234_5678;
+        let special = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            -1e6,
+            1e6,
+            0.0,
+            8.0,
+            12.0,
+            16.0,
+            20.0,
+        ];
+        for i in 0..512u32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let beat = if i % 23 == 0 {
+                special[(i as usize / 23) % special.len()]
+            } else {
+                let raw = ((state >> 32) as i32).rem_euclid(260) - 20;
+                raw as f32 * 0.25
+            };
+            assert_eq!(
+                timing.get_time_for_beat_ns_cached(beat, &mut cache),
+                timing.get_time_for_beat_ns(beat),
+                "random iter={i} beat={beat}"
+            );
         }
     }
 }

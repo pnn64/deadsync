@@ -33,10 +33,11 @@ use crate::{
 use deadlib_math::Fma;
 use deadlib_math::Mat4 as Matrix4;
 use deadlib_present::actors::{
-    Actor, FlatDraw, FlatMeshVertices, SizeSpec, SpriteSource, TextAlign, TextAttributes,
-    TextContent,
+    Actor, ActorResourceArena, FlatDraw, FlatMeshVertices, SizeSpec, SpriteSource, TextAlign,
+    TextAttributes, TextContent,
 };
 use deadlib_present::anim::EffectState;
+use deadlib_present::texture::TextureContext;
 use deadlib_render_core::BlendMode;
 use deadsync_core::{input::MAX_COLS, note::NoteType};
 use deadsync_gameplay::{
@@ -98,6 +99,33 @@ impl NotefieldFieldScratch {
 
     pub fn hud_capture_scratch(&mut self) -> &mut CapturedActorScratch {
         &mut self.capture
+    }
+
+    /// Prewarm model geometries and static diffuse textures in `arena` before
+    /// growth is locked.
+    pub fn prewarm_actor_resources(&mut self, arena: &ActorResourceArena) {
+        self.model_cache.prewarm_actor_resources(arena);
+    }
+
+    /// Bind arena-backed model geometries and diffuse textures for the next
+    /// `compose` call so ordinary frames avoid per-arrow reference-count traffic.
+    pub fn bind_frame_actor_resources(
+        &mut self,
+        actor_resources: &ActorResourceArena,
+        textures: &dyn TextureContext,
+        allow_arena: bool,
+    ) {
+        self.model_cache
+            .bind_frame_resources(actor_resources, textures, allow_arena);
+    }
+
+    /// Release frame-bound model resources and fold texture hit stats back into
+    /// the arena.
+    pub fn finish_frame_actor_resources(&mut self, actor_resources: &ActorResourceArena) {
+        let arena_hits = self.model_cache.unbind_frame_resources();
+        if arena_hits != 0 {
+            actor_resources.add_texture_hits(arena_hits);
+        }
     }
 
     /// Sample the stage's feedback and render it with the same field and lane
@@ -284,11 +312,13 @@ where
     );
     // Keep the affine eye camera for sphere mapping; perspective flattening
     // and clip-depth compression must never change the material's normals.
-    for draw in flat_draws.iter_mut() {
-        if let FlatDraw::TexturedMesh(mesh) = draw
-            && let Some(environment) = &mut mesh.environment
-        {
-            environment.camera = camera_cache.eye_camera();
+    if model_cache.frame_has_environment() {
+        for draw in flat_draws.iter_mut() {
+            if let FlatDraw::TexturedMesh(mesh) = draw
+                && let Some(environment) = &mut mesh.environment
+            {
+                environment.camera = camera_cache.eye_camera();
+            }
         }
     }
     if request.capture_requests.note_field {
@@ -470,25 +500,22 @@ fn compose_field_contents<S, F>(
             &lane.transform,
         )
     };
-    let visible_row_range = if field_zoom > 0.0 {
-        // Native NoteField uses the searched rows without padding. A later
-        // note may re-enter the pixel window through reversed SCROLLS while
-        // remaining outside that row range; pixel clipping alone admits it.
-        travel.visible_row_range()
-    } else {
-        None
-    };
-    let cue_visible_row_range = measure_cue_range_search_enabled(
-        settings.measure_cues,
-        scroll_speed,
-        request.chart.displayed_beat_monotonic,
-    )
-    .then(|| {
-        crate::note_placement::expand_range(
-            travel.visible_row_range_with_extra(crate::style::MEASURE_LINE_OVERSCAN_Y),
-        )
-    })
-    .flatten();
+    let has_measure_cues = request.chart.scrolls.len() > 1
+        || request.chart.bpms.len() > 1
+        || !request.chart.delays.is_empty()
+        || !request.chart.stops.is_empty();
+    let cue_extra = (has_measure_cues
+        && measure_cue_range_search_enabled(
+            settings.measure_cues,
+            scroll_speed,
+            request.chart.displayed_beat_monotonic,
+        ))
+    .then_some(crate::style::MEASURE_LINE_OVERSCAN_Y);
+    // Native NoteField uses the searched rows without padding. A later
+    // note may re-enter the pixel window through reversed SCROLLS while
+    // remaining outside that row range; pixel clipping alone admits it.
+    let (visible_row_range, raw_cue_range) = travel.visible_row_ranges(field_zoom > 0.0, cue_extra);
+    let cue_visible_row_range = crate::note_placement::expand_range(raw_cue_range);
 
     compose_measure_lines(
         actors,
@@ -2272,6 +2299,9 @@ pub fn actor_from_flat_draw(draw: FlatDraw) -> Actor {
                 blend: mesh.blend,
                 z: mesh.z,
             },
+            FlatMeshVertices::Arena { .. } => {
+                unreachable!("captured flat draws disable arena mesh handles")
+            }
         },
         FlatDraw::PreparedU32(text) => prepared_text_actor(
             text.align,

@@ -238,14 +238,18 @@ impl<P: GameplayProfileData, S: NoteskinSlot + Clone, N: StageNoteskins<S>>
         }
         let notefield_scratch = Some(std::array::from_fn(|player| {
             let active = usize::from(player < gameplay.num_players());
-            RefCell::new(NotefieldFieldScratch::new(
+            let mut scratch = NotefieldFieldScratch::new(
                 active * gameplay.cols_per_player(),
                 [
                     active * NOTEFIELD_ACTOR_SCRATCH_CAPACITY,
                     active * NOTEFIELD_HUD_ACTOR_SCRATCH_CAPACITY,
                 ],
                 skins[player],
-            ))
+            );
+            if active != 0 {
+                scratch.prewarm_actor_resources(&actor_resources);
+            }
+            RefCell::new(scratch)
         }));
         Self {
             gameplay,

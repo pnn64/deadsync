@@ -208,7 +208,7 @@ pub fn prewarm_score_counter_layout(
     font_name: &'static str,
 ) {
     for glyph in SCORE_GLYPH_TEXT {
-        cache.prewarm_text(fonts, font_name, glyph, None);
+        cache.prewarm_text_aligned(fonts, font_name, glyph, None, TextAlign::Left);
     }
 }
 
