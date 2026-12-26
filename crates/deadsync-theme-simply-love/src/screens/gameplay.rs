@@ -10,7 +10,7 @@ use crate::screens::components::gameplay::score_counter::{
     score_leader_alphas,
 };
 use crate::screens::components::gameplay::{
-    FRAME_TEXT_BPM, FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_EDIT_MEASURE_BASE, FRAME_TEXT_LIFE_BASE,
+    FRAME_TEXT_BPM, FRAME_TEXT_COUNTDOWN_BASE, FRAME_TEXT_EDIT_MEASURE_BASE, FRAME_TEXT_GOLF_BASE, FRAME_TEXT_LIFE_BASE,
     FRAME_TEXT_VERTEX_BUFFERS, gameplay_stats, golf, notefield, step_stats_gifs,
 };
 use crate::screens::components::shared::density::{self, ScrollingDensityHist};
@@ -2665,6 +2665,23 @@ pub fn prewarm_text_layout(
     }
     prewarm_life_text_slots(cache, scratch, fonts, state.num_players());
     prewarm_bpm_text_slot(cache, scratch, fonts);
+    for player in 0..state.num_players() {
+        let profile = &state.profiles()[player];
+        if profile.show_golf_score && profile.golf_stroke_feedback {
+            let side = runtime_profile_side(state, player);
+            prewarm_prepared_inline_text_slot(
+                cache,
+                scratch,
+                fonts,
+                "miso",
+                InlineText::copy_from("+0123456789").unwrap(),
+                FRAME_TEXT_GOLF_BASE + u8::from(side == profile_data::PlayerSide::P2),
+                TextAlign::Left,
+                FRAME_TEXT_VERTEX_BUFFERS,
+            );
+            cache.prewarm_text_aligned(fonts, "miso", &tr("Golf", "Ace"), None, TextAlign::Left);
+        }
+    }
     deadsync_song_lua::playback::prewarm_text_layout(cache, fonts, &state.gameplay);
     for player in 0..state.num_players() {
         let chart = &state.charts()[player];
@@ -2688,24 +2705,13 @@ pub fn prewarm_text_layout(
         state.presentation().stage_intro_text.as_ref(),
         None,
     );
-    cache.prewarm_text(fonts, "miso", "Assist Tick", None);
-    cache.prewarm_text(fonts, "miso", "Hit Tick", None);
-    cache.prewarm_text(fonts, "miso", "AutoSync Song", None);
-    cache.prewarm_text(fonts, "miso", "AutoSync Machine", None);
-    cache.prewarm_text(
-        fonts,
-        "miso",
-        &tr("Gameplay", "ContinueHoldingStartGiveUp"),
-        None,
-    );
-    cache.prewarm_text(
-        fonts,
-        "miso",
-        &tr("Gameplay", "ContinueHoldingBackGiveUp"),
-        None,
-    );
+    for label in ["Assist Tick", "Hit Tick", "AutoSync Song", "AutoSync Machine"] {
+        cache.prewarm_text_aligned(fonts, "miso", label, None, TextAlign::Center);
+    }
+    for key in ["ContinueHoldingStartGiveUp", "ContinueHoldingBackGiveUp", "DontGoBack"] {
+        cache.prewarm_text_aligned(fonts, "miso", &tr("Gameplay", key), None, TextAlign::Left);
+    }
     cache.prewarm_text(fonts, "miso", &tr("Lobby", "DisconnectBasicPrompt"), None);
-    cache.prewarm_text(fonts, "miso", &tr("Gameplay", "DontGoBack"), None);
     if let Some(text) = state.presentation().replay_status_text.as_ref() {
         cache.prewarm_text(fonts, "miso", text.as_ref(), None);
     }

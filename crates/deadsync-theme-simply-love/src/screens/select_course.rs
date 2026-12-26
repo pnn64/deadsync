@@ -2074,6 +2074,15 @@ pub fn push_actors(
     asset_manager: &dyn AssetView,
     visual_policy: crate::views::SimplyLoveVisualPolicyView,
 ) {
+    push_actors_for_screen(actors, state, PanelScreen::current(asset_manager), visual_policy);
+}
+
+fn push_actors_for_screen(
+    actors: &mut Vec<Actor>,
+    state: &State,
+    screen: PanelScreen,
+    visual_policy: crate::views::SimplyLoveVisualPolicyView,
+) {
     actors.reserve(256);
     let meta = selected_course_meta(state);
     let view = CourseView {
@@ -2087,7 +2096,7 @@ pub fn push_actors(
         ),
     };
     let screen = CourseScreenInput {
-        screen: PanelScreen::current(asset_manager),
+        screen,
         visual_policy,
         context: state.context,
         labels: state.labels.revision,

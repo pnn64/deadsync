@@ -408,12 +408,41 @@ impl LightingFramePolicy {
     }
 }
 
-/// Larger fixed-capacity pack names stay out of the always-copied frame policy.
-/// They are copied only when the SMX panel-light path actually resolves packs.
-#[derive(Clone, Copy)]
-struct SmxGifDefaults {
-    pad: config::options::SmxPackName,
-    judge: config::options::SmxPackName,
+/// The session and both profile stores publish the same revision. Keep their
+/// lighting inputs together so a stable frame needs no profile locks or parsing.
+struct LightingProfiles {
+    generation: u64,
+    panels_enabled: bool,
+    session: profile_data::SessionSnapshot,
+    background: [config::options::SmxPackName; 2],
+    judgment: [config::options::SmxPackName; 2],
+}
+
+impl LightingProfiles {
+    fn resolve(
+        generation: u64,
+        panels_enabled: bool,
+        session: profile_data::SessionSnapshot,
+        config: &config::app_config::Config,
+    ) -> Self {
+        let (background, judgment) = if panels_enabled {
+            profile::smx_gif_packs(
+                config.smx_pad_gifs_pack,
+                config.smx_judge_gifs_pack,
+                config::options::SmxPackName::parse,
+            )
+        } else {
+            let none = [config::options::SmxPackName::default(); 2];
+            (none, none)
+        };
+        Self {
+            generation,
+            panels_enabled,
+            session,
+            background,
+            judgment,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -506,15 +535,6 @@ impl MusicWheelDisplayPolicy {
             song_bg_dimmed: config.visual_style.is_srpg()
                 || bar_color == config::theme::MachineBarColor::Transparent,
             section_bg_dimmed: bar_color == config::theme::MachineBarColor::Transparent,
-        }
-    }
-}
-
-impl SmxGifDefaults {
-    const fn from_config(config: &config::app_config::Config) -> Self {
-        Self {
-            pad: config.smx_pad_gifs_pack,
-            judge: config.smx_judge_gifs_pack,
         }
     }
 }
@@ -1847,7 +1867,7 @@ pub struct App {
     /// Compact frame representation rebuilt with `frame_config`, never derived
     /// again on an unchanged frame.
     frame_policy: FramePolicy,
-    smx_gif_defaults: SmxGifDefaults,
+    lighting_profiles: Option<LightingProfiles>,
     select_music_policy: select_music_views::SelectMusicFramePolicy,
     select_course_policy: SelectCourseFramePolicy,
     evaluation_policy: evaluation_views::EvaluationFramePolicy,
@@ -2977,7 +2997,7 @@ impl App {
     }
 
     #[inline(always)]
-    fn redraw_interval_state(&self, _window: &Window) -> FrameIntervalState {
+    fn redraw_interval_state(&self) -> FrameIntervalState {
         self.state
             .shell
             .frame_interval_state(self.state.screens.current_screen)
@@ -3497,7 +3517,19 @@ impl App {
         if let Some(context) = plan.screen_mode {
             self.lights.set_mode(lights::screen_light_mode(context));
         }
-        let session = profile::get_session_snapshot();
+        let generation = profile_data::runtime_profile_generation();
+        let profiles = match &self.lighting_profiles {
+            Some(profiles) if profiles.generation == generation
+                && profiles.panels_enabled == plan.smx_panels_enabled => profiles,
+            _ => self.lighting_profiles.insert(LightingProfiles::resolve(
+                generation,
+                plan.smx_panels_enabled,
+                profile::get_session_snapshot(),
+                &self.frame_config,
+            )),
+        };
+        let session = profiles.session;
+        let (bg_packs, judge_packs) = (profiles.background, profiles.judgment);
         self.lights.set_joined([
             session.side_joined(profile_data::PlayerSide::P1),
             session.side_joined(profile_data::PlayerSide::P2),
@@ -3510,20 +3542,6 @@ impl App {
             session.play_style,
             session.player_side,
         );
-        // Per-player pack overrides, resolved per pad slot so that in versus
-        // mode P1's pad uses P1's pack and P2's pad uses P2's pack. One profile
-        // lock, no clones; skipped entirely while the feature is off.
-        let (bg_packs, judge_packs) = if plan.smx_panels_enabled {
-            let defaults = self.smx_gif_defaults;
-            profile::smx_gif_packs(
-                defaults.pad,
-                defaults.judge,
-                config::options::SmxPackName::parse,
-            )
-        } else {
-            let none = [config::options::SmxPackName::default(); 2];
-            (none, none)
-        };
         self.sync_smx_pad_gifs(
             plan.smx_panels_enabled,
             policy.smx_input,
@@ -4663,18 +4681,21 @@ impl App {
     }
 
     #[inline(always)]
-    fn request_redraw_if_needed(&mut self, window: &Window, reason: &'static str) {
-        if !self.state.shell.redraw_pending() {
-            self.request_redraw(window, reason);
+    fn request_redraw_if_needed(&mut self, reason: &'static str) {
+        if !self.state.shell.redraw_pending()
+            && let Some(window) = self.window.as_deref()
+        {
+            self.state.shell.note_redraw_requested(Instant::now(), reason);
+            window.request_redraw();
         }
     }
 
     #[inline(always)]
-    fn chain_continuous_redraw(&mut self, window: &Window) {
-        if self.redraw_interval_state(window).interval.is_none()
+    fn chain_continuous_redraw(&mut self) {
+        if self.redraw_interval_state().interval.is_none()
             && !self.state.shell.should_skip_compose_and_draw()
         {
-            self.request_redraw_if_needed(window, "chain");
+            self.request_redraw_if_needed("chain");
         }
     }
 
@@ -4898,7 +4919,7 @@ impl App {
             self.frame_config = config;
             self.frame_config_generation = generation;
             self.frame_policy = FramePolicy::from_config(&config);
-            self.smx_gif_defaults = SmxGifDefaults::from_config(&config);
+            self.lighting_profiles = None;
             self.select_music_policy =
                 select_music_views::SelectMusicFramePolicy::from_config(&config);
             self.select_course_policy = SelectCourseFramePolicy::from_config(&config);
@@ -5573,7 +5594,7 @@ impl App {
         let frame_finished = Instant::now();
         let frame_seconds = frame_finished.duration_since(prev_frame_end).as_secs_f32();
         self.state.shell.last_frame_end_time = frame_finished;
-        self.chain_continuous_redraw(&window);
+        self.chain_continuous_redraw();
         let total_elapsed_end = frame_finished
             .duration_since(self.state.shell.start_time)
             .as_secs_f32();
@@ -5744,7 +5765,6 @@ impl App {
         let software_renderer_threads = config.software_renderer_threads;
         let gfx_debug_enabled = config.gfx_debug;
         let frame_policy = FramePolicy::from_config(&config);
-        let smx_gif_defaults = SmxGifDefaults::from_config(&config);
         let select_music_policy = select_music_views::SelectMusicFramePolicy::from_config(&config);
         let select_course_policy = SelectCourseFramePolicy::from_config(&config);
         let evaluation_policy = evaluation_views::EvaluationFramePolicy::from_config(&config);
@@ -5832,7 +5852,7 @@ impl App {
             frame_config: config,
             frame_config_generation: config_generation,
             frame_policy,
-            smx_gif_defaults,
+            lighting_profiles: None,
             select_music_policy,
             select_course_policy,
             evaluation_policy,
@@ -11199,10 +11219,8 @@ impl ApplicationHandler<UserEvent> for App {
             .shell
             .gameplay_input_trace
             .note_new_events_if_enabled();
-        if self.gameplay_preload_holds_frame()
-            && let Some(window) = self.window.clone()
-        {
-            self.request_redraw_if_needed(&window, "gameplay_preload_poll");
+        if self.gameplay_preload_holds_frame() {
+            self.request_redraw_if_needed("gameplay_preload_poll");
         }
     }
 
@@ -11436,25 +11454,26 @@ impl ApplicationHandler<UserEvent> for App {
         // Taken before the pump starts, so the handover never settles early.
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         self.keyboard_handover.pump_starting(host_time::now_nanos());
-        let Some(window) = self.window.clone() else {
+        if self.window.is_none() {
             return;
-        };
+        }
         self.state
             .shell
             .gameplay_input_trace
             .finish_batch_if_enabled(self.state.screens.current_screen);
-        match self.flush_due_input_events(event_loop, true) {
-            // Capped modes draw at the scheduler's deadline. Input is already
-            // dispatched with its original timestamp and must not add an early frame.
-            Ok(true) if self.redraw_interval_state(&window).interval.is_none() => {
-                self.request_redraw(&window, "input_debounce");
-            }
-            Ok(_) => {}
+        let flushed = match self.flush_due_input_events(event_loop, true) {
+            Ok(flushed) => flushed,
             Err(e) => {
                 error!("Failed to handle debounced input before wait: {e}");
                 event_loop.exit();
                 return;
             }
+        };
+        // Input dispatch can replace the window. Borrow the current one only
+        // after dispatch, avoiding an Arc round trip on every guard poll.
+        let interval_state = self.redraw_interval_state();
+        if flushed && interval_state.interval.is_none() {
+            self.request_redraw_if_needed("input_debounce");
         }
         if self.gameplay_preload_holds_frame() {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
@@ -11462,7 +11481,6 @@ impl ApplicationHandler<UserEvent> for App {
             ));
             return;
         }
-        let interval_state = self.redraw_interval_state(&window);
         let plan = self
             .state
             .shell
@@ -11470,7 +11488,7 @@ impl ApplicationHandler<UserEvent> for App {
             .plan_wait(Instant::now(), interval_state);
         self.log_frame_loop_mode(plan.mode);
         if let Some(reason) = plan.redraw_reason {
-            self.request_redraw_if_needed(&window, reason);
+            self.request_redraw_if_needed(reason);
         }
         match plan.control {
             FrameWaitControl::Poll => event_loop.set_control_flow(ControlFlow::Poll),

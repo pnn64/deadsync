@@ -937,12 +937,11 @@ unsafe extern "C" fn pump(ptr: usize, wake: i32, ns: i64) -> i32 {
             pending = (s.x.XPending)(s.d);
         }
         let mut e = Event { pad: [0; 24] };
-        while pending != 0 {
-            for _ in 0..pending {
-                (s.x.XNextEvent)(s.d, &mut e);
-                process(s, &mut e);
-            }
-            pending = (s.x.XPending)(s.d);
+        // Drain one snapshot. Continuous motion must not keep refilling the
+        // batch ahead of redraws. The next pump checks XPending before sleep.
+        for _ in 0..pending {
+            (s.x.XNextEvent)(s.d, &mut e);
+            process(s, &mut e);
         }
         ready
     }

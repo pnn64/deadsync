@@ -1971,6 +1971,12 @@ mod runtime_regression_tests {
         }
     }
 
+    fn scan_held_lanes(state: &mut State, time: SongTimeNs) -> [bool; MAX_COLS] {
+        let (mask, inputs) = state.held_lane_snapshot();
+        state.scan_held_lane_activity(time, mask, inputs);
+        inputs
+    }
+
     #[test]
     fn live_input_snapshots_leave_inactive_column_capacity_empty() {
         let mut state = regression_state();
@@ -1987,10 +1993,8 @@ mod runtime_regression_tests {
         assert_eq!(&inputs[..5], &[true, false, false, true, false]);
         assert!(inputs[5..].iter().all(|pressed| !pressed));
 
-        let previous_time = song_time_ns_from_seconds(1.0);
         let current_time = song_time_ns_from_seconds(1.5);
-
-        let scanned = state.scan_held_lane_activity(previous_time, current_time);
+        let scanned = scan_held_lanes(&mut state, current_time);
         assert_eq!(scanned, inputs);
         assert_eq!(state.control.input_state.prev_inputs, inputs);
     }
@@ -2007,10 +2011,7 @@ mod runtime_regression_tests {
             .pending_mine_hit_indices
             .clone();
 
-        let inputs = state.scan_held_lane_activity(
-            song_time_ns_from_seconds(1.0),
-            song_time_ns_from_seconds(1.1),
-        );
+        let inputs = scan_held_lanes(&mut state, song_time_ns_from_seconds(1.1));
 
         assert!(inputs.iter().all(|pressed| !pressed));
         assert_eq!(state.control.input_state.prev_inputs, inputs);
@@ -2059,7 +2060,7 @@ mod runtime_regression_tests {
                 &state.control.input_state.lane_pressed_since_ns,
                 time,
             );
-            state.scan_held_lane_activity(time, time);
+            scan_held_lanes(state, time);
             assert_eq!(state.hold_runtime.tap_miss_held_at_note, expected);
         };
         let left = input_lane_bit(0);
@@ -2101,13 +2102,13 @@ mod runtime_regression_tests {
         let press = first_time + 10_000_000;
         state.press_input_lane(0, press);
         state.control.input_state.physical_pressed_lane_mask = Some(input_lane_bit(0));
-        state.scan_held_lane_activity(first_time, press);
+        scan_held_lanes(&mut state, press);
         assert!(!state.hold_runtime.tap_miss_held_at_note[0]);
 
         assert!(state.apply_song_offset_delta(-0.02));
         let shifted_time = state.chart_runtime.note_time_cache_ns[0];
         assert!(shifted_time > press);
-        state.scan_held_lane_activity(press, shifted_time);
+        scan_held_lanes(&mut state, shifted_time);
         assert!(state.hold_runtime.tap_miss_held_at_note[0]);
     }
 

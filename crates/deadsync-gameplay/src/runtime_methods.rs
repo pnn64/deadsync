@@ -2453,9 +2453,7 @@ where
         // Native UpdateHoldNotes precedes CrossedRows for every preference
         // value. A crossed head keeps its freshly reset life for this frame.
         let previous_active_holds_us = phase_timings.active_holds_us;
-        let current_inputs = lane_inputs_from_mask(
-            self.pad_stick_pressed_lane_mask(), self.setup.num_cols.min(MAX_COLS),
-        );
+        let (pressed_lane_mask, current_inputs) = self.held_lane_snapshot();
         self.process_pump_hold_events(previous_music_time_ns, music_time_ns, &current_inputs);
         if !holds_before_autoplay {
             let started = trace_enabled.then(Instant::now);
@@ -2464,7 +2462,8 @@ where
                 phase_timings.active_holds_us = elapsed_us_since(started);
             }
         }
-        self.scan_held_lane_activity(previous_music_time_ns, music_time_ns);
+        // Holds and crossed rows use the same post-input lane snapshot.
+        self.scan_held_lane_activity(music_time_ns, pressed_lane_mask, current_inputs);
         if let Some(started) = held_mines_started {
             phase_timings.held_mines_us = elapsed_us_since(started)
                 .saturating_sub(phase_timings.active_holds_us.saturating_sub(previous_active_holds_us));
@@ -2558,21 +2557,24 @@ where
     }
 
     #[inline(always)]
+    fn held_lane_snapshot(&self) -> (LaneMask, [bool; MAX_COLS]) {
+        let columns = self.setup.num_cols.min(MAX_COLS);
+        let mask = self.pad_stick_pressed_lane_mask() & input_lane_mask(columns);
+        (mask, lane_inputs_from_mask(mask, columns))
+    }
+
+    #[inline(always)]
     fn scan_held_lane_activity(
         &mut self,
-        _previous_music_time_ns: SongTimeNs,
         music_time_ns: SongTimeNs,
-    ) -> [bool; MAX_COLS] {
-        let columns = self.setup.num_cols.min(MAX_COLS);
-        let pressed_lane_mask =
-            self.pad_stick_pressed_lane_mask() & input_lane_mask(columns);
-        let current_inputs = lane_inputs_from_mask(pressed_lane_mask, columns);
+        pressed_lane_mask: LaneMask,
+        current_inputs: [bool; MAX_COLS],
+    ) {
         self.cross_pad_stick_rows(music_time_ns);
         if pressed_lane_mask != 0 {
             self.track_held_misses_with_mask(&current_inputs, pressed_lane_mask, music_time_ns);
         }
         self.set_previous_lane_inputs(current_inputs);
-        current_inputs
     }
 
     #[inline(always)]

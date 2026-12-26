@@ -4590,6 +4590,9 @@ pub struct TextLayoutCache {
     #[allow(clippy::vec_box)]
     layouts: Vec<Box<CachedTextLayout>>,
     owned_buckets: Vec<OwnedLayoutBucket>,
+    // Each bucket includes an ASCII table. Avoid walking all those tables
+    // on every change of font, spacing or wrap width.
+    bucket_indices: HashMap<TextLayoutKey, usize, TextLayoutHasher>,
     last_owned_bucket: usize,
     shared_aliases: SharedAliasMap,
     entry_count: usize,
@@ -4642,6 +4645,7 @@ impl TextLayoutCache {
         Self {
             layouts: Vec::new(),
             owned_buckets: Vec::new(),
+            bucket_indices: HashMap::default(),
             last_owned_bucket: 0,
             shared_aliases: HashMap::default(),
             entry_count: 0,
@@ -4690,6 +4694,8 @@ impl TextLayoutCache {
             .saturating_sub(self.entry_count)
             .saturating_add(self.max_aliases.saturating_sub(self.alias_count));
         self.layouts.reserve(additional_layouts);
+        self.bucket_indices
+            .reserve(self.max_entries.saturating_sub(self.entry_count));
         self.shared_aliases
             .reserve(self.max_aliases.saturating_sub(self.alias_count));
     }
@@ -4697,6 +4703,7 @@ impl TextLayoutCache {
     pub fn clear(&mut self) {
         self.layouts.clear();
         self.owned_buckets.clear();
+        self.bucket_indices.clear();
         self.last_owned_bucket = 0;
         self.shared_aliases.clear();
         self.entry_count = 0;
@@ -4744,7 +4751,7 @@ impl TextLayoutCache {
 
     #[cfg(test)]
     fn owned_layout(&self, key: TextLayoutKey, text: &str) -> Option<&CachedTextLayout> {
-        let bucket = self.owned_buckets.iter().find(|bucket| bucket.key == key)?;
+        let bucket = &self.owned_buckets[*self.bucket_indices.get(&key)?];
         let layout_index = bucket.get(text.as_bytes())?;
         Some(self.layouts.get(layout_index)?.as_ref())
     }
@@ -4781,17 +4788,11 @@ impl TextLayoutCache {
             return None;
         }
         let layout_index = self.layouts.len();
-        let bucket_index = if let Some(idx) = self
-            .owned_buckets
-            .iter()
-            .position(|bucket| bucket.key == key)
-        {
-            idx
-        } else {
+        let bucket_index = *self.bucket_indices.entry(key).or_insert_with(|| {
             let idx = self.owned_buckets.len();
             self.owned_buckets.push(OwnedLayoutBucket::new(key));
             idx
-        };
+        });
         self.last_owned_bucket = bucket_index;
         let bucket = &mut self.owned_buckets[bucket_index];
         let bytes = text.as_bytes();
@@ -5185,10 +5186,7 @@ impl TextLayoutCache {
         {
             self.last_owned_bucket
         } else {
-            let idx = self
-                .owned_buckets
-                .iter()
-                .position(|bucket| bucket.key == key)?;
+            let idx = *self.bucket_indices.get(&key)?;
             self.last_owned_bucket = idx;
             idx
         };
@@ -16001,6 +15999,37 @@ mod tests {
         }
         cache.clear();
         assert!(cache.dynamic_slots.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn alternating_layout_keys_reuse_their_own_ascii_and_multibyte_entries() {
+        let fonts = font::FontMap::from_iter([("test", test_font())]);
+        let font = &fonts["test"];
+        let mut cache = TextLayoutCache::new(128);
+        for pass in 0..2 {
+            cache.clear();
+            cache.begin_frame_stats(true);
+            for width in 1..=64 {
+                for text in ["A", "AB"] {
+                    cache.prewarm_text(&fonts, "test", text, Some(width + pass));
+                }
+            }
+            assert_eq!(cache.frame_stats().misses, 128);
+            for width in (1..=64).rev() {
+                let key = TextLayoutKey {
+                    font_key: font_chain_key(font, &fonts),
+                    line_spacing: font.line_spacing,
+                    wrap_width_pixels: width + pass,
+                };
+                for text in ["A", "AB"] {
+                    let before = cache.owned_layout(key, text).unwrap() as *const _;
+                    let after = cache.get_or_build_owned(key, font, &fonts, text) as *const _;
+                    assert_eq!(before, after);
+                }
+            }
+            assert_eq!(cache.frame_stats().owned_hits, 128);
+            assert_eq!(cache.bucket_indices.len(), 64);
+        }
     }
 
     #[test]

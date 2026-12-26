@@ -294,10 +294,12 @@ fn readiness_and_cycle_helpers_preserve_empty_rating_and_reroll_fallbacks() {
 }
 
 /// The actors of one frame, with kept panels opened up, and the number of them.
-fn flat_actors(state: &State, assets: &AssetManager<()>) -> (Vec<Actor>, usize) {
+fn flat_actors(state: &State, screen: PanelScreen) -> (Vec<Actor>, usize) {
+    let mut actors = Vec::new();
+    push_actors_for_screen(&mut actors, state, screen, Default::default());
     let mut flat = Vec::new();
     let mut kept = 0;
-    for actor in get_actors(state, assets) {
+    for actor in actors {
         if let Actor::RetainedFrame { frame, .. } = &actor {
             kept += 1;
             flat.extend(frame.children().iter().cloned());
@@ -310,8 +312,9 @@ fn flat_actors(state: &State, assets: &AssetManager<()>) -> (Vec<Actor>, usize) 
 
 #[test]
 fn panels_are_kept_and_follow_the_selection() {
-    // Another manager would be another set of textures, and build the panels anew.
-    let assets = AssetManager::new();
+    // Parallel tests can publish texture metadata between any two draws.
+    // Hold the external revisions fixed while varying only the course inputs.
+    let screen = PanelScreen::current(&AssetManager::<()>::new());
     let mut state = selected_state(true);
     let changes: [fn(&mut State); 6] = [
         |_| {},
@@ -338,14 +341,19 @@ fn panels_are_kept_and_follow_the_selection() {
     let mut last = String::new();
     for (index, change) in changes.into_iter().enumerate() {
         change(&mut state);
-        let (built, _) = flat_actors(&state, &assets);
+        let (built, _) = flat_actors(&state, screen);
         let built = format!("{built:?}");
         assert_ne!(built, last, "change {index} is not drawn");
         for _ in 0..2 {
-            let (again, kept) = flat_actors(&state, &assets);
+            let (again, kept) = flat_actors(&state, screen);
             assert_eq!(kept, 5, "change {index}");
             assert_eq!(format!("{again:?}"), built, "change {index}");
         }
         last = built;
     }
+
+    // A replacement texture store must invalidate all five kept panels.
+    let replacement = PanelScreen::current(&AssetManager::<()>::new());
+    assert_eq!(flat_actors(&state, replacement).1, 0);
+    assert_eq!(flat_actors(&state, replacement).1, 5);
 }
