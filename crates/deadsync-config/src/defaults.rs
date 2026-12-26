@@ -21,6 +21,7 @@ pub const DEFAULT_CENTER_IMAGE_TRANSLATE_Y: i32 = 0;
 pub const DEFAULT_CENTER_IMAGE_ADD_WIDTH: i32 = 0;
 pub const DEFAULT_CENTER_IMAGE_ADD_HEIGHT: i32 = 0;
 pub const DEFAULT_HIGH_DPI: bool = false;
+pub const DEFAULT_MSAA_SAMPLES: u8 = 1;
 pub const DEFAULT_HIDE_MOUSE_CURSOR: bool = true;
 pub const DEFAULT_GFX_DEBUG: bool = false;
 pub const DEFAULT_ALLOW_SHUTDOWN_HOST: bool = false;

@@ -30,11 +30,12 @@ struct VertexIn {
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
+    // Multisampled edges must not extrapolate UVs past the quad (atlas bleed).
+    @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
     @location(1) tint: vec4<f32>,
     @location(2) edge_fade: vec4<f32>,
     @location(3) texture_mask: f32,
-    @location(4) quad_uv: vec2<f32>,
+    @location(4) @interpolate(perspective, centroid) quad_uv: vec2<f32>,
 };
 
 @vertex

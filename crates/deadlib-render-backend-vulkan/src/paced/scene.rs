@@ -226,11 +226,12 @@ impl Scene {
     pub(super) fn new(
         ctx: Arc<Context>,
         pass: vk::RenderPass,
+        samples: vk::SampleCountFlags,
         queue: &mut QueueSync,
         slot_count: usize,
         textures: &[TextureUpload<'_>],
     ) -> Result<Self> {
-        let pipelines = Pipelines::new(Arc::clone(&ctx), pass)?;
+        let pipelines = Pipelines::new(Arc::clone(&ctx), pass, samples)?;
         let textures = Textures::new(Arc::clone(&ctx), pipelines.texture_layout, queue, textures)?;
         let quad = Buffer::initialized(
             Arc::clone(&ctx),
@@ -285,8 +286,12 @@ impl Scene {
     pub(super) fn set_projection(&mut self, projection: Mat4) {
         self.projection = projection;
     }
-    pub(super) fn rebuild_main(&mut self, pass: vk::RenderPass) -> Result<()> {
-        self.pipelines = Pipelines::new(Arc::clone(&self.ctx), pass)?;
+    pub(super) fn rebuild_main(
+        &mut self,
+        pass: vk::RenderPass,
+        samples: vk::SampleCountFlags,
+    ) -> Result<()> {
+        self.pipelines = Pipelines::new(Arc::clone(&self.ctx), pass, samples)?;
         Ok(())
     }
     pub(super) fn create_asset(

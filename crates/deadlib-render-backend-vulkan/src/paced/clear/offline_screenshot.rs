@@ -1,6 +1,6 @@
 use super::Image;
 use super::{
-    AppLookup, Context, Lookup, NativeClear, Readback, Result, Stats, TextureLookup, TextureUpdate,
+    AppLookup, ClearResources, Context, Lookup, NativeClear, Readback, Result, Stats, TextureLookup, TextureUpdate,
 };
 use crate::vk;
 use deadlib_image::RgbaImage;
@@ -24,10 +24,9 @@ pub(super) struct ScreenshotTarget {
 impl ScreenshotTarget {
     pub(super) fn new(
         ctx: Arc<Context>,
-        pass: vk::RenderPass,
+        resources: &ClearResources,
         extent: vk::Extent2D,
         format: vk::Format,
-        depth: Option<vk::ImageView>,
     ) -> Result<Self> {
         if !matches!(
             format,
@@ -65,12 +64,12 @@ impl ScreenshotTarget {
             command: vk::CommandBuffer::null(),
             last_submission: 0,
         };
-        let views = [target.color.view, depth.unwrap_or(vk::ImageView::null())];
+        let views = resources.attachments(target.color.view);
         target.framebuffer = unsafe {
             target.ctx.device().create_framebuffer(
                 &vk::FramebufferCreateInfo::default()
-                    .render_pass(pass)
-                    .attachments(&views[..1 + usize::from(depth.is_some())])
+                    .render_pass(resources.pass)
+                    .attachments(&views[..resources.live_attachments()])
                     .width(extent.width)
                     .height(extent.height)
                     .layers(1),
@@ -235,20 +234,18 @@ impl CaptureState {
     fn ensure_targets(
         &mut self,
         ctx: Arc<Context>,
-        pass: vk::RenderPass,
+        resources: &ClearResources,
         extent: vk::Extent2D,
         format: vk::Format,
-        depth: Option<vk::ImageView>,
     ) -> Result<()> {
         if self.targets.is_none() {
             let mut targets = Vec::with_capacity(CAPTURE_QUEUE_DEPTH);
             for _ in 0..CAPTURE_QUEUE_DEPTH {
                 targets.push(ScreenshotTarget::new(
                     Arc::clone(&ctx),
-                    pass,
+                    resources,
                     extent,
                     format,
-                    depth,
                 )?);
             }
             self.targets = Some(targets);
@@ -358,10 +355,9 @@ impl NativeClear {
             .ok_or("Vulkan resources unavailable")?;
         self.offline_screenshots.ensure_targets(
             Arc::clone(&resources.ctx),
-            resources.pass,
+            resources,
             extent,
             format,
-            resources.depth.as_ref().map(|image| image.view),
         )?;
         while self
             .offline_screenshots

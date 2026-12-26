@@ -296,6 +296,7 @@ const fn apply_system_opts(loaded: SystemOptions, cfg: &mut Config) {
     cfg.banner_cache = loaded.banner_cache;
     cfg.cdtitle_cache = loaded.cdtitle_cache;
     cfg.high_dpi = loaded.high_dpi;
+    cfg.msaa_samples = loaded.msaa_samples;
     cfg.hide_mouse_cursor = loaded.hide_mouse_cursor;
     cfg.allow_shutdown_host = loaded.allow_shutdown_host;
     cfg.show_local_ip = loaded.show_local_ip;

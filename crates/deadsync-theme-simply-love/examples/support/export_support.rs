@@ -871,6 +871,7 @@ pub fn create_backend(window: Arc<deadlib_window::window::Window>) -> Result<Bac
             present_mode_policy: PresentModePolicy::Immediate,
             gfx_debug_enabled: false,
             high_dpi_enabled: true,
+            msaa_samples: 1,
             vulkan_instance_names: Default::default(),
         },
     )?)

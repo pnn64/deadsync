@@ -11,7 +11,7 @@ struct VertexIn {
 
 struct VertexOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) color: vec4<f32>,
+    @location(0) @interpolate(perspective, centroid) color: vec4<f32>,
 };
 
 @vertex
