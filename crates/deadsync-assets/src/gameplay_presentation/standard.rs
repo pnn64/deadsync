@@ -457,7 +457,7 @@ impl<L> GameplayFramePresenter for StandardFrame<'_, L> {
     ) -> FieldPresentation<'_> {
         let plan = &self.screen.fields[player].plan;
         FieldPresentation {
-            hud_style: plan.hud_style,
+            hud_style: &plan.hud_style,
             hud_options: plan.options,
             center_one_player: self.screen.center_single,
             countdown_font: plan.small_combo_font,

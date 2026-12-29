@@ -86,7 +86,7 @@ pub(crate) struct JudgmentFeedbackRequest<'a> {
     pub current_beat: f32,
     pub arrow_effect_time: f32,
     pub mini: f32,
-    pub visual: VisualEffects,
+    pub visual: &'a VisualEffects,
     pub noteskin_column_xs: Option<&'a [i32]>,
     pub prepared_geometry: Option<HoldIndicatorGeometry<'a>>,
     pub num_cols: usize,
@@ -268,7 +268,7 @@ fn append_hold_indicators(draws: &mut Vec<FlatDraw>, request: &JudgmentFeedbackR
                 1.0,
             );
             compute_active_note_geometry(
-                &request.visual,
+                request.visual,
                 &fallback_offsets[..num_cols],
                 &mut fallback_invert[..num_cols],
                 &mut fallback_tornado[..num_cols],
@@ -591,6 +591,9 @@ mod tests {
         }
     }
 
+    static DEFAULT_VISUAL: std::sync::LazyLock<VisualEffects> =
+        std::sync::LazyLock::new(VisualEffects::default);
+
     fn empty_request<'a>(
         held_misses: &'a [Option<HeldMissRenderInfo>],
         hold_judgments: &'a [Option<HoldJudgmentRenderInfo>],
@@ -614,7 +617,7 @@ mod tests {
             current_beat: 4.0,
             arrow_effect_time: 10.0,
             mini: 0.0,
-            visual: VisualEffects::default(),
+            visual: &DEFAULT_VISUAL,
             noteskin_column_xs: Some(&[-96, -32, 32, 96]),
             prepared_geometry: None,
             num_cols: 4,
@@ -921,11 +924,15 @@ mod tests {
         ];
         for xs in columns {
             for flip in [-0.5, 0.0, 0.25, 0.5, 1.0] {
+                let visual = VisualEffects {
+                    flip,
+                    ..VisualEffects::default()
+                };
                 let mut request = empty_request(&misses, &holds);
                 request.noteskin_column_xs = Some(xs);
                 request.num_cols = xs.len();
                 request.column_reverse_percent = &reverse;
-                request.visual.flip = flip;
+                request.visual = &visual;
                 request.field_zoom = 1.5;
                 let hold_sprite = IndicatorSprite {
                     source: source("hold-judgment"),
@@ -1036,11 +1043,15 @@ mod tests {
 
     #[test]
     fn mini_hold_indicator_x_matches_native_player_scaling() {
+        let visual = VisualEffects {
+            drunk: 1.0,
+            flip: 0.5,
+            tiny: 1.0,
+            ..VisualEffects::default()
+        };
         let mut request = empty_request(&[], &[]);
         request.arrow_effect_time = 0.0;
-        request.visual.drunk = 1.0;
-        request.visual.flip = 0.5;
-        request.visual.tiny = 1.0;
+        request.visual = &visual;
         let columns = [-96.0, -32.0, 32.0, 96.0];
         // Native GetXPos at col 0, time/travel zero: 100% Drunk adds 32,
         // 50% Flip cancels the -96 lane offset, then 100% Tiny halves X.
@@ -1081,6 +1092,16 @@ mod tests {
             for num_cols in [0, 1, 4, 5, 8, MAX_COLS] {
                 for amount in [0.0, 0.35, -0.75] {
                     for elapsed in [2.0, 2.05, 2.2, 2.49, 3.0] {
+                        let mut visual = VisualEffects {
+                            tornado: amount,
+                            invert: -amount,
+                            flip: amount,
+                            drunk: -amount,
+                            beat: amount,
+                            tiny: 0.7,
+                            ..VisualEffects::default()
+                        };
+                        visual.move_x_cols[0] = -0.2;
                         let mut request = empty_request(&misses, &holds);
                         request.noteskin_column_xs = columns;
                         request.num_cols = num_cols;
@@ -1091,13 +1112,7 @@ mod tests {
                         request.spacing_multiplier = 1.17;
                         request.field_zoom = 0.73;
                         request.current_beat = 4.05;
-                        request.visual.tornado = amount;
-                        request.visual.invert = -amount;
-                        request.visual.flip = amount;
-                        request.visual.drunk = -amount;
-                        request.visual.beat = amount;
-                        request.visual.tiny = 0.7;
-                        request.visual.move_x_cols[0] = -0.2;
+                        request.visual = &visual;
                         let mut expected = Vec::new();
                         append_hold_indicators(&mut expected, &request);
 
@@ -1106,7 +1121,7 @@ mod tests {
                         let mut tornado = [TornadoBounds::default(); MAX_COLS];
                         fill_lane_col_offsets(&mut offsets, columns, num_cols, 1.17, 1.0);
                         compute_active_note_geometry(
-                            &request.visual,
+                            request.visual,
                             &offsets[..num_cols],
                             &mut invert[..num_cols],
                             &mut tornado[..num_cols],
@@ -1152,16 +1167,20 @@ mod tests {
 
     #[test]
     fn hold_indicator_routes_beat_factor_before_arrow_time() {
+        let visual = VisualEffects {
+            beat: 1.0,
+            drunk: 1.0,
+            bumpy_x: 0.75,
+            bumpy_x_offset: 0.5,
+            bumpy_x_period: 0.25,
+            tan_bumpy_x: -0.125,
+            tan_bumpy_x_offset: 0.25,
+            tan_bumpy_x_period: 1.0,
+            ..VisualEffects::default()
+        };
         let mut request = empty_request(&[], &[]);
         request.arrow_effect_time = 0.37;
-        request.visual.beat = 1.0;
-        request.visual.drunk = 1.0;
-        request.visual.bumpy_x = 0.75;
-        request.visual.bumpy_x_offset = 0.5;
-        request.visual.bumpy_x_period = 0.25;
-        request.visual.tan_bumpy_x = -0.125;
-        request.visual.tan_bumpy_x_offset = 0.25;
-        request.visual.tan_bumpy_x_period = 1.0;
+        request.visual = &visual;
         let col_offsets = [-96.0, -32.0, 32.0, 96.0];
         let invert = [0.0; 4];
         let tornado = [TornadoBounds::default(); 4];

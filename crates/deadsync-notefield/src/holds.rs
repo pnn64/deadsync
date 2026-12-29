@@ -781,7 +781,7 @@ fn body_segment_v(
     anchor_to_top: bool,
 ) -> (f32, f32) {
     let v_range = v_bottom - v_top;
-    let base_floor = phase.floor();
+    let base_floor = crate::hud::fast_floor_f32(phase);
     let mut v0 = v_range.fma((phase - base_floor).clamp(0.0, 1.0), v_top);
     let mut v1 = v_range.fma((next_phase - base_floor).clamp(0.0, 1.0), v_top);
     let portion = (segment_size / segment_height).clamp(0.0, 1.0);
@@ -1975,12 +1975,23 @@ pub(crate) fn hold_body_segment_budget(visible_span: f32, segment_height: f32) -
     let estimated = if visible_span <= f32::EPSILON || segment_height <= f32::EPSILON {
         1
     } else {
-        (visible_span / segment_height).ceil() as usize
+        let ratio = visible_span / segment_height;
+        if ratio < 8_388_608.0 {
+            crate::hud::fast_ceil_to_i32(ratio) as usize
+        } else {
+            ceil_usize_cold(ratio)
+        }
     };
     let max_segments = estimated
         .saturating_add(2)
         .clamp(2048, HOLD_BODY_SEGMENT_SAFETY_MAX);
     (max_segments, estimated <= HOLD_BODY_LEGACY_SEGMENT_LIMIT)
+}
+
+#[cold]
+#[inline(never)]
+fn ceil_usize_cold(ratio: f32) -> usize {
+    ratio.ceil() as usize
 }
 
 // NoteDisplay's spline hold basis uses RageVec3Cross and RageAARotate.

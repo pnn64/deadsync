@@ -62,11 +62,13 @@ pub struct NotefieldFieldFrameView<'a> {
 
 /// Reusable notefield drawing state for one player, retained for the stage.
 pub struct NotefieldFieldScratch {
-    layout: crate::compose::NotefieldLayoutCache,
+    layout: Option<Box<crate::compose::NotefieldLayoutCache>>,
     model_cache: ModelMeshCache,
     hold_mesh: HoldMeshScratch,
     capture: CapturedActorScratch,
     hold_emitters: [HoldEmitterState; MAX_COLS],
+    lane_effects: Lanes<PreparedLaneEffects>,
+    appearance_caches: Lanes<crate::NoteAppearanceCache>,
 }
 
 impl NotefieldFieldScratch {
@@ -76,7 +78,7 @@ impl NotefieldFieldScratch {
         skins: [Option<&NoteskinRuntime<S>>; 4],
     ) -> Self {
         Self {
-            layout: Default::default(),
+            layout: Some(Box::default()),
             model_cache: if columns == 0 || skins.iter().all(Option::is_none) {
                 ModelMeshCache::default()
             } else {
@@ -85,16 +87,68 @@ impl NotefieldFieldScratch {
             hold_mesh: HoldMeshScratch::with_columns(columns),
             capture: CapturedActorScratch::with_capacities(field_capacity, hud_capacity),
             hold_emitters: [HoldEmitterState::default(); MAX_COLS],
+            lane_effects: Lanes::empty(),
+            appearance_caches: Lanes::empty(),
         }
     }
 
     /// Prepare the field into the caller's slot, reusing this stage's layout.
     pub fn prepare<'a, 'p, S>(
-        &mut self,
+        &'a mut self,
         prepared: &'p mut Option<PreparedNotefield<'a, S>>,
         request: &'a NotefieldComposeRequest<'a, S>,
     ) -> Option<&'p PreparedNotefield<'a, S>> {
-        crate::compose::prepare_notefield_cached(prepared, request, Some(&mut self.layout))
+        crate::compose::prepare_notefield_cached(prepared, request, self.layout.as_deref_mut())
+    }
+
+    /// Prepare `request` borrowing cached lane tables from `self` and keeping
+    /// cold spline storage off the hot path's stack, then invoke `f` with the
+    /// prepared field and reusable compose scratch.
+    #[inline]
+    pub fn with_prepared<S, R>(
+        &mut self,
+        request: &NotefieldComposeRequest<'_, S>,
+        f: impl FnOnce(&mut Self, &PreparedNotefield<'_, S>) -> R,
+    ) -> Option<R> {
+        if request.song_lua.column_offsets.is_empty() && request.song_lua.column_splines.is_empty()
+        {
+            let mut layout = self.layout.take().unwrap_or_default();
+            let mut prepared = None;
+            let result = crate::compose::prepare_notefield_with_cache(
+                &mut prepared,
+                request,
+                Some(layout.as_mut()),
+                None,
+            )
+            .map(|prepared| f(self, prepared));
+            drop(prepared);
+            self.layout = Some(layout);
+            result
+        } else {
+            self.with_prepared_splines(request, f)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_prepared_splines<S, R>(
+        &mut self,
+        request: &NotefieldComposeRequest<'_, S>,
+        f: impl FnOnce(&mut Self, &PreparedNotefield<'_, S>) -> R,
+    ) -> Option<R> {
+        let mut spline_storage = [crate::compose::PreparedColumnSplines::default(); MAX_COLS];
+        let mut layout = self.layout.take().unwrap_or_default();
+        let mut prepared = None;
+        let result = crate::compose::prepare_notefield_with_cache(
+            &mut prepared,
+            request,
+            Some(layout.as_mut()),
+            Some(&mut spline_storage),
+        )
+        .map(|prepared| f(self, prepared));
+        drop(prepared);
+        self.layout = Some(layout);
+        result
     }
 
     pub fn hud_capture_scratch(&mut self) -> &mut CapturedActorScratch {
@@ -159,13 +213,15 @@ impl NotefieldFieldScratch {
             ),
             completed_rows: game.completed_row_visibility(request.geometry.player_idx),
         };
-        compose_notefield_field(
+        compose_notefield_field_with_lanes(
             actors,
             flat_draws,
             cue_hud_draws,
             &mut self.model_cache,
             &mut self.hold_mesh,
             &mut self.capture,
+            &mut self.lane_effects,
+            &mut self.appearance_caches,
             camera_cache,
             request,
             prepared,
@@ -231,15 +287,16 @@ pub(crate) fn prepare_lane_effects<S>(
     notes: &PreparedNotefieldNotes<'_, S>,
 ) {
     let visual = &request.visual.visual;
+    let columns = notes.columns();
     let mut params = gameplay_visual_effect_base(visual);
     lanes.fill(prepared.frame_plan.num_cols, |col| {
         select_effect_lane(&mut params, visual, col);
-        params.col_x = notes.unzoomed_col_offsets[col];
-        params.tornado_z_bounds = notes.tornado_z_bounds[col];
+        params.col_x = columns.unzoomed_col_offsets[col];
+        params.tornado_z_bounds = columns.tornado_z_bounds[col];
         let transform = lane_note_transform_with_geometry(
             prepared.current_beat,
             &params,
-            notes.lane_transform_geometry[col],
+            columns.lane_transform_geometry[col],
         );
         PreparedLaneEffects::new(
             &params,
@@ -259,6 +316,45 @@ pub fn compose_notefield_field<S, F>(
     model_cache: &mut ModelMeshCache,
     hold_mesh_scratch: &mut HoldMeshScratch,
     capture_scratch: &mut CapturedActorScratch,
+    camera_cache: &mut NotefieldCameraCache,
+    request: &NotefieldComposeRequest<'_, S>,
+    prepared: &PreparedNotefield<'_, S>,
+    frame: &NotefieldFieldFrameView<'_>,
+    sprite_source: &F,
+) -> NotefieldFieldResult
+where
+    S: NoteskinSlot,
+    F: Fn(&S) -> SpriteSource,
+{
+    let mut lane_effects = Lanes::empty();
+    let mut appearance_caches = Lanes::empty();
+    compose_notefield_field_with_lanes(
+        actors,
+        flat_draws,
+        cue_hud_draws,
+        model_cache,
+        hold_mesh_scratch,
+        capture_scratch,
+        &mut lane_effects,
+        &mut appearance_caches,
+        camera_cache,
+        request,
+        prepared,
+        frame,
+        sprite_source,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_notefield_field_with_lanes<S, F>(
+    actors: &mut Vec<Actor>,
+    flat_draws: &mut Vec<FlatDraw>,
+    cue_hud_draws: &mut Vec<FlatDraw>,
+    model_cache: &mut ModelMeshCache,
+    hold_mesh_scratch: &mut HoldMeshScratch,
+    capture_scratch: &mut CapturedActorScratch,
+    lane_effects: &mut Lanes<PreparedLaneEffects>,
+    appearance_caches: &mut Lanes<crate::NoteAppearanceCache>,
     camera_cache: &mut NotefieldCameraCache,
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
@@ -304,6 +400,8 @@ where
         cue_hud_draws,
         model_cache,
         hold_mesh_scratch,
+        lane_effects,
+        appearance_caches,
         request,
         prepared,
         notes,
@@ -383,6 +481,8 @@ fn compose_field_contents<S, F>(
     cue_hud_draws: &mut Vec<FlatDraw>,
     model_cache: &mut ModelMeshCache,
     hold_mesh_scratch: &mut HoldMeshScratch,
+    lane_effects: &mut Lanes<PreparedLaneEffects>,
+    appearance_caches: &mut Lanes<crate::NoteAppearanceCache>,
     request: &NotefieldComposeRequest<'_, S>,
     prepared: &PreparedNotefield<'_, S>,
     note_inputs: &PreparedNotefieldNotes<'_, S>,
@@ -416,9 +516,8 @@ fn compose_field_contents<S, F>(
     let column_dirs = &field.column_dirs;
     let column_receptor_ys = &field.column_receptor_ys;
     let mini = prepared.mini;
-    // Frame-local lane caches: fixed stack capacity, built before note/hold
-    // composition on this thread. No allocation, lookup misses, or eviction.
-    let mut appearance_caches = Lanes::empty();
+    // Frame-local lane caches stored in player scratch to avoid blowing out
+    // the caller's stack with 5.5 KB of uninitialized lane buffers.
     appearance_caches.fill(num_cols, |col| {
         note_appearance_cache(
             prepared.arrow_effect_time_s,
@@ -427,6 +526,7 @@ fn compose_field_contents<S, F>(
         )
     });
     let ns = note_inputs.base;
+    let columns = note_inputs.columns();
     let layer_plan = model_cache.note_layer_plan(ns);
     let target_arrow_px = note_inputs.target_arrow_px;
     let column_x_offsets = &prepared.column_x_offsets;
@@ -449,14 +549,13 @@ fn compose_field_contents<S, F>(
     };
     let prefer_sprite_note_path = false;
     let beat_push = note_inputs.beat_factor;
-    let col_offsets = &note_inputs.col_offsets;
-    let invert_distances = &note_inputs.invert_distances;
-    let tornado_bounds = &note_inputs.tornado_bounds;
+    let col_offsets = &columns.col_offsets;
+    let invert_distances = &columns.invert_distances;
+    let tornado_bounds = &columns.tornado_bounds;
     let travel = &note_inputs.travel;
-    let mut lane_effects = Lanes::empty();
-    prepare_lane_effects(&mut lane_effects, request, prepared, note_inputs);
+    prepare_lane_effects(lane_effects, request, prepared, note_inputs);
     let note_x_params = &note_inputs.note_x_params;
-    let static_note_x_offsets = note_inputs
+    let static_note_x_offsets = columns
         .static_note_x_offsets
         .map(|offsets| offsets.map(|offset| offset * field_zoom));
     let (note_start, note_end) = request.chart.note_range;
@@ -472,13 +571,13 @@ fn compose_field_contents<S, F>(
                     field_zoom,
                     beat_push,
                     travel.arrow_effect_time_s(),
-                    &note_inputs.unzoomed_col_offsets[..num_cols],
+                    &columns.unzoomed_col_offsets[..num_cols],
                     &invert_distances[..num_cols],
                     &tornado_bounds[..num_cols],
-                    &note_inputs.tornado_lane_caches[..num_cols],
-                    &note_inputs.move_x_offsets[..num_cols],
+                    &columns.tornado_lane_caches[..num_cols],
+                    &columns.move_x_offsets[..num_cols],
                     note_x_params,
-                    note_inputs.tiny_spacing_scale,
+                    columns.tiny_spacing_scale,
                 )
             }
     };
@@ -525,7 +624,7 @@ fn compose_field_contents<S, F>(
             mode: prepared.frame_plan.measure_line_mode,
             show_cues: settings.measure_cues,
             hud_style: style,
-            column_xs: &note_inputs.measure_column_xs,
+            column_xs: &columns.measure_column_xs,
             column_dirs,
             column_receptor_ys,
             lane_offset: lane_effects[0].offset_y,
@@ -1274,7 +1373,7 @@ fn compose_visible_notes<S, F>(
         custom_mine_plan.as_deref()
     };
     let note_display_time = elapsed * notes.note_display_time_scale;
-    let mine_fill_phase = current_beat.rem_euclid(1.0);
+    let mine_fill_phase = crate::hud::fast_rem_euclid_1(current_beat);
     let skin_uses_row_flags = ns.note_display_metrics.draw_hold_head_for_taps_on_same_row
         || ns.note_display_metrics.draw_roll_head_for_taps_on_same_row;
     let prefer_sprite_note_path = false;
@@ -1347,6 +1446,7 @@ fn compose_visible_notes<S, F>(
             }
         };
         let appearance_cache = &appearance_caches[local_col];
+        let columns = notes.columns();
         let sample_pose = |note_beat: f32, adjusted_travel| {
             let y_offset = adjusted_travel * fade_travel_scale;
             let (note_alpha, glow_alpha) = appearance_note_alpha_glow_cached(
@@ -1375,13 +1475,13 @@ fn compose_visible_notes<S, F>(
                             field_zoom,
                             notes.beat_factor,
                             travel.arrow_effect_time_s(),
-                            &notes.unzoomed_col_offsets[..num_cols],
-                            &notes.invert_distances[..num_cols],
-                            &notes.tornado_bounds[..num_cols],
-                            &notes.tornado_lane_caches[..num_cols],
-                            &notes.move_x_offsets[..num_cols],
+                            &columns.unzoomed_col_offsets[..num_cols],
+                            &columns.invert_distances[..num_cols],
+                            &columns.tornado_bounds[..num_cols],
+                            &columns.tornado_lane_caches[..num_cols],
+                            &columns.move_x_offsets[..num_cols],
                             &notes.note_x_params,
-                            notes.tiny_spacing_scale,
+                            columns.tiny_spacing_scale,
                         )
                     }
             });
@@ -1390,7 +1490,7 @@ fn compose_visible_notes<S, F>(
                 + spline_offset[1]
                 + attenuate_offset(
                     adjusted_travel,
-                    notes.col_offsets[local_col],
+                    columns.col_offsets[local_col],
                     visual.attenuate_y,
                 )
                 + beat_wave_offset(

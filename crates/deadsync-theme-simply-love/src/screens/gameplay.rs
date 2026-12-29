@@ -1027,7 +1027,7 @@ impl GameplayFramePresenter for GameplayPresenter<'_> {
     ) -> FieldPresentation<'_> {
         let plan = self.presentation.notefield_plan(player);
         FieldPresentation {
-            hud_style: plan.hud_style,
+            hud_style: &plan.hud_style,
             hud_options: plan.options,
             center_one_player: self.presentation.runtime_view.policy.center_single_notefield,
             timing_labels: &self.presentation.practice_timing_labels[player],

@@ -68,15 +68,28 @@ pub struct FramePresentationContext<'a, View, Policy> {
 }
 
 /// Appearance and text resources used when drawing one player's field and HUD.
-#[derive(Default)]
 pub struct FieldPresentation<'a> {
-    pub hud_style: NotefieldHudStyle,
+    pub hud_style: &'a NotefieldHudStyle,
     pub hud_options: NotefieldOptions,
     pub center_one_player: bool,
     pub timing_labels: &'a [TimingSegmentLabel],
     pub edit_measure_text_slot_base: u8,
     pub countdown_font: &'static str,
     pub countdown_text_slot: u8,
+}
+
+impl Default for FieldPresentation<'_> {
+    fn default() -> Self {
+        Self {
+            hud_style: &NotefieldHudStyle::DEFAULT,
+            hud_options: NotefieldOptions::default(),
+            center_one_player: false,
+            timing_labels: &[],
+            edit_measure_text_slot_base: 0,
+            countdown_font: "",
+            countdown_text_slot: 0,
+        }
+    }
 }
 
 pub struct FieldHudBuffers<'a> {
@@ -201,61 +214,61 @@ where
                 music_time_s: frame.music_time_s,
             };
             let mut scratch = stage.notefield_scratch(player);
-            let mut prepared = None;
-            let Some(prepared) = scratch.prepare(&mut prepared, &request) else {
-                return BuiltNotefield::empty(request.geometry.screen_center_x);
-            };
             let sprite_source = |slot: &P::Slot| {
                 stage
                     .noteskin_assets
                     .actor_texture_source(slot, actor_resources, textures)
             };
-            hud.reserve(prepared.frame_plan.hud_actor_reserve);
-            // Actor captures materialize standalone `Actor::TexturedMesh` trees that
-            // must remain self-contained outside the arena.
-            scratch.bind_frame_actor_resources(
-                actor_resources,
-                textures,
-                !request.capture_requests.note_field && !request.capture_requests.player,
-            );
-            let field_result = scratch.compose(
-                &stage.gameplay,
-                field,
-                field_flat,
-                hud_flat,
-                &mut cameras[player],
-                &request,
-                prepared,
-                style.countdown_font,
-                style.countdown_text_slot,
-                &sprite_source,
-            );
-            scratch.finish_frame_actor_resources(actor_resources);
-            let hud_result = presenter.draw_field_hud(
-                context,
-                &stage.gameplay,
-                frame,
-                &request,
-                prepared,
-                FieldHudBuffers {
-                    actors: hud,
-                    draws: hud_flat,
-                    capture: scratch.hud_capture_scratch(),
-                    resources: actor_resources,
-                },
-            );
-            BuiltNotefield {
-                layout_center_x: prepared.field.layout_center_x,
-                field_camera: field_result.camera,
-                field_camera_generation: field_result.camera_generation,
-                field_actors: field_result.captured_actors,
-                field_draw_range: field_result.draw_range,
-                judgment_actors: hud_result.judgment_actors,
-                judgment_draw_range: hud_result.judgment_draw_range,
-                combo_actors: hud_result.combo_actors,
-                combo_draw_range: hud_result.combo_draw_range,
-                hud_parts: hud_result.parts,
-            }
+            scratch
+                .with_prepared(&request, |scratch, prepared| {
+                    hud.reserve(prepared.frame_plan.hud_actor_reserve);
+                    // Actor captures materialize standalone `Actor::TexturedMesh` trees that
+                    // must remain self-contained outside the arena.
+                    scratch.bind_frame_actor_resources(
+                        actor_resources,
+                        textures,
+                        !request.capture_requests.note_field && !request.capture_requests.player,
+                    );
+                    let field_result = scratch.compose(
+                        &stage.gameplay,
+                        field,
+                        field_flat,
+                        hud_flat,
+                        &mut cameras[player],
+                        &request,
+                        prepared,
+                        style.countdown_font,
+                        style.countdown_text_slot,
+                        &sprite_source,
+                    );
+                    scratch.finish_frame_actor_resources(actor_resources);
+                    let hud_result = presenter.draw_field_hud(
+                        context,
+                        &stage.gameplay,
+                        frame,
+                        &request,
+                        prepared,
+                        FieldHudBuffers {
+                            actors: hud,
+                            draws: hud_flat,
+                            capture: scratch.hud_capture_scratch(),
+                            resources: actor_resources,
+                        },
+                    );
+                    BuiltNotefield {
+                        layout_center_x: prepared.field.layout_center_x,
+                        field_camera: field_result.camera,
+                        field_camera_generation: field_result.camera_generation,
+                        field_actors: field_result.captured_actors,
+                        field_draw_range: field_result.draw_range,
+                        judgment_actors: hud_result.judgment_actors,
+                        judgment_draw_range: hud_result.judgment_draw_range,
+                        combo_actors: hud_result.combo_actors,
+                        combo_draw_range: hud_result.combo_draw_range,
+                        hud_parts: hud_result.parts,
+                    }
+                })
+                .unwrap_or_else(|| BuiltNotefield::empty(request.geometry.screen_center_x))
         },
     )
 }

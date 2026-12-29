@@ -13967,7 +13967,7 @@ fn field_metrics_are_shared() {
     assert!(!theme.contains("fn song_lua_note_model_draw"));
 
     assert!(contract.contains("pub struct NotefieldHudStyle"));
-    assert!(compose.contains("pub hud_style: NotefieldHudStyle"));
+    assert!(compose.contains("pub hud_style: &'a NotefieldHudStyle"));
     for former_input_owner in [
         "NotefieldVisualState {",
         "NotefieldGeometry {",

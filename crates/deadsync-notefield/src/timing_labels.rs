@@ -33,7 +33,7 @@ pub(crate) fn compose_timing_labels<S>(
     let Some(notes) = prepared.notes.as_ref() else {
         return;
     };
-    let cols = &notes.col_offsets[..prepared.frame_plan.num_cols];
+    let cols = &notes.columns().col_offsets[..prepared.frame_plan.num_cols];
     let min_x = cols.iter().copied().fold(f32::INFINITY, f32::min);
     let max_x = cols.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let field_zoom = prepared.field_zoom;
