@@ -227,6 +227,47 @@ macro_rules! fma_leaf {
     };
 }
 
+/// Pass-internal leaf whose FMA dispatch has already been hoisted once at pass
+/// entry, avoiding per-actor feature checks and SSE/AVX transitions while
+/// preserving out-of-line stack frame isolation.
+macro_rules! fma_pass_leaf {
+    (
+        $(#[$meta:meta])*
+        fn $name:ident = $core:ident $(<$t:ident>)? ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?
+    ) => {
+        $(#[$meta])*
+        #[inline(always)]
+        #[allow(
+            unsafe_code,
+            clippy::too_many_arguments,
+            reason = "FMA dispatch is hoisted once per composition pass"
+        )]
+        fn $name <$($t: TextureContext + ?Sized,)? const FMA: bool> ($($arg: $ty),*) $(-> $ret)? {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            if FMA {
+                #[inline(never)]
+                #[target_feature(enable = "fma")]
+                #[allow(
+                    unsafe_code,
+                    clippy::too_many_arguments,
+                    reason = "caller entered the pass after runtime FMA detection"
+                )]
+                unsafe fn fused $(<$t: TextureContext + ?Sized>)? ($($arg: $ty),*) $(-> $ret)? {
+                    $core($($arg),*)
+                }
+                // SAFETY: `FMA` is true only inside the FMA pass after runtime detection.
+                return unsafe { fused($($arg),*) };
+            }
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
+            fn portable $(<$t: TextureContext + ?Sized>)? ($($arg: $ty),*) $(-> $ret)? {
+                $core($($arg),*)
+            }
+            portable($($arg),*)
+        }
+    };
+}
+
 /// `value as f32`, with nothing left over in the rest of the register.
 ///
 /// The AVX conversion keeps the other lanes of an old register. The compiler
@@ -1539,8 +1580,99 @@ where
     render
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    unsafe_code,
+    clippy::too_many_arguments,
+    reason = "runtime FMA detection hoisted once per composition pass"
+)]
 fn build_single_pass_cached_with_scratch_and_texture_context_impl<'a, T, I>(
+    actor_segments: I,
+    clear_color: [f32; 4],
+    m: &Metrics,
+    fonts: &font::FontMap,
+    total_elapsed: f32,
+    text_cache: &mut TextLayoutCache,
+    scratch: &mut ComposeScratch,
+    texture_ctx: &T,
+    actor_resources: Option<&actors::ActorResourceArena>,
+    apply_centering: bool,
+) -> RenderFrame
+where
+    T: TextureContext + ?Sized,
+    I: Clone + Iterator<Item = ActorSegment<'a>>,
+{
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        #[target_feature(enable = "fma")]
+        #[allow(
+            unsafe_code,
+            clippy::too_many_arguments,
+            reason = "entered only after runtime FMA detection"
+        )]
+        unsafe fn build_single_pass_fma<'a, T, I>(
+            actor_segments: I,
+            clear_color: [f32; 4],
+            m: &Metrics,
+            fonts: &font::FontMap,
+            total_elapsed: f32,
+            text_cache: &mut TextLayoutCache,
+            scratch: &mut ComposeScratch,
+            texture_ctx: &T,
+            actor_resources: Option<&actors::ActorResourceArena>,
+            apply_centering: bool,
+        ) -> RenderFrame
+        where
+            T: TextureContext + ?Sized,
+            I: Clone + Iterator<Item = ActorSegment<'a>>,
+        {
+            build_single_pass_core::<true, T, I>(
+                actor_segments,
+                clear_color,
+                m,
+                fonts,
+                total_elapsed,
+                text_cache,
+                scratch,
+                texture_ctx,
+                actor_resources,
+                apply_centering,
+            )
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: runtime detection checks CPU and OS support for FMA (which implies AVX).
+            return unsafe {
+                build_single_pass_fma(
+                    actor_segments,
+                    clear_color,
+                    m,
+                    fonts,
+                    total_elapsed,
+                    text_cache,
+                    scratch,
+                    texture_ctx,
+                    actor_resources,
+                    apply_centering,
+                )
+            };
+        }
+    }
+    build_single_pass_core::<false, T, I>(
+        actor_segments,
+        clear_color,
+        m,
+        fonts,
+        total_elapsed,
+        text_cache,
+        scratch,
+        texture_ctx,
+        actor_resources,
+        apply_centering,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn build_single_pass_core<'a, const FMA: bool, T, I>(
     actor_segments: I,
     clear_color: [f32; 4],
     m: &Metrics,
@@ -1656,7 +1788,7 @@ where
             }
             _ => None,
         };
-        build_actor_sequence_with_state(
+        build_actor_sequence_pass::<T, FMA>(
             &mut pass,
             actors,
             segment_camera.as_ref(),
@@ -1694,7 +1826,7 @@ where
             !has_flat_draws || sequence.camera_stack.is_empty(),
             "flat draws cannot begin inside an actor camera scope"
         );
-        build_flat_draws(&mut pass, &segment, root_rect, &mut sequence);
+        build_flat_draws_pass::<T, FMA>(&mut pass, &segment, root_rect, &mut sequence);
         sequence.base_camera = base_camera;
     }
 
@@ -1712,7 +1844,7 @@ where
         let sort_started = scratch.collect_frame_stats.then(Instant::now);
         let used_prepared = scratch.draw_layer_order.apply(&mut builder.items);
         if !used_prepared {
-            sort_composed_draw_items(&mut builder.items, scratch);
+            sort_composed_draw_items_vec(&mut builder.items, scratch);
         }
         if let Some(started) = sort_started {
             scratch.frame_stats.sort_us = elapsed_us_since(started);
@@ -1743,37 +1875,22 @@ where
     scratch.geometry_index.clear();
     // Reordering can fragment sprite runs. Count the gather plan while
     // finalizing so the hot path never rescans the completed operation list.
-    let gather_plan = if needs_draw_order {
-        finish_frame(
-            true,
-            &mut builder,
-            actor_meshes.as_deref(),
-            &mut scratch.recycled_geometries,
-            &mut scratch.recycled_text_mesh_vertices,
-            &mut mesh_vertices,
-            &mut tmesh_instances,
-            &mut tmesh_geometries,
-            &mut ops,
-            &mut scratch.geometry_index,
-        )
-    } else {
-        finish_frame(
-            false,
-            &mut builder,
-            actor_meshes.as_deref(),
-            &mut scratch.recycled_geometries,
-            &mut scratch.recycled_text_mesh_vertices,
-            &mut mesh_vertices,
-            &mut tmesh_instances,
-            &mut tmesh_geometries,
-            &mut ops,
-            &mut scratch.geometry_index,
-        )
-    };
+    let gather_plan = finish_frame_core::<FMA>(
+        needs_draw_order,
+        &mut builder,
+        actor_meshes.as_deref(),
+        &mut scratch.recycled_geometries,
+        &mut scratch.recycled_text_mesh_vertices,
+        &mut mesh_vertices,
+        &mut tmesh_instances,
+        &mut tmesh_geometries,
+        &mut ops,
+        &mut scratch.geometry_index,
+    );
     if needs_draw_order {
         let gather = if sprite_gather_is_profitable(gather_plan) {
             let mut sorted_sprite_instances = std::mem::take(&mut scratch.sorted_sprite_instances);
-            gather_finalized_sprites(
+            gather_finalized_sprites_core(
                 &mut ops,
                 &mut sprite_instances,
                 &mut sorted_sprite_instances,
@@ -2324,6 +2441,7 @@ struct SpriteGatherStats {
     runs_after: u32,
 }
 
+#[cfg(test)]
 fma_leaf! {
     fn gather_finalized_sprites = gather_finalized_sprites_core(
         ops: &mut Vec<renderer::DrawOp>,
@@ -2695,6 +2813,7 @@ fn push_tmesh_geometry_from_builder(
 }
 
 #[inline(always)]
+#[cfg(test)]
 #[allow(
     unsafe_code,
     clippy::too_many_arguments,
@@ -2820,6 +2939,9 @@ fn finish_frame_core<const USE_AVX: bool>(
 ) -> SpriteGatherStats {
     if ops.capacity() < builder.items.len() {
         ops.reserve(builder.items.len());
+    }
+    if tmesh_instances.capacity() < builder.textured_meshes.len() {
+        tmesh_instances.reserve(builder.textured_meshes.len());
     }
     recycled_geometries.retained_reusable_mask = [0; 4];
     let mut sprite_stats = SpriteGatherStats::default();
@@ -3267,25 +3389,41 @@ struct DrawLayerOrder {
 }
 
 impl DrawLayerOrder {
+    #[allow(
+        unsafe_code,
+        reason = "copies disjoint initialized DrawItem runs into reserved spare capacity"
+    )]
     fn apply(&mut self, items: &mut Vec<DrawItem>) -> bool {
         if !(32..=MAX_PREPARED_LAYER_ITEMS).contains(&items.len()) {
             return false;
         }
         let mut layers = [0i16; MAX_PREPARED_LAYER_RUNS];
         let mut ends = [0usize; MAX_PREPARED_LAYER_RUNS + 1];
-        let mut count = 0;
-        for run in
-            items.chunk_by(|previous, next| previous.z == next.z && previous.order <= next.order)
-        {
-            let z = run[0].z;
+        let mut count = 0usize;
+        let mut run_z = items[0].z;
+        let mut prev_order = items[0].order;
+        for (index, item) in items.iter().enumerate().skip(1) {
+            if item.z == run_z && prev_order <= item.order {
+                prev_order = item.order;
+                continue;
+            }
             // Consecutive runs of the same layer signal an order inversion.
-            if count == layers.len() || (count != 0 && layers[count - 1] == z) {
+            if count == layers.len() || (count != 0 && layers[count - 1] == run_z) {
                 return false;
             }
-            layers[count] = z;
-            ends[count + 1] = ends[count] + run.len();
+            layers[count] = run_z;
+            ends[count + 1] = index;
             count += 1;
+            run_z = item.z;
+            prev_order = item.order;
         }
+        if count == layers.len() || (count != 0 && layers[count - 1] == run_z) {
+            return false;
+        }
+        layers[count] = run_z;
+        ends[count + 1] = items.len();
+        count += 1;
+
         if self.source_layers != layers[..count] {
             self.source_layers.clear();
             self.source_layers.extend_from_slice(&layers[..count]);
@@ -3296,20 +3434,43 @@ impl DrawLayerOrder {
             return false;
         }
 
+        const MAX_SWAP_CAPACITY: usize = MAX_PREPARED_LAYER_ITEMS * 4;
+        let desired_capacity = if items.capacity() <= MAX_SWAP_CAPACITY {
+            items.capacity()
+        } else {
+            items.len()
+        };
         self.ordered_items.clear();
-        self.ordered_items.reserve(items.len());
+        if self.ordered_items.capacity() < desired_capacity {
+            self.ordered_items.reserve(desired_capacity);
+        }
+        let spare = self.ordered_items.spare_capacity_mut();
+        let mut written = 0usize;
+        let mut prev_key = (i16::MIN, 0u32);
+        let mut has_prev = false;
         for &run in &self.ordered_runs {
             let slice = &items[ends[run]..ends[run + 1]];
             // Separate runs of one layer can still interleave their order
             // values, for example when an actor appends a shadow.
-            if self
-                .ordered_items
-                .last()
-                .is_some_and(|previous| previous.sort_key() > slice[0].sort_key())
-            {
+            if has_prev && prev_key > slice[0].sort_key() {
                 return false;
             }
-            self.ordered_items.extend_from_slice(slice);
+            // SAFETY: `spare` holds at least `items.len()` elements, the run
+            // slices form a disjoint partition of `items`, and `DrawItem: Copy`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    spare.as_mut_ptr().add(written).cast::<DrawItem>(),
+                    slice.len(),
+                );
+            }
+            written += slice.len();
+            prev_key = slice[slice.len() - 1].sort_key();
+            has_prev = true;
+        }
+        // SAFETY: `written == items.len()` elements were initialized above.
+        unsafe {
+            self.ordered_items.set_len(written);
         }
         // Preserve emitter headroom if a scene prewarmed a larger buffer.
         if self.ordered_items.capacity() < items.capacity() {
@@ -3323,36 +3484,41 @@ impl DrawLayerOrder {
 }
 
 // Discover, count, and validate the usual small layer set in one pass.
-fn sort_composed_draw_items(objects: &mut [DrawItem], scratch: &mut ComposeScratch) {
-    if objects.len() < 2 {
-        return;
-    }
+fn collect_composed_sparse_counts(objects: &[DrawItem], scratch: &mut ComposeScratch) -> SparseSortPlan {
     begin_sparse_z_collection(scratch);
     scratch.z_counts.clear();
     scratch.z_perm.clear();
+    let mut last_encoded_z = usize::MAX;
+    let mut last_bucket = 0usize;
     for object in objects.iter() {
         let encoded_z = (i32::from(object.z) - i32::from(i16::MIN)) as usize;
-        let bucket = scratch.sparse_z_bucket_by_key[encoded_z];
-        if bucket == MISSING_Z_BUCKET {
-            if scratch.sparse_z_keys.len() == MAX_SPARSE_Z_BUCKETS {
-                sort_draw_items(objects, scratch);
-                return;
-            }
-            let bucket = scratch.sparse_z_keys.len();
-            scratch.sparse_z_bucket_by_key[encoded_z] = bucket as u8;
-            scratch.sparse_z_keys.push(encoded_z);
-            scratch.z_counts.push(1);
-            scratch.z_perm.push(object.order as usize);
+        let bucket = if encoded_z == last_encoded_z {
+            last_bucket
         } else {
-            let bucket = bucket as usize;
-            if scratch.z_perm[bucket] > object.order as usize {
-                // An inversion within a layer already rules out bucket sorting.
-                objects.sort_unstable_by_key(|object| (object.z, object.order));
-                return;
+            let bucket = scratch.sparse_z_bucket_by_key[encoded_z];
+            if bucket == MISSING_Z_BUCKET {
+                if scratch.sparse_z_keys.len() == MAX_SPARSE_Z_BUCKETS {
+                    return SparseSortPlan::TooManyBuckets;
+                }
+                let bucket = scratch.sparse_z_keys.len();
+                scratch.sparse_z_bucket_by_key[encoded_z] = bucket as u8;
+                scratch.sparse_z_keys.push(encoded_z);
+                scratch.z_counts.push(1);
+                scratch.z_perm.push(object.order as usize);
+                last_encoded_z = encoded_z;
+                last_bucket = bucket;
+                continue;
             }
-            scratch.z_perm[bucket] = object.order as usize;
-            scratch.z_counts[bucket] += 1;
+            last_encoded_z = encoded_z;
+            last_bucket = bucket as usize;
+            last_bucket
+        };
+        if scratch.z_perm[bucket] > object.order as usize {
+            // An inversion within a layer already rules out bucket sorting.
+            return SparseSortPlan::OrderInverted;
         }
+        scratch.z_perm[bucket] = object.order as usize;
+        scratch.z_counts[bucket] += 1;
     }
 
     scratch.sparse_z_keys.sort_unstable();
@@ -3362,7 +3528,40 @@ fn sort_composed_draw_items(objects: &mut [DrawItem], scratch: &mut ComposeScrat
         scratch.sparse_z_bucket_by_key[encoded_z] = sorted_bucket as u8;
     }
     std::mem::swap(&mut scratch.z_counts, &mut scratch.z_perm);
-    sort_draw_items_from_sparse_counts(objects, scratch);
+    SparseSortPlan::Bucketed
+}
+
+enum SparseSortPlan {
+    Bucketed,
+    TooManyBuckets,
+    OrderInverted,
+}
+
+#[cfg(test)]
+fn sort_composed_draw_items(objects: &mut [DrawItem], scratch: &mut ComposeScratch) {
+    if objects.len() < 2 {
+        return;
+    }
+    match collect_composed_sparse_counts(objects, scratch) {
+        SparseSortPlan::Bucketed => sort_draw_items_from_sparse_counts(objects, scratch),
+        SparseSortPlan::TooManyBuckets => sort_draw_items(objects, scratch),
+        SparseSortPlan::OrderInverted => {
+            objects.sort_unstable_by_key(|object| (object.z, object.order));
+        }
+    }
+}
+
+fn sort_composed_draw_items_vec(objects: &mut Vec<DrawItem>, scratch: &mut ComposeScratch) {
+    if objects.len() < 2 {
+        return;
+    }
+    match collect_composed_sparse_counts(objects, scratch) {
+        SparseSortPlan::Bucketed => sort_draw_items_vec_from_sparse_counts(objects, scratch),
+        SparseSortPlan::TooManyBuckets => sort_draw_items(objects, scratch),
+        SparseSortPlan::OrderInverted => {
+            objects.sort_unstable_by_key(|object| (object.z, object.order));
+        }
+    }
 }
 
 fn sort_draw_items(objects: &mut [DrawItem], scratch: &mut ComposeScratch) {
@@ -3515,31 +3714,68 @@ fn sort_draw_items_in_sparse_buckets(objects: &mut [DrawItem], scratch: &mut Com
     sort_draw_items_from_sparse_counts(objects, scratch);
 }
 
-fn sort_draw_items_from_sparse_counts(objects: &mut [DrawItem], scratch: &mut ComposeScratch) {
+#[allow(
+    unsafe_code,
+    reason = "single-pass counting-sort scatter writes every slot once before set_len"
+)]
+fn scatter_draw_items_from_sparse_counts(objects: &[DrawItem], scratch: &mut ComposeScratch) {
     let mut next = 0usize;
     for count in &mut scratch.z_counts {
         let bucket_len = *count;
         *count = next;
         next += bucket_len;
     }
+    debug_assert_eq!(next, objects.len());
 
-    scratch.z_perm.clear();
-    scratch.z_perm.extend(objects.iter().map(|object| {
+    let out = &mut scratch.draw_layer_order.ordered_items;
+    out.clear();
+    out.reserve(objects.len());
+    let spare = out.spare_capacity_mut();
+    let mut last_encoded_z = usize::MAX;
+    let mut last_bucket = 0usize;
+    for &object in objects {
         let encoded_z = (i32::from(object.z) - i32::from(i16::MIN)) as usize;
-        let bucket = scratch.sparse_z_bucket_by_key[encoded_z] as usize;
-        let new_index = scratch.z_counts[bucket];
-        scratch.z_counts[bucket] = new_index + 1;
-        new_index
-    }));
-
-    let permutation = &mut scratch.z_perm;
-    for start in 0..objects.len() {
-        while permutation[start] != start {
-            let next = permutation[start];
-            objects.swap(start, next);
-            permutation.swap(start, next);
-        }
+        let bucket = if encoded_z == last_encoded_z {
+            last_bucket
+        } else {
+            last_encoded_z = encoded_z;
+            last_bucket = scratch.sparse_z_bucket_by_key[encoded_z] as usize;
+            last_bucket
+        };
+        let dst = scratch.z_counts[bucket];
+        scratch.z_counts[bucket] = dst + 1;
+        spare[dst].write(object);
     }
+    // SAFETY: `z_counts` was populated by counting every element of `objects`,
+    // prefix-summed to partition `0..objects.len()`, and incremented once per
+    // element, so every slot in `0..objects.len()` was initialized exactly once.
+    unsafe { out.set_len(objects.len()) };
+}
+
+fn sort_draw_items_from_sparse_counts(objects: &mut [DrawItem], scratch: &mut ComposeScratch) {
+    scatter_draw_items_from_sparse_counts(objects, scratch);
+    objects.copy_from_slice(&scratch.draw_layer_order.ordered_items);
+    scratch.draw_layer_order.ordered_items.clear();
+
+    debug_assert!(
+        objects
+            .windows(2)
+            .all(|pair| (pair[0].z, pair[0].order) <= (pair[1].z, pair[1].order))
+    );
+}
+
+fn sort_draw_items_vec_from_sparse_counts(
+    objects: &mut Vec<DrawItem>,
+    scratch: &mut ComposeScratch,
+) {
+    scatter_draw_items_from_sparse_counts(objects, scratch);
+    let ordered = &mut scratch.draw_layer_order.ordered_items;
+    if ordered.capacity() < objects.capacity() {
+        objects.copy_from_slice(ordered);
+    } else {
+        std::mem::swap(objects, ordered);
+    }
+    ordered.clear();
 
     debug_assert!(
         objects
@@ -4100,10 +4336,12 @@ struct TextureLookupCache {
     entries: TextureLookupMap,
 }
 
+const STATIC_VALIDATED_FRAME: u64 = u64::MAX;
+
 impl TextureLookupCache {
     fn begin_frame<T: TextureContext + ?Sized>(&mut self, texture_ctx: &T) {
         self.frame = self.frame.wrapping_add(1);
-        if self.frame == 0 {
+        if self.frame == 0 || self.frame == STATIC_VALIDATED_FRAME {
             self.clear_entries();
             self.frame = 1;
         }
@@ -4164,9 +4402,39 @@ impl TextureLookupCache {
         }
     }
 
+    /// `&'static str` texture keys live for the entire process and can never be
+    /// freed or have their address reused by the allocator, so once cached for
+    /// the current registry generation they never need per-frame string hashing.
+    #[inline(always)]
+    fn validated_entry_static(&mut self, key_ptr: usize, key: &str) -> &mut TextureCacheEntry {
+        match self.entries.entry(key_ptr) {
+            Entry::Occupied(mut occupied) => {
+                if occupied.get().validated_frame != STATIC_VALIDATED_FRAME {
+                    let fingerprint = Self::key_fingerprint(key);
+                    let entry = occupied.get_mut();
+                    if entry.fingerprint == fingerprint {
+                        entry.validated_frame = STATIC_VALIDATED_FRAME;
+                    } else {
+                        *entry = TextureCacheEntry::new(fingerprint, STATIC_VALIDATED_FRAME);
+                    }
+                }
+                occupied.into_mut()
+            }
+            Entry::Vacant(vacant) => vacant.insert(TextureCacheEntry::new(
+                Self::key_fingerprint(key),
+                STATIC_VALIDATED_FRAME,
+            )),
+        }
+    }
+
     #[inline(always)]
     fn entry(&mut self, key: &str) -> &mut TextureCacheEntry {
         self.validated_entry(Self::ptr_cache_key(str_ptr(key)), key)
+    }
+
+    #[inline(always)]
+    fn entry_static(&mut self, key: &str) -> &mut TextureCacheEntry {
+        self.validated_entry_static(Self::ptr_cache_key(str_ptr(key)), key)
     }
 }
 
@@ -4177,23 +4445,39 @@ struct TextureLookup<'c, T: TextureContext + ?Sized> {
     entry: Option<&'c mut TextureCacheEntry>,
     texture_ctx: &'c T,
     key: &'c str,
+    is_static: bool,
 }
 
 impl<'c, T: TextureContext + ?Sized> TextureLookup<'c, T> {
     #[inline(always)]
     const fn new(cache: &'c mut TextureLookupCache, texture_ctx: &'c T, key: &'c str) -> Self {
+        Self::new_with_static(cache, texture_ctx, key, false)
+    }
+
+    #[inline(always)]
+    const fn new_with_static(
+        cache: &'c mut TextureLookupCache,
+        texture_ctx: &'c T,
+        key: &'c str,
+        is_static: bool,
+    ) -> Self {
         Self {
             cache: Some(cache),
             entry: None,
             texture_ctx,
             key,
+            is_static,
         }
     }
 
     #[inline(always)]
     fn entry(&mut self) -> &mut TextureCacheEntry {
         if let Some(cache) = self.cache.take() {
-            self.entry = Some(cache.entry(self.key));
+            self.entry = Some(if self.is_static {
+                cache.entry_static(self.key)
+            } else {
+                cache.entry(self.key)
+            });
         }
         self.entry
             .as_mut()
@@ -5533,10 +5817,17 @@ fn elapsed_us_since(started: Instant) -> u32 {
     started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32
 }
 
+#[inline(always)]
 fn font_chain_key(font: &font::Font, fonts: &font::FontMap) -> u64 {
     if font.chain_key != 0 {
         return font.chain_key;
     }
+    font_chain_key_slow(font, fonts)
+}
+
+#[cold]
+#[inline(never)]
+fn font_chain_key_slow(font: &font::Font, fonts: &font::FontMap) -> u64 {
     let mut hasher = DefaultHasher::new();
     let mut current = Some(font);
     while let Some(font) = current {
@@ -6251,6 +6542,7 @@ fn text_glyph_crop_range(crop: [f32; 2], glyphs: usize) -> Option<std::ops::Rang
     Some(start..end.max(start))
 }
 
+#[cfg(test)]
 fma_leaf! {
     fn build_transient_text_mesh_builders = transient_text_mesh_core(
         layout: &CachedTextLayout,
@@ -6845,16 +7137,6 @@ fn retained_vertex_copy(
     renderer::TexturedMeshVertices::Reusable(Arc::clone(&buffers[index]))
 }
 
-fma_leaf! {
-    fn append_retained_frame = append_retained_frame_core(
-        cached: &CachedRetainedFrame,
-        camera: u8,
-        order_counter: &mut u32,
-        out: &mut FrameBuilder,
-        sprite_instances: &mut Vec<renderer::SpriteInstanceRaw>,
-    )
-}
-
 #[inline(always)]
 fn append_retained_frame_core(
     cached: &CachedRetainedFrame,
@@ -6875,8 +7157,8 @@ fn append_retained_frame_core(
 }
 
 /// Appends kept output and composes the moving children in between.
-#[inline(never)]
-fn append_retained_frame_around_moving<T: TextureContext + ?Sized>(
+#[inline(always)]
+fn append_retained_frame_around_moving_core<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     cached: &CachedRetainedFrame,
     children: &[actors::Actor],
@@ -6899,11 +7181,50 @@ fn append_retained_frame_around_moving<T: TextureContext + ?Sized>(
     for gap in &cached.gaps {
         let to = [gap.items as usize, gap.sprites as usize];
         append(pass, from, to);
-        build_actor(pass, &children[gap.child as usize], place);
+        build_actor_pass::<T, FMA>(pass, &children[gap.child as usize], place);
         from = to;
     }
     let end = [cached.items.len(), cached.sprite_instances.len()];
     append(pass, from, end);
+}
+
+#[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "FMA dispatch is hoisted once per composition pass"
+)]
+fn append_retained_frame_around_moving_pass<T: TextureContext + ?Sized, const FMA: bool>(
+    pass: &mut ComposePass<'_, T>,
+    cached: &CachedRetainedFrame,
+    children: &[actors::Actor],
+    place: &ActorPlace<'_>,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if FMA {
+        #[inline(never)]
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "caller entered the pass after runtime FMA detection")]
+        unsafe fn fused<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            cached: &CachedRetainedFrame,
+            children: &[actors::Actor],
+            place: &ActorPlace<'_>,
+        ) {
+            append_retained_frame_around_moving_core::<T, true>(pass, cached, children, place);
+        }
+        // SAFETY: `FMA` is true only inside the FMA pass after runtime detection.
+        return unsafe { fused(pass, cached, children, place) };
+    }
+    #[inline(never)]
+    fn portable<T: TextureContext + ?Sized>(
+        pass: &mut ComposePass<'_, T>,
+        cached: &CachedRetainedFrame,
+        children: &[actors::Actor],
+        place: &ActorPlace<'_>,
+    ) {
+        append_retained_frame_around_moving_core::<T, false>(pass, cached, children, place);
+    }
+    portable(pass, cached, children, place);
 }
 
 #[inline(always)]
@@ -7379,16 +7700,6 @@ impl ActorPlace<'_> {
     }
 }
 
-fma_leaf! {
-    /// Resolves a container's rectangle outside the leaf kernels.
-    fn place_actor_rect = place_actor_rect_core(
-        place: &ActorPlace<'_>,
-        align: [f32; 2],
-        offset: [f32; 2],
-        size: [SizeSpec; 2],
-    ) -> SmRect
-}
-
 #[inline(always)]
 fn place_actor_rect_core(
     place: &ActorPlace<'_>,
@@ -7541,17 +7852,59 @@ fn pack_draw_vertex_colors(
     }
 }
 
-fn build_actor_list<T: TextureContext + ?Sized>(
+#[inline(always)]
+fn build_actor_list_pass<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     actors: &[actors::Actor],
     place: &ActorPlace<'_>,
 ) {
     let mut sequence = ActorSequenceState::new(place.camera);
-    build_actor_sequence_with_state(pass, actors, None, &mut sequence, *place);
+    build_actor_sequence_pass::<T, FMA>(pass, actors, None, &mut sequence, *place);
+}
+
+#[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "FMA dispatch is hoisted once per composition pass"
+)]
+fn build_actor_sequence_pass<T: TextureContext + ?Sized, const FMA: bool>(
+    pass: &mut ComposePass<'_, T>,
+    actors: &[actors::Actor],
+    segment_camera: Option<&ActorSegmentCamera<'_>>,
+    sequence: &mut ActorSequenceState,
+    place: ActorPlace<'_>,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if FMA {
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "caller entered the pass after runtime FMA detection")]
+        unsafe fn fused<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            actors: &[actors::Actor],
+            segment_camera: Option<&ActorSegmentCamera<'_>>,
+            sequence: &mut ActorSequenceState,
+            place: ActorPlace<'_>,
+        ) {
+            build_actor_sequence_core::<T, true>(pass, actors, segment_camera, sequence, place);
+        }
+        // SAFETY: `FMA` is true only inside the FMA pass after runtime detection.
+        return unsafe { fused(pass, actors, segment_camera, sequence, place) };
+    }
+    fn portable<T: TextureContext + ?Sized>(
+        pass: &mut ComposePass<'_, T>,
+        actors: &[actors::Actor],
+        segment_camera: Option<&ActorSegmentCamera<'_>>,
+        sequence: &mut ActorSequenceState,
+        place: ActorPlace<'_>,
+    ) {
+        build_actor_sequence_core::<T, false>(pass, actors, segment_camera, sequence, place);
+    }
+    portable(pass, actors, segment_camera, sequence, place);
 }
 
 /// Composes one actor slice. `place.camera` follows the active camera scope.
-fn build_actor_sequence_with_state<T: TextureContext + ?Sized>(
+#[inline(always)]
+fn build_actor_sequence_core<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     actors: &[actors::Actor],
     segment_camera: Option<&ActorSegmentCamera<'_>>,
@@ -7581,7 +7934,7 @@ fn build_actor_sequence_with_state<T: TextureContext + ?Sized>(
                     pass.cameras,
                     segment_camera.map_or(view_proj, |camera| view_proj * *camera.suffix),
                 );
-                build_actor_list(pass, children, &place);
+                build_actor_list_pass::<T, FMA>(pass, children, &place);
             }
             _ => {
                 if sequence.camera_stack.is_empty() {
@@ -7595,7 +7948,7 @@ fn build_actor_sequence_with_state<T: TextureContext + ?Sized>(
                         };
                 }
                 place.camera = sequence.active_camera;
-                build_actor(pass, actor, &place);
+                build_actor_pass::<T, FMA>(pass, actor, &place);
             }
         }
     }
@@ -7611,11 +7964,11 @@ fn push_camera(cameras: &mut Vec<Matrix4>, view_proj: Matrix4) -> u8 {
 fn resolved_sprite_source<'a>(
     source: &'a actors::SpriteSource,
     actor_textures: Option<&'a [Arc<str>]>,
-) -> Option<(bool, &'a str)> {
+) -> Option<(bool, bool, &'a str)> {
     Some(match source {
-        actors::SpriteSource::TextureStatic(name) => (false, *name),
-        actors::SpriteSource::Texture(name) => (false, name.as_ref()),
-        actors::SpriteSource::TextureHandle { key, .. } => (false, key.as_ref()),
+        actors::SpriteSource::TextureStatic(name) => (false, true, *name),
+        actors::SpriteSource::Texture(name) => (false, false, name.as_ref()),
+        actors::SpriteSource::TextureHandle { key, .. } => (false, false, key.as_ref()),
         actors::SpriteSource::ArenaTextureHandle { id, .. } => {
             let Some(textures) = actor_textures else {
                 debug_assert!(false, "arena texture draw composed without its arena");
@@ -7625,157 +7978,56 @@ fn resolved_sprite_source<'a>(
                 debug_assert!(false, "arena texture draw has an invalid texture ID");
                 return None;
             };
-            (false, key.as_ref())
+            (false, false, key.as_ref())
         }
-        actors::SpriteSource::RenderTarget { .. } => (false, "__render_target"),
-        actors::SpriteSource::Solid => (true, "__white"),
+        actors::SpriteSource::RenderTarget { .. } => (false, true, "__render_target"),
+        actors::SpriteSource::Solid => (true, true, "__white"),
     })
 }
 
+fma_pass_leaf! {
+    fn flat_sprite_pass = flat_sprite_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        sprite: &actors::FlatSprite,
+        tints: &FlatTintStack,
+        place: &ActorPlace<'_>,
+    )
+}
+
+fma_pass_leaf! {
+    fn flat_textured_mesh_pass = flat_textured_mesh_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        mesh: &actors::FlatTexturedMesh,
+        tints: &FlatTintStack,
+        place: &ActorPlace<'_>,
+    )
+}
+
+fma_pass_leaf! {
+    fn flat_prepared_text_pass = flat_prepared_text_core<T>(
+        pass: &mut ComposePass<'_, T>,
+        text: &FlatPreparedTextView,
+        place: &ActorPlace<'_>,
+    )
+}
+
 #[inline(always)]
-#[allow(
-    unsafe_code,
-    reason = "runtime FMA detection hoisted once per flat draw slice"
-)]
-fn build_flat_draw_slice<T: TextureContext + ?Sized>(
+fn build_flat_draw_slice_pass<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     draws: &[actors::FlatDraw],
     tints: &FlatTintStack,
     place: &ActorPlace<'_>,
 ) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        #[inline(never)]
-        #[target_feature(enable = "fma")]
-        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
-        unsafe fn sprite_fma<T: TextureContext + ?Sized>(
-            pass: &mut ComposePass<'_, T>,
-            sprite: &actors::FlatSprite,
-            tints: &FlatTintStack,
-            place: &ActorPlace<'_>,
-        ) {
-            flat_sprite_core(pass, sprite, tints, place);
-        }
-        #[inline(never)]
-        #[target_feature(enable = "fma")]
-        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
-        unsafe fn textured_mesh_fma<T: TextureContext + ?Sized>(
-            pass: &mut ComposePass<'_, T>,
-            mesh: &actors::FlatTexturedMesh,
-            tints: &FlatTintStack,
-            place: &ActorPlace<'_>,
-        ) {
-            flat_textured_mesh_core(pass, mesh, tints, place);
-        }
-        #[inline(never)]
-        #[target_feature(enable = "fma")]
-        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
-        unsafe fn prepared_text_fma<T: TextureContext + ?Sized>(
-            pass: &mut ComposePass<'_, T>,
-            text: &FlatPreparedTextView,
-            place: &ActorPlace<'_>,
-        ) {
-            flat_prepared_text_core(pass, text, place);
-        }
-        #[target_feature(enable = "fma")]
-        #[allow(unsafe_code, reason = "entered only after runtime FMA detection")]
-        unsafe fn fused<T: TextureContext + ?Sized>(
-            pass: &mut ComposePass<'_, T>,
-            draws: &[actors::FlatDraw],
-            tints: &FlatTintStack,
-            place: &ActorPlace<'_>,
-        ) {
-            for draw in draws {
-                match draw {
-                    actors::FlatDraw::Sprite(sprite) => {
-                        // SAFETY: caller holds FMA target feature.
-                        unsafe { sprite_fma(pass, sprite, tints, place) };
-                    }
-                    actors::FlatDraw::TexturedMesh(mesh) => {
-                        // SAFETY: caller holds FMA target feature.
-                        unsafe { textured_mesh_fma(pass, mesh, tints, place) };
-                    }
-                    actors::FlatDraw::PreparedU32(text) => {
-                        let view = FlatPreparedTextView {
-                            align: text.align,
-                            offset: text.offset,
-                            color: tints.apply(text.color),
-                            font: text.font,
-                            content: actors::TextContent::PreparedU32 {
-                                text: text.text,
-                                slot: text.slot,
-                            },
-                            align_text: text.align_text,
-                            z: text.z,
-                            scale: text.scale,
-                            blend: text.blend,
-                            shadow_len: text.shadow_len,
-                            shadow_color: tints.apply(text.shadow_color),
-                        };
-                        // SAFETY: caller holds FMA target feature.
-                        unsafe { prepared_text_fma(pass, &view, place) };
-                    }
-                    actors::FlatDraw::PreparedInline(text) => {
-                        let view = FlatPreparedTextView {
-                            align: text.align,
-                            offset: text.offset,
-                            color: tints.apply(text.color),
-                            font: text.font,
-                            content: actors::TextContent::FrameInline {
-                                text: text.text,
-                                slot: text.slot,
-                            },
-                            align_text: text.align_text,
-                            z: text.z,
-                            scale: text.scale,
-                            blend: text.blend,
-                            shadow_len: text.shadow_len,
-                            shadow_color: tints.apply(text.shadow_color),
-                        };
-                        // SAFETY: caller holds FMA target feature.
-                        unsafe { prepared_text_fma(pass, &view, place) };
-                    }
-                }
-            }
-        }
-        if std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: runtime detection checks CPU and OS support for FMA.
-            return unsafe { fused(pass, draws, tints, place) };
-        }
-    }
-    #[inline(never)]
-    fn sprite_portable<T: TextureContext + ?Sized>(
-        pass: &mut ComposePass<'_, T>,
-        sprite: &actors::FlatSprite,
-        tints: &FlatTintStack,
-        place: &ActorPlace<'_>,
-    ) {
-        flat_sprite_core(pass, sprite, tints, place);
-    }
-    #[inline(never)]
-    fn textured_mesh_portable<T: TextureContext + ?Sized>(
-        pass: &mut ComposePass<'_, T>,
-        mesh: &actors::FlatTexturedMesh,
-        tints: &FlatTintStack,
-        place: &ActorPlace<'_>,
-    ) {
-        flat_textured_mesh_core(pass, mesh, tints, place);
-    }
-    #[inline(never)]
-    fn prepared_text_portable<T: TextureContext + ?Sized>(
-        pass: &mut ComposePass<'_, T>,
-        text: &FlatPreparedTextView,
-        place: &ActorPlace<'_>,
-    ) {
-        flat_prepared_text_core(pass, text, place);
-    }
     for draw in draws {
         match draw {
-            actors::FlatDraw::Sprite(sprite) => sprite_portable(pass, sprite, tints, place),
-            actors::FlatDraw::TexturedMesh(mesh) => textured_mesh_portable(pass, mesh, tints, place),
-            actors::FlatDraw::PreparedU32(text) => prepared_text_portable(
-                pass,
-                &FlatPreparedTextView {
+            actors::FlatDraw::Sprite(sprite) => {
+                flat_sprite_pass::<T, FMA>(pass, sprite, tints, place);
+            }
+            actors::FlatDraw::TexturedMesh(mesh) => {
+                flat_textured_mesh_pass::<T, FMA>(pass, mesh, tints, place);
+            }
+            actors::FlatDraw::PreparedU32(text) => {
+                let view = FlatPreparedTextView {
                     align: text.align,
                     offset: text.offset,
                     color: tints.apply(text.color),
@@ -7790,12 +8042,11 @@ fn build_flat_draw_slice<T: TextureContext + ?Sized>(
                     blend: text.blend,
                     shadow_len: text.shadow_len,
                     shadow_color: tints.apply(text.shadow_color),
-                },
-                place,
-            ),
-            actors::FlatDraw::PreparedInline(text) => prepared_text_portable(
-                pass,
-                &FlatPreparedTextView {
+                };
+                flat_prepared_text_pass::<T, FMA>(pass, &view, place);
+            }
+            actors::FlatDraw::PreparedInline(text) => {
+                let view = FlatPreparedTextView {
                     align: text.align,
                     offset: text.offset,
                     color: tints.apply(text.color),
@@ -7810,9 +8061,9 @@ fn build_flat_draw_slice<T: TextureContext + ?Sized>(
                     blend: text.blend,
                     shadow_len: text.shadow_len,
                     shadow_color: tints.apply(text.shadow_color),
-                },
-                place,
-            ),
+                };
+                flat_prepared_text_pass::<T, FMA>(pass, &view, place);
+            }
         }
     }
 }
@@ -7824,7 +8075,7 @@ fn flat_sprite_core<T: TextureContext + ?Sized>(
     tints: &FlatTintStack,
     place: &ActorPlace<'_>,
 ) {
-    let Some((is_solid, texture_name)) =
+    let Some((is_solid, is_static, texture_name)) =
         resolved_sprite_source(&sprite.source, pass.actor_textures)
     else {
         return;
@@ -7876,7 +8127,12 @@ fn flat_sprite_core<T: TextureContext + ?Sized>(
         [0.0, 1.0],
         None,
         texture_handle,
-        &mut TextureLookup::new(pass.texture_cache, pass.texture_ctx, texture_name),
+        &mut TextureLookup::new_with_static(
+            pass.texture_cache,
+            pass.texture_ctx,
+            texture_name,
+            is_static,
+        ),
         pass.total_elapsed,
         |out, _, _, before, _, _, _| {
             out.encode_vertex_colors(before, sprite.vertex_color_encoding);
@@ -7884,7 +8140,18 @@ fn flat_sprite_core<T: TextureContext + ?Sized>(
     );
 }
 
+#[cfg(test)]
 fn build_flat_draws<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    segment: &ActorSegment<'_>,
+    parent: SmRect,
+    sequence: &mut ActorSequenceState,
+) {
+    build_flat_draws_pass::<T, false>(pass, segment, parent, sequence);
+}
+
+#[inline(always)]
+fn build_flat_draws_pass<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     segment: &ActorSegment<'_>,
     parent: SmRect,
@@ -7974,7 +8241,7 @@ fn build_flat_draws<T: TextureContext + ?Sized>(
             x_fold,
             camera_prefix: None,
         };
-        build_flat_draw_slice(pass, draws, &tints, &place);
+        build_flat_draw_slice_pass::<T, FMA>(pass, draws, &tints, &place);
         if fixed_z {
             let items = &mut pass.out.items[proxy_start..];
             // Flat draws allocate increasing orders; shadows reuse their source
@@ -8029,14 +8296,14 @@ fn flat_prepared_text_core<T: TextureContext + ?Sized>(
         x_fold,
         camera_prefix: _,
     } = *place;
+    let Some(font) = pass.font(text.font) else {
+        return;
+    };
     let (m, fonts, texture_ctx) = (pass.m, pass.fonts, pass.texture_ctx);
     let texture_generation = pass.texture_cache.generation;
     let scratch = &mut *pass.scratch;
     let order_counter = &mut *pass.order_counter;
     let out = &mut *pass.out;
-    let Some(font) = fonts.get(text.font) else {
-        return;
-    };
     let resolved =
         pass.text_cache
             .get_or_build(font, fonts, &text.content, None, None, text.align_text);
@@ -8077,7 +8344,7 @@ fn flat_prepared_text_core<T: TextureContext + ?Sized>(
 
     if transient_frame_inline {
         let (builders, recycled_vertices, attr_scratch) = scratch.transient_text_mesh_scratch();
-        build_transient_text_mesh_builders(
+        transient_text_mesh_core(
             layout,
             layout.glyphs.len(),
             text.align_text,
@@ -8101,7 +8368,7 @@ fn flat_prepared_text_core<T: TextureContext + ?Sized>(
         );
         if needs_stroke {
             stroke_start = Some(out.len());
-            build_transient_text_mesh_builders(
+            transient_text_mesh_core(
                 layout,
                 layout.glyphs.len(),
                 text.align_text,
@@ -8557,7 +8824,9 @@ fn push_textured_mesh_passes<T: TextureContext + ?Sized>(
         TexturedMeshPlacement::Flat {
             direct_affine: true
         }
-    ) && mesh.environment.is_none()
+    ) && mesh
+        .environment
+        .is_none_or(|env| env.sphere.is_none() && !env.sphere_from_local)
         && let Some(transform) =
             place_flat_mesh_affine(mesh.local_transform, parent, m, offset, mesh.world_z)
     {
@@ -8600,21 +8869,31 @@ fn push_textured_mesh_passes<T: TextureContext + ?Sized>(
     let mut additive_texture = 0;
     let mut additive_uv = [1.0, 1.0, 0.0, 0.0];
     if let Some(environment) = mesh.environment {
-        let view = environment
-            .camera
-            .filter(|(projection, _)| camera_matrix == Some(projection))
-            .map_or_else(|| sphere_view(camera_matrix, m), |(_, view)| view);
-        let eye = view * placement() * environment.transform;
-        sphere_rows = [
-            eye.row(0).to_array(),
-            eye.row(1).to_array(),
-            eye.row(2).to_array(),
-        ];
-        if let Some(key) = &environment.additive_texture {
-            additive_texture = texture_cache.entry(key).handle(texture_ctx, key);
+        if let Some(sphere) = environment.sphere.as_deref() {
+            let view = sphere
+                .camera
+                .filter(|(projection, _)| camera_matrix == Some(projection))
+                .map_or_else(|| sphere_view(camera_matrix, m), |(_, view)| view);
+            let eye = view * placement() * sphere.transform;
+            sphere_rows = [
+                eye.row(0).to_array(),
+                eye.row(1).to_array(),
+                eye.row(2).to_array(),
+            ];
+            if let Some(key) = &sphere.additive_texture {
+                additive_texture = texture_cache.entry(key).handle(texture_ctx, key);
+            }
+            let uv = sphere.additive_uv;
+            additive_uv = [uv[2] - uv[0], uv[3] - uv[1], uv[0], uv[1]];
+        } else if environment.sphere_from_local {
+            let view = sphere_view(camera_matrix, m);
+            let eye = view * placement() * *mesh.local_transform;
+            sphere_rows = [
+                eye.row(0).to_array(),
+                eye.row(1).to_array(),
+                eye.row(2).to_array(),
+            ];
         }
-        let uv = environment.additive_uv;
-        additive_uv = [uv[2] - uv[0], uv[3] - uv[1], uv[0], uv[1]];
     }
     let actor_blend = style.blend.unwrap_or(mesh.blend);
     let layer = base_z.saturating_add(mesh.z);
@@ -8690,8 +8969,8 @@ fn push_textured_mesh_passes<T: TextureContext + ?Sized>(
     out.encode_vertex_colors(start, mesh.vertex_color_encoding);
 }
 
-fma_leaf! {
-    fn build_textured_mesh_actor = textured_mesh_actor_core<T>(
+fma_pass_leaf! {
+    fn build_textured_mesh_actor_pass = textured_mesh_actor_core<T>(
         pass: &mut ComposePass<'_, T>,
         actor: &actors::Actor,
         place: &ActorPlace<'_>,
@@ -8758,9 +9037,19 @@ fn flat_textured_mesh_core<T: TextureContext + ?Sized>(
     );
 }
 
+#[cfg(test)]
+fn build_actor<T: TextureContext + ?Sized>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    build_actor_pass::<T, false>(pass, actor, place);
+}
+
 /// Dispatches one actor. Every arm is out of line, so walking frames and
 /// skipping hidden actors never sets up the larger leaf stack frames.
-fn build_actor<T: TextureContext + ?Sized>(
+#[inline(always)]
+fn build_actor_pass<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     actor: &actors::Actor,
     place: &ActorPlace<'_>,
@@ -8768,19 +9057,19 @@ fn build_actor<T: TextureContext + ?Sized>(
     match actor {
         actors::Actor::Sprite { visible, .. } => {
             if *visible {
-                build_sprite_actor(pass, actor, place);
+                build_sprite_actor_pass::<T, FMA>(pass, actor, place);
             }
         }
-        actors::Actor::Text { .. } => build_text_actor(pass, actor, place),
+        actors::Actor::Text { .. } => build_text_actor_pass::<T, FMA>(pass, actor, place),
         actors::Actor::Mesh { visible, .. } | actors::Actor::ReusableMesh { visible, .. } => {
             if *visible {
-                build_mesh_actor(pass, actor, place);
+                build_mesh_actor_pass::<T, FMA>(pass, actor, place);
             }
         }
         actors::Actor::TexturedMesh { visible, .. }
         | actors::Actor::ReusableTexturedMesh { visible, .. } => {
             if *visible {
-                build_textured_mesh_actor(pass, actor, place);
+                build_textured_mesh_actor_pass::<T, FMA>(pass, actor, place);
             }
         }
         actors::Actor::Frame {
@@ -8791,16 +9080,16 @@ fn build_actor<T: TextureContext + ?Sized>(
             background,
             z,
         } => {
-            let rect = place_actor_rect(place, *align, *offset, *size);
+            let rect = place_actor_rect_core(place, *align, *offset, *size);
             let place = ActorPlace {
                 parent: rect,
                 base_z: place.base_z.saturating_add(*z),
                 ..*place
             };
             if let Some(background) = background {
-                push_frame_background(pass, background, &place);
+                push_frame_background_pass::<T, FMA>(pass, background, &place);
             }
-            build_actor_list(pass, children, &place);
+            build_actor_list_pass::<T, FMA>(pass, children, &place);
         }
         actors::Actor::SharedFrame {
             align,
@@ -8812,7 +9101,7 @@ fn build_actor<T: TextureContext + ?Sized>(
             tint,
             blend,
         } => {
-            let rect = place_actor_rect(place, *align, *offset, *size);
+            let rect = place_actor_rect_core(place, *align, *offset, *size);
             let place = ActorPlace {
                 parent: rect,
                 base_z: place.base_z.saturating_add(*z),
@@ -8821,13 +9110,13 @@ fn build_actor<T: TextureContext + ?Sized>(
                 ..*place
             };
             if let Some(background) = background {
-                push_frame_background(pass, background, &place);
+                push_frame_background_pass::<T, FMA>(pass, background, &place);
             }
-            build_actor_list(pass, children, &place);
+            build_actor_list_pass::<T, FMA>(pass, children, &place);
         }
         actors::Actor::RetainedFrame { visible, .. } => {
             if *visible {
-                build_retained_frame_actor(pass, actor, place);
+                build_retained_frame_actor_pass::<T, FMA>(pass, actor, place);
             }
         }
         actors::Actor::Camera {
@@ -8835,9 +9124,11 @@ fn build_actor<T: TextureContext + ?Sized>(
             children,
         } => {
             let camera = push_camera(pass.cameras, place.project(view_proj));
-            build_actor_list(pass, children, &ActorPlace { camera, ..*place });
+            build_actor_list_pass::<T, FMA>(pass, children, &ActorPlace { camera, ..*place });
         }
-        actors::Actor::SharedTransform { .. } => build_shared_transform_actor(pass, actor, place),
+        actors::Actor::SharedTransform { .. } => {
+            build_shared_transform_actor_pass::<T, FMA>(pass, actor, place);
+        }
         actors::Actor::SharedCamera {
             view_proj,
             children,
@@ -8855,12 +9146,12 @@ fn build_actor<T: TextureContext + ?Sized>(
                 camera_prefix: None,
                 ..*place
             };
-            build_actor_list(pass, children, &place);
+            build_actor_list_pass::<T, FMA>(pass, children, &place);
         }
         actors::Actor::CameraPush { .. } | actors::Actor::CameraPop => {}
         actors::Actor::Shadow { len, color, child } => {
             let start = pass.out.len();
-            build_actor(pass, child, place);
+            build_actor_pass::<T, FMA>(pass, child, place);
             if has_shadow(*len) {
                 push_shadow_actor(pass, start, *len, *color, place.style);
             }
@@ -8895,8 +9186,44 @@ fn push_shadow_actor<T: TextureContext + ?Sized>(
     );
 }
 
-#[inline(never)]
-fn build_shared_transform_actor<T: TextureContext + ?Sized>(
+#[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "FMA dispatch is hoisted once per composition pass"
+)]
+fn build_shared_transform_actor_pass<T: TextureContext + ?Sized, const FMA: bool>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if FMA {
+        #[inline(never)]
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "caller entered the pass after runtime FMA detection")]
+        unsafe fn fused<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            actor: &actors::Actor,
+            place: &ActorPlace<'_>,
+        ) {
+            build_shared_transform_actor_core::<T, true>(pass, actor, place);
+        }
+        // SAFETY: `FMA` is true only inside the FMA pass after runtime detection.
+        return unsafe { fused(pass, actor, place) };
+    }
+    #[inline(never)]
+    fn portable<T: TextureContext + ?Sized>(
+        pass: &mut ComposePass<'_, T>,
+        actor: &actors::Actor,
+        place: &ActorPlace<'_>,
+    ) {
+        build_shared_transform_actor_core::<T, false>(pass, actor, place);
+    }
+    portable(pass, actor, place);
+}
+
+#[inline(always)]
+fn build_shared_transform_actor_core<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     actor: &actors::Actor,
     place: &ActorPlace<'_>,
@@ -8924,7 +9251,7 @@ fn build_shared_transform_actor<T: TextureContext + ?Sized>(
     let start = pass.out.len();
     let first_order = *pass.order_counter;
     let layer = place.base_z.saturating_add(*z);
-    build_actor_list(
+    build_actor_list_pass::<T, FMA>(
         pass,
         children,
         &ActorPlace {
@@ -8947,8 +9274,44 @@ fn build_shared_transform_actor<T: TextureContext + ?Sized>(
     }
 }
 
-#[inline(never)]
-fn build_retained_frame_actor<T: TextureContext + ?Sized>(
+#[inline(always)]
+#[allow(
+    unsafe_code,
+    reason = "FMA dispatch is hoisted once per composition pass"
+)]
+fn build_retained_frame_actor_pass<T: TextureContext + ?Sized, const FMA: bool>(
+    pass: &mut ComposePass<'_, T>,
+    actor: &actors::Actor,
+    place: &ActorPlace<'_>,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if FMA {
+        #[inline(never)]
+        #[target_feature(enable = "fma")]
+        #[allow(unsafe_code, reason = "caller entered the pass after runtime FMA detection")]
+        unsafe fn fused<T: TextureContext + ?Sized>(
+            pass: &mut ComposePass<'_, T>,
+            actor: &actors::Actor,
+            place: &ActorPlace<'_>,
+        ) {
+            build_retained_frame_actor_core::<T, true>(pass, actor, place);
+        }
+        // SAFETY: `FMA` is true only inside the FMA pass after runtime detection.
+        return unsafe { fused(pass, actor, place) };
+    }
+    #[inline(never)]
+    fn portable<T: TextureContext + ?Sized>(
+        pass: &mut ComposePass<'_, T>,
+        actor: &actors::Actor,
+        place: &ActorPlace<'_>,
+    ) {
+        build_retained_frame_actor_core::<T, false>(pass, actor, place);
+    }
+    portable(pass, actor, place);
+}
+
+#[inline(always)]
+fn build_retained_frame_actor_core<T: TextureContext + ?Sized, const FMA: bool>(
     pass: &mut ComposePass<'_, T>,
     actor: &actors::Actor,
     place: &ActorPlace<'_>,
@@ -8966,7 +9329,7 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
     else {
         return;
     };
-    let rect = place_actor_rect(place, *align, *offset, *size);
+    let rect = place_actor_rect_core(place, *align, *offset, *size);
     let layer = place.base_z.saturating_add(*z);
     let child_style = place.style.child(*tint, *blend);
     // Draw items name their camera, and nothing else in them depends on it.
@@ -8999,7 +9362,7 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
             let slot = &mut cache.entries[slot_idx];
             slot.used = pass_number;
             if slot.cached.gaps.is_empty() {
-                append_retained_frame(
+                append_retained_frame_core(
                     &slot.cached,
                     place.camera,
                     pass.order_counter,
@@ -9011,7 +9374,12 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
             // Composing a child borrows the whole pass. `slot.used` stays set
             // on the slot so nested frames cannot treat it as stale.
             let kept = std::mem::take(&mut slot.cached);
-            append_retained_frame_around_moving(pass, &kept, frame.children(), &child_place);
+            append_retained_frame_around_moving_pass::<T, FMA>(
+                pass,
+                &kept,
+                frame.children(),
+                &child_place,
+            );
             if let Some(slot) = pass
                 .scratch
                 .retained_frames
@@ -9033,7 +9401,7 @@ fn build_retained_frame_actor<T: TextureContext + ?Sized>(
     moving.clear();
     let mut sequence = ActorSequenceState::new(place.camera);
     let mut compose = |pass: &mut ComposePass<'_, T>, children: &[actors::Actor]| {
-        build_actor_sequence_with_state(pass, children, None, &mut sequence, child_place);
+        build_actor_sequence_pass::<T, FMA>(pass, children, None, &mut sequence, child_place);
         [pass.out.len(), pass.sprite_instances.len()]
     };
     let mut next = 0;
@@ -9106,8 +9474,8 @@ fn retain_composed_frame<T: TextureContext + ?Sized>(
     }
 }
 
-fma_leaf! {
-    fn push_frame_background = frame_background_core<T>(
+fma_pass_leaf! {
+    fn push_frame_background_pass = frame_background_core<T>(
         pass: &mut ComposePass<'_, T>,
         background: &actors::Background,
         place: &ActorPlace<'_>,
@@ -9163,8 +9531,8 @@ fn frame_background_core<T: TextureContext + ?Sized>(
     );
 }
 
-fma_leaf! {
-    fn build_mesh_actor = mesh_actor_core<T>(
+fma_pass_leaf! {
+    fn build_mesh_actor_pass = mesh_actor_core<T>(
         pass: &mut ComposePass<'_, T>,
         actor: &actors::Actor,
         place: &ActorPlace<'_>,
@@ -9273,8 +9641,8 @@ fn mesh_actor_core<T: TextureContext + ?Sized>(
     pass.out.encode_vertex_colors(pass.out.len() - 1, encoding);
 }
 
-fma_leaf! {
-    fn build_sprite_actor = sprite_actor_core<T>(
+fma_pass_leaf! {
+    fn build_sprite_actor_pass = sprite_actor_core<T>(
         pass: &mut ComposePass<'_, T>,
         actor: &actors::Actor,
         place: &ActorPlace<'_>,
@@ -9332,12 +9700,19 @@ fn sprite_actor_core<T: TextureContext + ?Sized>(
     else {
         return;
     };
-    let Some((is_solid, texture_name)) = resolved_sprite_source(source, pass.actor_textures) else {
+    let Some((is_solid, is_static, texture_name)) =
+        resolved_sprite_source(source, pass.actor_textures)
+    else {
         return;
     };
     let style = place.style;
     let texture_handle = sprite_source_handle(source, pass.texture_cache.generation);
-    let mut texture = TextureLookup::new(pass.texture_cache, pass.texture_ctx, texture_name);
+    let mut texture = TextureLookup::new_with_static(
+        pass.texture_cache,
+        pass.texture_ctx,
+        texture_name,
+        is_static,
+    );
 
     let mut chosen_cell = *cell;
     let mut chosen_grid = *grid;
@@ -9491,8 +9866,8 @@ fn sprite_actor_core<T: TextureContext + ?Sized>(
     );
 }
 
-fma_leaf! {
-    fn build_text_actor = text_actor_core<T>(
+fma_pass_leaf! {
+    fn build_text_actor_pass = text_actor_core<T>(
         pass: &mut ComposePass<'_, T>,
         actor: &actors::Actor,
         place: &ActorPlace<'_>,
@@ -9694,7 +10069,7 @@ fn text_actor_core<T: TextureContext + ?Sized>(
             } else {
                 let (builders, recycled_vertices, attr_scratch) =
                     scratch.transient_text_mesh_scratch();
-                build_transient_text_mesh_builders(
+                transient_text_mesh_core(
                     layout,
                     visible_glyphs,
                     *align_text,
@@ -9734,7 +10109,7 @@ fn text_actor_core<T: TextureContext + ?Sized>(
                         || text_distortion > 1e-6
                         || glyph_range.is_some()
                     {
-                        build_transient_text_mesh_builders(
+                        transient_text_mesh_core(
                             layout,
                             visible_glyphs,
                             *align_text,
@@ -10415,26 +10790,10 @@ const fn clamp_crop_fractions(l: f32, r: f32, t: f32, b: f32) -> (f32, f32, f32,
 #[inline(always)]
 #[must_use]
 fn lrint_ties_even(v: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0;
-    }
-    let floor = v.floor();
-    // Reuse the floor for the integer check, preserving -0.0 on return.
-    if v == floor {
-        return v;
-    }
-
-    let frac = v - floor;
-
-    if frac < 0.5 {
-        floor
-    } else if frac > 0.5 {
-        floor + 1.0
+    if v.is_finite() {
+        v.round_ties_even()
     } else {
-        // frac == 0.5 exactly: ties-to-even
-        // Use i64 for parity check to avoid edge overflow on extreme values.
-        let f_even = ((floor as i64) & 1) == 0;
-        if f_even { floor } else { floor + 1.0 }
+        0.0
     }
 }
 
@@ -13142,13 +13501,15 @@ mod tests {
     fn flat_draw_tail_matches_actor_render_frame() {
         let view_proj = Matrix4::from_translation(Vector3::new(3.0, 4.0, 5.0));
         let eye = Matrix4::from_rotation_x(0.3) * Matrix4::from_scale(Vector3::new(0.9, -0.9, 1.0));
-        let environment = crate::actors::MeshEnvironment {
-            sampler: None,
-            camera: Some((view_proj, eye)),
-            transform: Matrix4::from_rotation_y(0.7),
-            additive_texture: Some(Arc::from("reflection.png")),
-            additive_uv: [0.0, 0.0, 1.0, 1.0],
-        };
+        let environment = crate::actors::MeshEnvironment::sphere_map(
+            None,
+            crate::actors::MeshSphereMap {
+                camera: Some((view_proj, eye)),
+                transform: Matrix4::from_rotation_y(0.7),
+                additive_texture: Some(Arc::from("reflection.png")),
+                additive_uv: [0.0, 0.0, 1.0, 1.0],
+            },
+        );
         let source = SpriteSource::static_texture("flat-note.png");
         let vertices: Arc<[TexturedMeshVertex]> = Arc::from([
             TexturedMeshVertex {
@@ -13343,7 +13704,7 @@ mod tests {
         let expected_eye = eye
             * Matrix4::from_translation(Vector3::new(16.0, 80.0, 9.0))
             * Matrix4::from_scale(Vector3::new(1.0, -1.0, 1.0))
-            * environment.transform;
+            * environment.sphere.as_deref().unwrap().transform;
         for instance in &model_instances {
             if instance.texture_mask > 0.5 {
                 assert_eq!(instance.sphere_rows, [[0.0; 4]; 3]);

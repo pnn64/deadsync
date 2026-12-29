@@ -316,8 +316,9 @@ where
         for draw in flat_draws.iter_mut() {
             if let FlatDraw::TexturedMesh(mesh) = draw
                 && let Some(environment) = &mut mesh.environment
+                && let Some(sphere) = environment.sphere.as_deref_mut()
             {
-                environment.camera = camera_cache.eye_camera();
+                sphere.camera = camera_cache.eye_camera();
             }
         }
     }
@@ -2803,13 +2804,15 @@ mod camera_wrap_tests {
         let vertices = Arc::new(vec![TexturedMeshVertex::default(); 6]);
         let actor = actor_from_flat_draw(FlatDraw::TexturedMesh(FlatTexturedMesh {
             vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageVColor,
-            environment: Some(deadlib_present::actors::MeshEnvironment {
-                sampler: None,
-                camera: None,
-                transform: Mat4::from_rotation_y(0.5),
-                additive_texture: Some(Arc::from("reflection")),
-                additive_uv: [0.0, 0.0, 1.0, 1.0],
-            }),
+            environment: Some(deadlib_present::actors::MeshEnvironment::sphere_map(
+                None,
+                deadlib_present::actors::MeshSphereMap {
+                    camera: None,
+                    transform: Mat4::from_rotation_y(0.5),
+                    additive_texture: Some(Arc::from("reflection")),
+                    additive_uv: [0.0, 0.0, 1.0, 1.0],
+                },
+            )),
             offset: [12.0, 34.0],
             world_z: 5.0,
             local_transform: Mat4::IDENTITY,
@@ -2850,6 +2853,9 @@ mod camera_wrap_tests {
         assert_eq!(
             environment
                 .expect("capture must preserve material")
+                .sphere
+                .as_deref()
+                .expect("capture must preserve sphere map")
                 .additive_texture
                 .as_deref(),
             Some("reflection")

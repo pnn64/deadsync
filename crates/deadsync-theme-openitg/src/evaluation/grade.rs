@@ -1,6 +1,6 @@
 use std::sync::{Arc, LazyLock};
 
-use deadlib_present::actors::{Actor, MeshEnvironment, MeshTexture, SizeSpec};
+use deadlib_present::actors::{Actor, MeshEnvironment, MeshSphereMap, MeshTexture, SizeSpec};
 use deadlib_present::render::{BlendMode, CullMode, MeshSampler, TexturedMeshVertex};
 use deadlib_present::space::{current_metrics, menu_perspective};
 use deadsync_theme::views::Grade;
@@ -175,13 +175,15 @@ impl Scene {
     ) -> Actor {
         let transform = self.transform * Mat4::from_translation(Vec3::new(x, 0.0, 0.0));
         Actor::TexturedMesh {
-            environment: Some(MeshEnvironment {
+            environment: Some(MeshEnvironment::sphere_map(
                 sampler,
-                camera: self.view.map(|view| (self.projection, view)),
-                transform,
-                additive_texture: additive.cloned(),
-                additive_uv: [0.0, 0.0, 1.0, 1.0],
-            }),
+                MeshSphereMap {
+                    camera: self.view.map(|view| (self.projection, view)),
+                    transform,
+                    additive_texture: additive.cloned(),
+                    additive_uv: [0.0, 0.0, 1.0, 1.0],
+                },
+            )),
             align: [0.0; 2],
             offset: self.center,
             world_z: 0.0,

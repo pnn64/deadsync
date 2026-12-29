@@ -1679,8 +1679,10 @@ fn fit_preview(actors: &mut [Actor], center: [f32; 2], limit: [f32; 2], recenter
                     .to_array();
                 let transform = deadlib_math::Mat4::from_scale(deadlib_math::Vec3::new(scale, scale, 1.0));
                 *local_transform = transform * *local_transform;
-                if let Some(environment) = environment {
-                    environment.transform = transform * environment.transform;
+                if let Some(environment) = environment
+                    && let Some(sphere) = environment.sphere.as_deref_mut()
+                {
+                    sphere.transform = transform * sphere.transform;
                 }
             }
             _ => {}
