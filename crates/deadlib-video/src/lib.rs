@@ -360,25 +360,30 @@ fn decode_native(
                         return Ok(false);
                     }
                 }
-                for _ in 0..slots {
-                    if worker.stop.load(Ordering::Relaxed) {
-                        return Ok(false);
-                    }
-                    let mut raw = worker.buffers.take();
-                    native::pack(frame, info, &mut raw)?;
-                    let image = Yuv420Image::from_raw_with_conversion(
-                        info.width,
-                        info.height,
-                        raw,
-                        info.conversion,
-                    )
-                    .ok_or("native decoder produced an invalid YUV420 frame")?;
-                    let pts_sec = frame_index as f32 * frame_step;
-                    frame_index = frame_index.saturating_add(1);
-                    if let Err(error) = worker.frame_tx.send(QueuedFrame { pts_sec, image }) {
-                        recycle_frame_buffer(&worker.recycle_tx, error.0.image);
-                        return Ok(false);
-                    }
+                if slots == 0 {
+                    return Ok(true);
+                }
+                if worker.stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                // A held picture (`slots > 1`) keeps the same pixels across all
+                // of its CFR ticks. Pack and queue it once at its first tick's
+                // PTS so intermediate frames reuse the uploaded GPU texture
+                // instead of repeating multi-MB YUV packs and uploads.
+                let mut raw = worker.buffers.take();
+                native::pack(frame, info, &mut raw)?;
+                let image = Yuv420Image::from_raw_with_conversion(
+                    info.width,
+                    info.height,
+                    raw,
+                    info.conversion,
+                )
+                .ok_or("native decoder produced an invalid YUV420 frame")?;
+                let pts_sec = frame_index as f32 * frame_step;
+                frame_index = frame_index.saturating_add(slots);
+                if let Err(error) = worker.frame_tx.send(QueuedFrame { pts_sec, image }) {
+                    recycle_frame_buffer(&worker.recycle_tx, error.0.image);
+                    return Ok(false);
                 }
                 Ok(true)
             },

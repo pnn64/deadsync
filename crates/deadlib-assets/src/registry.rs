@@ -306,6 +306,11 @@ pub fn generated_texture_shared_key(key: &str) -> Option<Arc<str>> {
 }
 
 pub(crate) fn drain_pending_generated_textures(mut visit: impl FnMut(Arc<str>, GeneratedTexture)) {
+    // Fast-gate with a read-only load so idle frames never issue an atomic RMW
+    // (`lock xchg`) and dirty the cache line.
+    if !GENERATED_TEXTURES_PENDING.load(Ordering::Acquire) {
+        return;
+    }
     if !GENERATED_TEXTURES_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }

@@ -4822,6 +4822,17 @@ impl App {
         }
     }
 
+    #[inline(always)]
+    fn collect_frame_phase_timings(&self) -> bool {
+        self.state.shell.frame_stats.enabled()
+            || stutter_diag_enabled()
+            || self.state.shell.gameplay_pacing_trace.capture_active()
+            || deadlib_log::log_enabled!(
+                target: "deadsync_shell::frame_pacing_trace",
+                deadlib_log::Level::Trace
+            )
+    }
+
     fn run_frame(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -4854,17 +4865,19 @@ impl App {
             .controls()
             .logic_delta(delta_time, tab_acceleration_allowed);
 
+        let mut collect_phase_timings = self.collect_frame_phase_timings();
         let mut upload_us: u32 = 0;
         let mut draw_us: u32 = 0;
         let mut draw_stats = renderer::DrawStats::default();
-        let input_started = Instant::now();
+        let input_started = collect_phase_timings.then(Instant::now);
         self.input.begin_input_snapshot();
         if let Err(e) = self.flush_due_input_events(event_loop, false) {
             error!("Failed to handle debounced input: {e}");
             event_loop.exit();
             return;
         }
-        let input_us: u32 = elapsed_us_since(input_started);
+        let input_us: u32 = input_started.map_or(0, elapsed_us_since);
+        collect_phase_timings = self.collect_frame_phase_timings();
 
         self.preload_gameplay();
         self.poll_gameplay_preload(event_loop);
@@ -4901,7 +4914,7 @@ impl App {
         }
 
         let work_caps = frame_work::screen_caps(self.state.screens.current_screen);
-        let maintenance_started = Instant::now();
+        let maintenance_started = collect_phase_timings.then(Instant::now);
         // Compile config changes only after the critical input path. Stable
         // frames read one generation atomic; a mutation pays the full snapshot
         // copy and policy rebuild once, attributed to maintenance.
@@ -4934,7 +4947,10 @@ impl App {
         let frame_policy = self.frame_policy;
         self.twitch.sync(self.frame_config.twitch);
         self.requestline.poll();
-        self.update_requestline_alerts(frame_policy.requestline, maintenance_started);
+        self.update_requestline_alerts(
+            frame_policy.requestline,
+            maintenance_started.unwrap_or(redraw_started),
+        );
         if work_caps & frame_work::SMX_CONFIG != 0 {
             self.reconcile_smx_assignment(frame_policy.smx);
             self.apply_smx_managed_preset(frame_policy.smx);
@@ -4983,9 +4999,12 @@ impl App {
                 );
             }
         }
-        let maintenance_us = elapsed_us_since(maintenance_started);
-
-        let update_started = Instant::now();
+        let (maintenance_us, update_started) = if let Some(started) = maintenance_started {
+            let now = Instant::now();
+            (elapsed_us_between(now, started), Some(now))
+        } else {
+            (0, None)
+        };
         deadlib_present::runtime::tick(logic_dt);
         screens::components::shared::visual_style_bg::tick_global(logic_dt);
         self.fsr_monitor.poll_pending_saves();
@@ -5148,7 +5167,8 @@ impl App {
             None => {}
         }
         self.sync_lights(delta_time, total_elapsed, frame_policy.lights);
-        let update_us: u32 = elapsed_us_since(update_started);
+        let update_us: u32 = update_started.map_or(0, elapsed_us_since);
+        collect_phase_timings = self.collect_frame_phase_timings();
 
         if self.window.as_ref().map(|w| w.id()) != Some(window.id()) {
             self.state.shell.last_frame_end_time = Instant::now();
@@ -5175,7 +5195,11 @@ impl App {
         let arrow_effect_time_s = arrow_effect_time_seconds(actor_build_started);
         let (mut actors, clear_color, gameplay_segments) =
             self.get_current_actors(arrow_effect_time_s, frame_policy);
-        let actor_build_us = elapsed_us_since(actor_build_started);
+        let actor_build_us = if collect_phase_timings {
+            elapsed_us_since(actor_build_started)
+        } else {
+            0
+        };
         self.state.shell.update_fps_stats(redraw_started);
         let screens = &self.state.screens;
         let current_screen = screens.current_screen;
@@ -5189,7 +5213,7 @@ impl App {
             self.gameplay_banner_sync_key = None;
         }
         if let Some(backend) = &mut self.backend {
-            let upload_started = Instant::now();
+            let upload_started = collect_phase_timings.then(Instant::now);
             {
                 match current_screen {
                     CurrentScreen::SelectMusic => {
@@ -5391,7 +5415,7 @@ impl App {
                     max_bytes: LIVE_TEXTURE_UPLOAD_MAX_BYTES,
                 },
             );
-            upload_us = elapsed_us_since(upload_started);
+            upload_us = upload_started.map_or(0, elapsed_us_since);
         }
         if self.state.screens.current_screen == CurrentScreen::PlayerOptions
             && let Some(state) = self.state.screens.player_options_state.as_mut()
@@ -5407,7 +5431,7 @@ impl App {
             backend.prepare_drawable();
         }
         let fonts = self.asset_manager.fonts();
-        let build_screen_started = Instant::now();
+        let build_screen_started = collect_phase_timings.then(Instant::now);
         let collect_text_layout_stats = stutter_diag_enabled();
         let uses_gameplay_present = gameplay_segments.is_some() || matches!(
             self.state.screens.current_screen,
@@ -5532,7 +5556,7 @@ impl App {
             )
         };
         drop(segmented_actors);
-        let build_screen_us = elapsed_us_since(build_screen_started);
+        let build_screen_us = build_screen_started.map_or(0, elapsed_us_since);
         let compose_us: u32 = actor_build_us.saturating_add(build_screen_us);
         let compose_breakdown: ComposeBreakdown = ComposeBreakdown {
             actor_build_us,
@@ -5548,7 +5572,7 @@ impl App {
             if self.state.shell.screenshot.pending() {
                 backend.request_screenshot();
             }
-            let draw_started = Instant::now();
+            let draw_started = collect_phase_timings.then(Instant::now);
             match backend.draw(
                 &screen,
                 self.asset_manager.textures(),
@@ -5558,7 +5582,7 @@ impl App {
                     draw_stats = stats;
                     self.state.shell.current_frame_vpf = stats.vertices;
                     self.state.shell.last_present_stats = stats.present_stats;
-                    draw_us = elapsed_us_since(draw_started);
+                    draw_us = draw_started.map_or(0, elapsed_us_since);
                     capture_screenshot = !stats.present_deferred;
                 }
                 Err(e) => {
@@ -5598,18 +5622,26 @@ impl App {
         let total_elapsed_end = frame_finished
             .duration_since(self.state.shell.start_time)
             .as_secs_f32();
-        let frame_host_nanos = deadlib_platform::host_time::now_nanos();
+        let frame_host_nanos =
+            if self.state.shell.frame_stats.enabled() || stutter_diag_enabled() {
+                deadlib_platform::host_time::now_nanos()
+            } else {
+                0
+            };
         let current_screen = self.state.screens.current_screen;
         self.state
             .shell
             .update_stutter_samples(current_screen, frame_seconds, total_elapsed_end);
-        let display_clock = self
-            .state
-            .screens
-            .gameplay_state
-            .as_ref()
-            .map(|state| state.display_clock_health())
-            .unwrap_or_default();
+        let display_clock = if collect_phase_timings {
+            self.state
+                .screens
+                .gameplay_state
+                .as_ref()
+                .map(|state| state.display_clock_health())
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         self.state.shell.record_frame_stats_sample(
             frame_host_nanos,
             frame_seconds,

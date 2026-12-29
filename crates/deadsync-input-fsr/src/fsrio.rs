@@ -134,6 +134,9 @@ mod imp {
 
         /// Service saves without scanning devices or reading sensor streams.
         pub fn poll_pending_saves(&mut self) {
+            if self.devices.is_empty() {
+                return;
+            }
             let now = Instant::now();
             for device in &mut self.devices {
                 if device.config.save_if_due(&device.handle, now).is_err() {
@@ -146,6 +149,9 @@ mod imp {
         }
 
         pub fn flush_pending_saves(&mut self) {
+            if self.devices.is_empty() {
+                return;
+            }
             let now = Instant::now();
             for device in &mut self.devices {
                 if device.config.flush(&device.handle, now).is_err() {

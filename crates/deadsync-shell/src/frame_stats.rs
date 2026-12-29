@@ -511,15 +511,10 @@ impl FrameStatsController {
         }
         self.samples.snapshot(&mut self.scratch);
 
-        let mut max_frame_us = 0u32;
-        for sample in &self.scratch {
-            if !sample.is_empty() {
-                max_frame_us = max_frame_us.max(sample.frame_us);
-            }
-        }
         let avg_frame_us = self.long.avg_frame_us();
         let target_frame_us = target_frame_us.unwrap_or(avg_frame_us);
         let over_budget_threshold = target_frame_us.saturating_mul(2).max(1);
+        let mut max_frame_us = 0u32;
         let mut over_budget_count = 0u32;
         let mut catch_up_count = 0u32;
         let mut previous_catch = false;
@@ -527,6 +522,7 @@ impl FrameStatsController {
             if sample.is_empty() {
                 continue;
             }
+            max_frame_us = max_frame_us.max(sample.frame_us);
             if sample.frame_us >= over_budget_threshold {
                 over_budget_count = over_budget_count.saturating_add(1);
             }
