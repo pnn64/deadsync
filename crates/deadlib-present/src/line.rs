@@ -5,6 +5,7 @@
 
 use crate::color::lerp;
 use crate::mesh_window::MeshWindow;
+use deadlib_math::Fma;
 use deadlib_render_core::MeshVertex;
 use std::sync::Arc;
 
@@ -40,11 +41,32 @@ fn line_window_point(points: &[[f32; 2]], window: LineWindow, index: usize) -> [
     interp_line_point(points[window.end - 1], points[window.end], window.right)
 }
 
+/// Exact `hypot(dx, dy)` in `f32` without CRT `_hypotf` for all finite inputs.
+/// Every finite `f32` squared stays strictly within normal `f64` range
+/// (`[1.96e-90, 1.16e77]`), avoiding both overflow and underflow while keeping
+/// 53 bits of intermediate precision before rounding to `f32`.
+#[inline(always)]
+fn fast_hypot_f32(dx: f32, dy: f32) -> f32 {
+    if dx.is_finite() && dy.is_finite() {
+        let dx = f64::from(dx);
+        let dy = f64::from(dy);
+        (dx * dx + dy * dy).sqrt() as f32
+    } else {
+        hypot_f32_cold(dx, dy)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn hypot_f32_cold(dx: f32, dy: f32) -> f32 {
+    dx.hypot(dy)
+}
+
 #[inline(always)]
 fn line_normal(a: [f32; 2], b: [f32; 2], half: f32) -> [f32; 2] {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
-    let len = dx.hypot(dy);
+    let len = fast_hypot_f32(dx, dy);
     if len <= f32::EPSILON {
         return [0.0, 0.0];
     }
@@ -57,12 +79,12 @@ fn line_join(prev_normal: [f32; 2], next_normal: [f32; 2], half: f32) -> [f32; 2
         prev_normal[0] + next_normal[0],
         prev_normal[1] + next_normal[1],
     ];
-    let miter_len = miter[0].hypot(miter[1]);
+    let miter_len = fast_hypot_f32(miter[0], miter[1]);
     if miter_len <= f32::EPSILON {
         return [prev_normal[0] * half, prev_normal[1] * half];
     }
     let miter = [miter[0] / miter_len, miter[1] / miter_len];
-    let denom = miter[1].mul_add(prev_normal[1], miter[0] * prev_normal[0]);
+    let denom = miter[1].fma(prev_normal[1], miter[0] * prev_normal[0]);
     if denom.abs() <= 0.1 {
         return [next_normal[0] * half, next_normal[1] * half];
     }
@@ -151,7 +173,7 @@ fn emit_line_segment(
     let b_outer = line_outer_offset(b_offset, outer_scale);
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
-    let degenerate = dx.mul_add(dx, dy * dy) <= LINE_MIN_LEN_SQ;
+    let degenerate = dx.fma(dx, dy * dy) <= LINE_MIN_LEN_SQ;
     if !degenerate {
         emit(line_segment_vertices(
             [a[0] - left, a[1]],
@@ -299,7 +321,7 @@ fn line_mesh_window(
             let b = line_window_point(points, window, index + 1);
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
-            dx.mul_add(dx, dy * dy) > LINE_MIN_LEN_SQ
+            dx.fma(dx, dy * dy) > LINE_MIN_LEN_SQ
         })
         .count();
     (segment_count != 0).then_some((window, segment_count * LINE_SEGMENT_VERTS, half))
@@ -413,32 +435,33 @@ struct LineStroke {
 impl LineStroke {
     fn new(half: f32, feather: f32, color: [f32; 4]) -> Self {
         let feather = feather.max(0.0);
-        let inner_half = feather.mul_add(-0.5, half).max(f32::EPSILON);
+        let inner_half = feather.fma(-0.5, half).max(f32::EPSILON);
         Self {
             inner_half,
-            outer_scale: feather.mul_add(0.5, half) / inner_half,
+            outer_scale: feather.fma(0.5, half) / inner_half,
             color,
         }
     }
 
-    fn segment(
+    #[inline(always)]
+    fn emit_segment_with_normals(
         self,
-        previous: Option<[f32; 2]>,
+        prev_normal: Option<[f32; 2]>,
+        normal: [f32; 2],
+        next_normal: Option<[f32; 2]>,
         a: [f32; 2],
         b: [f32; 2],
-        next: Option<[f32; 2]>,
         left: f32,
-    ) -> Option<[MeshVertex; LINE_SEGMENT_VERTS]> {
-        let normal = line_normal(a, b, 1.0);
-        let a_offset = previous.map_or_else(
-            || line_normal(a, b, self.inner_half),
-            |previous| line_join(line_normal(previous, a, 1.0), normal, self.inner_half),
-        );
-        let b_offset = next.map_or_else(
-            || line_normal(a, b, self.inner_half),
-            |next| line_join(normal, line_normal(b, next, 1.0), self.inner_half),
-        );
-        let mut vertices = None;
+        out: &mut Vec<MeshVertex>,
+    ) {
+        let a_offset = match prev_normal {
+            None => [normal[0] * self.inner_half, normal[1] * self.inner_half],
+            Some(prev_normal) => line_join(prev_normal, normal, self.inner_half),
+        };
+        let b_offset = match next_normal {
+            None => [normal[0] * self.inner_half, normal[1] * self.inner_half],
+            Some(next_normal) => line_join(normal, next_normal, self.inner_half),
+        };
         emit_line_segment(
             a,
             b,
@@ -448,9 +471,41 @@ impl LineStroke {
             self.outer_scale,
             left,
             self.color,
-            &mut |segment| vertices = Some(segment),
+            &mut |segment| out.extend_from_slice(&segment),
         );
-        vertices
+    }
+
+    #[inline(always)]
+    fn emit_range_points(
+        self,
+        start: usize,
+        end: usize,
+        point_count: usize,
+        left: f32,
+        point: impl Fn(usize) -> [f32; 2],
+        out: &mut Vec<MeshVertex>,
+    ) {
+        if start >= end {
+            return;
+        }
+        out.reserve((end - start) * LINE_SEGMENT_VERTS);
+        let mut a = point(start);
+        let mut b = point(start + 1);
+        let mut prev_normal = start
+            .checked_sub(1)
+            .map(|i| line_normal(point(i), a, 1.0));
+        let mut normal = line_normal(a, b, 1.0);
+        for index in start..end {
+            let next_point = (index + 2 < point_count).then(|| point(index + 2));
+            let next_normal = next_point.map(|next| line_normal(b, next, 1.0));
+            self.emit_segment_with_normals(prev_normal, normal, next_normal, a, b, left, out);
+            if let (Some(next), Some(nn)) = (next_point, next_normal) {
+                a = b;
+                b = next;
+                prev_normal = Some(normal);
+                normal = nn;
+            }
+        }
     }
 }
 
@@ -501,18 +556,33 @@ impl ScrollingLineMesh {
             if self.vertex_offsets.is_empty() {
                 self.vertex_offsets.push(0);
             }
-            for index in first..points.len() - 1 {
-                let previous = index.checked_sub(1).map(|i| points[i]);
-                if let Some(segment) = stroke.segment(
-                    previous,
-                    points[index],
-                    points[index + 1],
-                    points.get(index + 2).copied(),
-                    0.0,
-                ) {
-                    vertices.extend_from_slice(&segment);
+            let seg_end = points.len() - 1;
+            if first < seg_end {
+                let mut prev_normal = first
+                    .checked_sub(1)
+                    .map(|i| line_normal(points[i], points[first], 1.0));
+                let mut normal = line_normal(points[first], points[first + 1], 1.0);
+                for index in first..seg_end {
+                    let a = points[index];
+                    let b = points[index + 1];
+                    let next_normal = points
+                        .get(index + 2)
+                        .map(|&next| line_normal(b, next, 1.0));
+                    stroke.emit_segment_with_normals(
+                        prev_normal,
+                        normal,
+                        next_normal,
+                        a,
+                        b,
+                        0.0,
+                        vertices,
+                    );
+                    self.vertex_offsets.push(vertices.len());
+                    if let Some(nn) = next_normal {
+                        prev_normal = Some(normal);
+                        normal = nn;
+                    }
                 }
-                self.vertex_offsets.push(vertices.len());
             }
             self.stroke = Some(stroke);
         }
@@ -522,15 +592,6 @@ impl ScrollingLineMesh {
             return;
         };
         let point = |i| line_window_point(points, window, i);
-        let edge = |index: usize| {
-            stroke.segment(
-                index.checked_sub(1).map(point),
-                point(index),
-                point(index + 1),
-                (index + 2 < window.point_count).then(|| point(index + 2)),
-                window.left,
-            )
-        };
         let segments = window.point_count - 1;
         let head_end = if window.start == 0 && window.left == 0.0 {
             0
@@ -544,11 +605,20 @@ impl ScrollingLineMesh {
         };
         let start = window.start - usize::from(window.clip_left);
         let range = self.vertex_offsets[start + head_end]..self.vertex_offsets[start + tail_start];
-        self.mesh.set_view(
+        self.mesh.set_view_with(
             range,
             window.left,
-            (0..head_end).filter_map(edge).flatten(),
-            (tail_start..segments).filter_map(edge).flatten(),
+            |out| stroke.emit_range_points(0, head_end, window.point_count, window.left, point, out),
+            |out| {
+                stroke.emit_range_points(
+                    tail_start,
+                    segments,
+                    window.point_count,
+                    window.left,
+                    point,
+                    out,
+                )
+            },
         );
     }
 }
@@ -580,7 +650,7 @@ pub fn build_graph_line_mesh(
         let b = pair[1];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
-        let len = dx.hypot(dy);
+        let len = fast_hypot_f32(dx, dy);
 
         // GraphLine uses (dy, -dx) as its segment normal.
         let offset = [dy / len * half, -dx / len * half];
@@ -609,11 +679,11 @@ pub fn build_graph_line_mesh(
             let base = side * 3;
             vertices[base] = MeshVertex { pos: point, color };
             vertices[base + 1] = MeshVertex {
-                pos: [a[0].mul_add(half, point[0]), a[1].mul_add(half, point[1])],
+                pos: [a[0].fma(half, point[0]), a[1].fma(half, point[1])],
                 color,
             };
             vertices[base + 2] = MeshVertex {
-                pos: [b[0].mul_add(half, point[0]), b[1].mul_add(half, point[1])],
+                pos: [b[0].fma(half, point[0]), b[1].fma(half, point[1])],
                 color,
             };
         }
@@ -624,7 +694,7 @@ pub fn build_graph_line_mesh(
     if points.windows(2).any(|pair| {
         let dx = pair[1][0] - pair[0][0];
         let dy = pair[1][1] - pair[0][1];
-        dx.mul_add(dx, dy * dy) <= LINE_MIN_LEN_SQ
+        dx.fma(dx, dy * dy) <= LINE_MIN_LEN_SQ
     }) {
         return Arc::from([]);
     }
@@ -859,5 +929,46 @@ mod tests {
         let mut expected = None;
         update_line_mesh(&mut expected, &points[..2], 0.0, 32.0, 2.0, 0.5, [0.5; 4]);
         assert_mesh_matches(mesh.as_ref().unwrap(), expected.as_ref().unwrap());
+    }
+
+    #[test]
+    fn fast_hypot_f32_matches_std_hypot() {
+        let samples = [
+            0.0_f32,
+            -0.0,
+            1.0e-40,
+            f32::MIN_POSITIVE,
+            1.0e-6,
+            0.5,
+            1.0,
+            3.0,
+            4.0,
+            1234.5,
+            1.0e20,
+            f32::MAX * 0.5,
+            f32::MAX,
+            -3.0,
+            -f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for &dx in &samples {
+            for &dy in &samples {
+                let actual = fast_hypot_f32(dx, dy);
+                let expected = dx.hypot(dy);
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "expected NaN for ({dx}, {dy}), got {actual}");
+                } else if expected.is_infinite() {
+                    assert_eq!(actual.to_bits(), expected.to_bits(), "inf mismatch for ({dx}, {dy})");
+                } else {
+                    let ulp_diff = actual.to_bits().abs_diff(expected.to_bits());
+                    assert!(
+                        ulp_diff <= 1,
+                        "hypot mismatch for ({dx}, {dy}): actual={actual} expected={expected} ulp={ulp_diff}"
+                    );
+                }
+            }
+        }
     }
 }

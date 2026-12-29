@@ -43,6 +43,19 @@ impl MeshWindow {
         set_edge(&mut self.edges[1], right);
     }
 
+    pub(crate) fn set_view_with(
+        &mut self,
+        range: Range<usize>,
+        offset: f32,
+        fill_left: impl FnOnce(&mut Vec<MeshVertex>),
+        fill_right: impl FnOnce(&mut Vec<MeshVertex>),
+    ) {
+        self.range = range;
+        self.offset = offset;
+        set_edge_with(&mut self.edges[0], fill_left);
+        set_edge_with(&mut self.edges[1], fill_right);
+    }
+
     pub fn clear_view(&mut self) {
         self.range = 0..0;
         self.edges = [None, None];
@@ -83,4 +96,25 @@ fn set_edge(
     edge.clear();
     edge.push(first);
     edge.extend(vertices);
+}
+
+#[inline(always)]
+fn set_edge_with(
+    buffer: &mut Option<Arc<Vec<MeshVertex>>>,
+    fill: impl FnOnce(&mut Vec<MeshVertex>),
+) {
+    if let Some(arc) = buffer.as_mut() {
+        let edge = Arc::make_mut(arc);
+        edge.clear();
+        fill(edge);
+        if edge.is_empty() {
+            *buffer = None;
+        }
+        return;
+    }
+    let mut temp = Vec::new();
+    fill(&mut temp);
+    if !temp.is_empty() {
+        *buffer = Some(Arc::new(temp));
+    }
 }
