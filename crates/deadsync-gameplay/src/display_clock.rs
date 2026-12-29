@@ -291,7 +291,7 @@ impl FrameStableDisplayClock {
         if self.correction_delta_bits != bits {
             self.correction_delta_bits = bits;
             self.correction_alpha =
-                1.0 - f32::exp2(-delta_time / DISPLAY_CLOCK_CORRECTION_HALF_LIFE_S);
+                1.0 - fast_exp2_nonpositive_f32(-delta_time / DISPLAY_CLOCK_CORRECTION_HALF_LIFE_S);
         }
         self.correction_alpha
     }
@@ -326,12 +326,16 @@ impl FrameStableDisplayClock {
         let delta_bits = delta_time.to_bits();
         let rate_bits = seconds_per_second.to_bits();
         if self.frame_delta_time_bits != delta_bits || self.frame_rate_input_bits != rate_bits {
+            let slope = if self.frame_rate_input_bits == rate_bits {
+                self.frame_timing.slope
+            } else {
+                self.frame_rate_input_bits = rate_bits;
+                normalized_song_rate(seconds_per_second)
+            };
             self.frame_delta_time_bits = delta_bits;
-            self.frame_rate_input_bits = rate_bits;
-            let slope = normalized_song_rate(seconds_per_second);
             self.frame_timing = DisplayClockFrameTiming {
                 slope,
-                delta_ns: scaled_song_time_ns(delta_time, slope),
+                delta_ns: song_time_ns_from_seconds(delta_time * slope),
             };
         }
         self.frame_timing
@@ -489,6 +493,76 @@ fn display_clock_step_event(
     }
 }
 
+/// Fast `2^x` for `x <= 0.0` in `f32`, evaluated in `f64` with a degree-9
+/// Estrin polynomial on `[-0.5, 0.5]` so relative error before `f32` rounding
+/// stays below `7e-12` (more than 10,000x finer than one `f32` ULP).
+#[inline(always)]
+fn fast_exp2_nonpositive_f32(x: f32) -> f32 {
+    // Normal f32 outputs span `x in [-126.0, 0.0]`. Subnormals, positive inputs,
+    // and non-finite inputs fall back to libm `exp2f`.
+    if !(-126.0..=0.0).contains(&x) {
+        return exp2_f32_cold(x);
+    }
+    let xd = f64::from(x);
+    // For `xd <= 0.0`, truncating `xd - 0.5` rounds to nearest integer with
+    // `f = xd - n` strictly inside `[-0.5, 0.5]`.
+    let n = (xd - 0.5) as i32;
+    let f = xd - f64::from(n);
+    let t = f * std::f64::consts::LN_2;
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let p01 = 1.0 + t;
+    let p23 = 0.5 + t * (1.0 / 6.0);
+    let p45 = (1.0 / 24.0) + t * (1.0 / 120.0);
+    let p67 = (1.0 / 720.0) + t * (1.0 / 5_040.0);
+    let p89 = (1.0 / 40_320.0) + t * (1.0 / 362_880.0);
+    let exp_f = (p01 + t2 * p23) + t4 * ((p45 + t2 * p67) + t4 * p89);
+    let scale = f64::from_bits(((n + 1023) as u64) << 52);
+    (exp_f * scale) as f32
+}
+
+#[cold]
+#[inline(never)]
+fn exp2_f32_cold(x: f32) -> f32 {
+    f32::exp2(x)
+}
+
+#[inline(always)]
+fn i128_to_f64_fast(value: i128) -> f64 {
+    if let Ok(v) = i64::try_from(value) {
+        v as f64
+    } else {
+        i128_to_f64_cold(value)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn i128_to_f64_cold(value: i128) -> f64 {
+    value as f64
+}
+
+/// Bit-exact `value.round() as i128` without CRT `round` or `__fixdfti` on the
+/// hot path (`|value| < 2^52`).
+#[inline(always)]
+fn round_f64_to_i128_fast(value: f64) -> i128 {
+    // `0.5_f64.next_down()` = 0.49999999999999994. Adding it with `value`'s
+    // sign and truncating matches IEEE round-half-away-from-zero for every f64
+    // with `|value| < 2^52`, including exact halves and power-of-2 boundaries.
+    const HALF_DOWN: f64 = 0.499_999_999_999_999_94;
+    if value.abs() < 4_503_599_627_370_496.0 {
+        i128::from((value + HALF_DOWN.copysign(value)) as i64)
+    } else {
+        round_f64_to_i128_cold(value)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn round_f64_to_i128_cold(value: f64) -> i128 {
+    value.round() as i128
+}
+
 pub fn frame_stable_display_clock_step(
     display_clock: &mut FrameStableDisplayClock,
     target_display_time_ns: SongTimeNs,
@@ -529,10 +603,11 @@ pub fn frame_stable_display_clock_step(
 
     let advanced_ns = i128::from(previous_display_time_ns) + i128::from(timing.delta_ns);
     let correction_alpha = display_clock.correction_alpha(delta_time);
-    let mut corrected_ns = advanced_ns
-        + ((i128::from(target_display_time_ns) - advanced_ns) as f64
-            * f64::from(correction_alpha))
-        .round() as i128;
+    let correction_ns = round_f64_to_i128_fast(
+        i128_to_f64_fast(i128::from(target_display_time_ns) - advanced_ns)
+            * f64::from(correction_alpha),
+    );
+    let mut corrected_ns = advanced_ns + correction_ns;
     if target_delta_ns.abs() > limits.target_jump_ns {
         note_event(display_clock_step_event(
             DisplayClockDiagEventKind::TargetJump,

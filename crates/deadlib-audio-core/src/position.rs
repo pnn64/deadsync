@@ -362,6 +362,15 @@ where
 }
 
 #[inline(always)]
+fn u64_diff_f64(lhs: u64, rhs: u64) -> f64 {
+    if lhs >= rhs {
+        (lhs - rhs) as f64
+    } else {
+        -((rhs - lhs) as f64)
+    }
+}
+
+#[inline(always)]
 fn stream_position_frames_from_callback(
     sample_rate: u32,
     start_frame: u64,
@@ -380,7 +389,7 @@ fn stream_position_frames_from_callback(
     let dt = ((at_nanos - cb_nanos) as f64) * 1e-9;
     // Guarded unsigned differences and integer rates produce finite, nonnegative frames.
     let frames_since_cb = (dt * f64::from(sample_rate)).min(buf_frames as f64);
-    let base_frames = (i128::from(base_frames) - i128::from(start_frame)) as f64;
+    let base_frames = u64_diff_f64(base_frames, start_frame);
     Some((base_frames + frames_since_cb).max(0.0))
 }
 
@@ -404,8 +413,8 @@ fn stream_position_frames_from_anchor_pair(
     // Ordered u64 anchors guarantee positive, finite spans and slope.
     let nanos_span = (later_nanos - earlier_nanos) as f64;
     let frames_per_ns = (later_base_frames - earlier_base_frames) as f64 / nanos_span;
-    let dt_ns = (i128::from(at_nanos) - i128::from(later_nanos)) as f64;
-    let base_frames = (i128::from(later_base_frames) - i128::from(start_frame)) as f64;
+    let dt_ns = u64_diff_f64(at_nanos, later_nanos);
+    let base_frames = u64_diff_f64(later_base_frames, start_frame);
     Some((base_frames + dt_ns * frames_per_ns).max(0.0))
 }
 

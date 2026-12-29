@@ -7668,6 +7668,101 @@ mod tests {
     }
 
     #[test]
+    fn fast_exp2_nonpositive_matches_std_exp2_within_one_ulp() {
+        let mut inputs: Vec<f32> = (-16_000..=100).map(|step| step as f32 * 0.01).collect();
+        inputs.extend_from_slice(&[
+            -0.0,
+            0.0,
+            -f32::MIN_POSITIVE,
+            -1.0e-7,
+            -0.5,
+            -1.0,
+            -125.999,
+            -126.0,
+            -126.001,
+            -149.0,
+            -150.0,
+            0.25,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NAN,
+        ]);
+        for x in inputs {
+            let actual = fast_exp2_nonpositive_f32(x);
+            let expected = if (-126.0..=0.0).contains(&x) {
+                f64::from(x).exp2() as f32
+            } else {
+                x.exp2()
+            };
+            if expected.is_nan() {
+                assert!(actual.is_nan(), "expected NaN for {x}, got {actual}");
+            } else if !(-126.0..=0.0).contains(&x) {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "cold mismatch for {x}");
+            } else {
+                let ulp_diff = actual.to_bits().abs_diff(expected.to_bits());
+                assert!(
+                    ulp_diff <= 1,
+                    "exp2 mismatch for {x}: actual={actual} expected={expected} ulp={ulp_diff}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_f64_to_i128_fast_matches_std_round_across_boundaries() {
+        let mut inputs = vec![
+            0.0_f64,
+            -0.0,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            0.499_999_999_999_999_94,
+            -0.499_999_999_999_999_94,
+            0.5,
+            -0.5,
+            0.500_000_000_000_000_1,
+            -0.500_000_000_000_000_1,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            1.0e18,
+            -1.0e18,
+            1.0e25,
+            -1.0e25,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for exp in 0..=53 {
+            let base = (1u64 << exp) as f64;
+            for sign in [-1.0_f64, 1.0_f64] {
+                let v = sign * base;
+                for candidate in [
+                    v - 0.5,
+                    (v - 0.5).next_down(),
+                    (v - 0.5).next_up(),
+                    v,
+                    v.next_down(),
+                    v.next_up(),
+                    v + 0.5,
+                    (v + 0.5).next_down(),
+                    (v + 0.5).next_up(),
+                ] {
+                    inputs.push(candidate);
+                }
+            }
+        }
+        for value in inputs {
+            assert_eq!(
+                round_f64_to_i128_fast(value),
+                value.round() as i128,
+                "round mismatch for {value:?} (bits={:#x})",
+                value.to_bits()
+            );
+        }
+    }
+
+    #[test]
     fn gameplay_display_clock_state_steps_and_records_diag_events() {
         let mut state = GameplayDisplayClockState::new(song_time_ns_from_seconds(100.0));
 
