@@ -441,7 +441,11 @@ pub trait ThemeSelectCourse: ThemeTransitions {
     ) -> Self::SelectCourseState;
     fn select_course_color_index(state: &Self::SelectCourseState) -> i32;
     fn set_select_course_color_index(state: &mut Self::SelectCourseState, color_index: i32);
-    fn set_select_course_banner_key(state: &mut Self::SelectCourseState, key: Arc<str>);
+    fn set_select_course_banner_key(
+        state: &mut Self::SelectCourseState,
+        loaded: Option<Arc<str>>,
+        had_path: bool,
+    );
     fn select_course_has_selected(state: &Self::SelectCourseState) -> bool;
     fn select_course_start(state: &Self::SelectCourseState) -> Option<Self::SelectCourseStart>;
     fn select_course_allows_late_join(state: &Self::SelectCourseState) -> bool;
@@ -772,8 +776,6 @@ pub trait ThemeSelectMusic: ThemeTransitions {
     type SelectMusicPadIntent;
     type SelectMusicAppliedPadConfig: PartialEq;
 
-    fn resolve_wheel_banner(loaded: Option<Arc<str>>, had_path: bool, color_index: i32) -> Arc<str>;
-
     fn init_select_music_placeholder() -> Self::SelectMusicState;
     fn init_select_music(init_view: Self::SelectMusicInit) -> Self::SelectMusicState;
 
@@ -786,7 +788,11 @@ pub trait ThemeSelectMusic: ThemeTransitions {
         steps_index: usize,
         preferred_difficulty: usize,
     );
-    fn set_select_music_banner_key(state: &mut Self::SelectMusicState, key: Arc<str>);
+    fn set_select_music_banner_key(
+        state: &mut Self::SelectMusicState,
+        loaded: Option<Arc<str>>,
+        had_path: bool,
+    );
     fn set_select_music_cdtitle_key(state: &mut Self::SelectMusicState, key: Option<Arc<str>>);
     fn select_music_banner_path(state: &Self::SelectMusicState) -> Option<PathBuf>;
     fn select_music_video_banner_path(state: &Self::SelectMusicState) -> Option<&Path>;

@@ -132,8 +132,8 @@ impl InstalledSelectCourse {
         self.inner.set_color_index(color_index);
     }
 
-    pub(crate) fn set_banner_key(&mut self, key: Arc<str>) {
-        self.inner.set_banner_key(key);
+    pub(crate) fn set_banner_key(&mut self, loaded: Option<Arc<str>>, had_path: bool) {
+        self.inner.set_banner_key(loaded, had_path);
     }
 
     pub(crate) fn has_selected(&self) -> bool {
@@ -227,7 +227,7 @@ trait SelectCourseRuntimeTrait {
     fn refresh_visual_policy(&mut self, config: &Config);
     fn color_index(&self) -> i32;
     fn set_color_index(&mut self, color_index: i32);
-    fn set_banner_key(&mut self, key: Arc<str>);
+    fn set_banner_key(&mut self, loaded: Option<Arc<str>>, had_path: bool);
     fn has_selected(&self) -> bool;
     fn selected_start(&self) -> Option<PreparedCourseStart>;
     fn allows_late_join(&self) -> bool;
@@ -291,8 +291,8 @@ where
         T::set_select_course_color_index(&mut self.state, color_index);
     }
 
-    fn set_banner_key(&mut self, key: Arc<str>) {
-        T::set_select_course_banner_key(&mut self.state, key);
+    fn set_banner_key(&mut self, loaded: Option<Arc<str>>, had_path: bool) {
+        T::set_select_course_banner_key(&mut self.state, loaded, had_path);
     }
 
     fn has_selected(&self) -> bool {

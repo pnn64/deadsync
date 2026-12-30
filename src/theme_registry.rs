@@ -18,7 +18,6 @@ use super::mounted_theme::{
 };
 use deadsync_config::theme::ThemeFlag;
 use deadsync_theme::color::ThemePalette;
-use deadsync_theme::select_music::ThemeSelectMusic;
 use deadsync_theme::{Theme, ThemeResources, ThemeTransitionAudio, ThemeTransitions};
 use deadsync_theme_openitg::{
     OpenItgIntro, OpenItgPlayerOptions, OpenItgSelectionPresentation, OpenItgSessionEnd,
@@ -210,7 +209,6 @@ const BASE_SELECT_MUSIC: SelectMusicMount = SelectMusicMount {
             SelectMusicRuntimeView::from_host,
         )
     },
-    resolve_wheel_banner: SimplyLoveTheme::resolve_wheel_banner,
 };
 
 const BASE_POST_SONG: PostSongMount = PostSongMount {

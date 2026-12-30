@@ -9010,6 +9010,9 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     ));
     assert!(!select_course_mount.contains("stepchart_label:"));
     assert!(stage_lifecycle.contains("deadsync_theme::select_music::course_stepchart_label("));
+    let select_music_mount = production_source(&shell.join("mounted_select_music.rs"));
+    assert!(!select_music_contract.contains("fn resolve_wheel_banner("));
+    assert!(!select_music_mount.contains("resolve_wheel_banner:"));
     for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
         assert!(
             contains_rust(mount_arm, "post_song: None") && !mount_arm.contains("BASE_POST_SONG"),

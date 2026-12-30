@@ -75,8 +75,13 @@ impl ThemeSelectCourse for SimplyLoveTheme {
         state.active_color_index = color_index;
     }
 
-    fn set_select_course_banner_key(state: &mut Self::SelectCourseState, key: Arc<str>) {
-        state.current_banner_key = key;
+    fn set_select_course_banner_key(
+        state: &mut Self::SelectCourseState,
+        loaded: Option<Arc<str>>,
+        had_path: bool,
+    ) {
+        state.current_banner_key =
+            select_music::resolve_wheel_banner(loaded, had_path, state.active_color_index);
     }
 
     fn select_course_has_selected(state: &Self::SelectCourseState) -> bool {
@@ -225,10 +230,6 @@ impl ThemeSelectMusic for SimplyLoveTheme {
     type SelectMusicPadIntent = PadConfigIntent;
     type SelectMusicAppliedPadConfig = AppliedPadConfig;
 
-    fn resolve_wheel_banner(loaded: Option<Arc<str>>, had_path: bool, color_index: i32) -> Arc<str> {
-        select_music::resolve_wheel_banner(loaded, had_path, color_index)
-    }
-
     fn init_select_music_placeholder() -> Self::SelectMusicState {
         select_music::init_placeholder()
     }
@@ -270,8 +271,13 @@ impl ThemeSelectMusic for SimplyLoveTheme {
         }
     }
 
-    fn set_select_music_banner_key(state: &mut Self::SelectMusicState, key: Arc<str>) {
-        state.current_banner_key = key;
+    fn set_select_music_banner_key(
+        state: &mut Self::SelectMusicState,
+        loaded: Option<Arc<str>>,
+        had_path: bool,
+    ) {
+        state.current_banner_key =
+            select_music::resolve_wheel_banner(loaded, had_path, state.active_color_index);
     }
 
     fn set_select_music_cdtitle_key(state: &mut Self::SelectMusicState, key: Option<Arc<str>>) {

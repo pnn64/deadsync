@@ -90,11 +90,6 @@ impl App {
 
     fn set_banner(&mut self, path: Option<PathBuf>) {
         let course = self.state.screens.current_screen == Screen::SelectCourse;
-        let color_index = if course {
-            self.state.screens.select_course_state.color_index()
-        } else {
-            self.state.screens.select_music_state.color_index()
-        };
         let Some(backend) = self.backend.as_mut() else {
             return;
         };
@@ -112,12 +107,10 @@ impl App {
         let loaded = self
             .dynamic_media
             .set_banner(&mut self.asset_manager, backend, path, fade);
-        let key =
-            (self.state.screens.select_music_mount.resolve_wheel_banner)(loaded, had_path, color_index);
         if course {
-            self.state.screens.select_course_state.set_banner_key(key);
+            self.state.screens.select_course_state.set_banner_key(loaded, had_path);
         } else {
-            self.state.screens.select_music_state.set_banner_key(key);
+            self.state.screens.select_music_state.set_banner_key(loaded, had_path);
         }
     }
 

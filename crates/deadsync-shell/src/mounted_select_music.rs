@@ -69,7 +69,6 @@ pub type SelectMusicRuntimeHost = SelectMusicRuntimeHostView<
 pub struct SelectMusicMount {
     pub init_placeholder: fn(&Config) -> InstalledSelectMusic,
     pub init: fn(SelectMusicInitHostRuntime, &Config) -> InstalledSelectMusic,
-    pub resolve_wheel_banner: fn(Option<Arc<str>>, bool, i32) -> Arc<str>,
 }
 
 pub struct InstalledSelectMusic {
@@ -208,8 +207,8 @@ impl InstalledSelectMusic {
             .set_step_slot(slot, steps_index, preferred_difficulty);
     }
 
-    pub(crate) fn set_banner_key(&mut self, key: Arc<str>) {
-        self.inner.set_banner_key(key);
+    pub(crate) fn set_banner_key(&mut self, loaded: Option<Arc<str>>, had_path: bool) {
+        self.inner.set_banner_key(loaded, had_path);
     }
 
     pub(crate) fn set_cdtitle_key(&mut self, key: Option<Arc<str>>) {
@@ -580,7 +579,7 @@ trait SelectMusicRuntimeTrait {
     fn set_color_index(&mut self, color_index: i32);
     fn step_slots(&self) -> [(usize, usize); 2];
     fn set_step_slot(&mut self, slot: usize, steps_index: usize, preferred_difficulty: usize);
-    fn set_banner_key(&mut self, key: Arc<str>);
+    fn set_banner_key(&mut self, loaded: Option<Arc<str>>, had_path: bool);
     fn set_cdtitle_key(&mut self, key: Option<Arc<str>>);
     fn banner_path(&self) -> Option<PathBuf>;
     fn video_banner_path(&self) -> Option<&Path>;
@@ -764,8 +763,8 @@ where
         T::set_select_music_step_slot(&mut self.state, slot, steps_index, preferred_difficulty);
     }
 
-    fn set_banner_key(&mut self, key: Arc<str>) {
-        T::set_select_music_banner_key(&mut self.state, key);
+    fn set_banner_key(&mut self, loaded: Option<Arc<str>>, had_path: bool) {
+        T::set_select_music_banner_key(&mut self.state, loaded, had_path);
     }
 
     fn set_cdtitle_key(&mut self, key: Option<Arc<str>>) {
