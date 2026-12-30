@@ -360,4 +360,15 @@ impl ThemeResources for StepManiaTheme {
             texture_needs_repeat_sampler: |_| false,
         }
     }
+
+    fn bundled_music_paths() -> impl Iterator<Item = &'static str> {
+        [
+            "assets/media/stepmania-395/company.ogg",
+            "assets/media/stepmania-395/menu.ogg",
+            "assets/media/stepmania-395/name-entry.ogg",
+            "assets/media/stepmania-395/ranking.ogg",
+            "assets/media/stepmania-395/training.ogg",
+        ]
+        .into_iter()
+    }
 }

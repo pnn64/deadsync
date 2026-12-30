@@ -1,5 +1,4 @@
 use super::{App, AppState, CurrentScreen, MAX_PLAYERS};
-use crate::ActiveTheme;
 use crate::screenshot::{
     AutoScreenshotEvalResult, AutoScreenshotFrameContext, PendingScreenshotResult,
     ScreenshotFlowError, ScreenshotSongInfo, append_screenshot_overlay_actors,
@@ -9,7 +8,6 @@ use crate::screenshot::{
 use deadlib_present::actors::Actor;
 use deadlib_present::space;
 use deadsync_profile::compat as profile;
-use deadsync_theme::evaluation::ThemeEvaluation;
 use deadsync_theme::views::EvaluationView;
 use deadlib_log::{info, warn};
 use std::time::Instant;
@@ -63,7 +61,7 @@ impl App {
         let screens = &mut self.state.screens;
         let on_evaluation = screens.current_screen == CurrentScreen::Evaluation;
         let intro_settled = on_evaluation && {
-            let view = ActiveTheme::evaluation_capture_view(&screens.evaluation_state);
+            let view = screens.evaluation_state.capture_view();
             screens.stage_presentation.evaluation_intro_settled(view.elapsed, view.overview)
         };
         let capture = &mut screens.evaluation_capture;
@@ -71,8 +69,7 @@ impl App {
             AutoScreenshotFrameContext {
                 screen: screens.current_screen,
                 already_taken: capture.taken,
-                ready: intro_settled
-                    && ActiveTheme::evaluation_capture_ready(&screens.evaluation_state),
+                ready: intro_settled && screens.evaluation_state.capture_ready(),
                 mask: if on_evaluation { mask } else { 0 },
             },
             capture.results.iter().flatten().copied(),

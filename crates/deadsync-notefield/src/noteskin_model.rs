@@ -6,7 +6,7 @@ use deadlib_math::Fma;
 use deadlib_math::{Mat4 as Matrix4, Vec3 as Vector3, Vec4};
 use deadlib_present::actors::{
     Actor, ActorMeshId, ActorResourceArena, ActorTextureId, FlatDraw, FlatMeshVertices,
-    FlatTexturedMesh, MeshEnvironment, MeshTexture, SizeSpec,
+    FlatTexturedMesh, MeshEnvironment, MeshSphereMap, MeshTexture, SizeSpec,
 };
 use deadlib_present::compose::flat_mesh_supports_affine_placement;
 use deadlib_present::texture::TextureContext;
@@ -1087,13 +1087,15 @@ fn mesh_environment(
         additive_uv[axis] += delta * span;
         additive_uv[axis + 2] += delta * span;
     }
-    MeshEnvironment {
-        sampler: None,
-        camera: None,
-        transform,
-        additive_texture,
-        additive_uv,
-    }
+    MeshEnvironment::sphere_map(
+        None,
+        MeshSphereMap {
+            camera: None,
+            transform,
+            additive_texture,
+            additive_uv,
+        },
+    )
 }
 
 #[inline(always)]
@@ -1635,7 +1637,9 @@ pub fn noteskin_model_actor_from_draw_depth_sorted_affine_cached_geometry<S: Not
         geom_cache_key,
         local_transform,
         model_environment(slot, affine, draw.texture_seconds, uv_rect).map(|mut environment| {
-            environment.transform = local_transform;
+            if let Some(sphere) = environment.sphere.as_deref_mut() {
+                sphere.transform = local_transform;
+            }
             environment
         }),
         uv_scale,
@@ -2431,14 +2435,16 @@ mod tests {
             assert_eq!(actual.uv_offset, expected.uv_offset);
             let actual_environment = actual.environment.unwrap();
             let expected_environment = expected.environment.unwrap();
-            assert_eq!(actual_environment.additive_texture, expected_environment.additive_texture);
+            let actual_sphere = actual_environment.sphere.as_deref().unwrap();
+            let expected_sphere = expected_environment.sphere.as_deref().unwrap();
+            assert_eq!(actual_sphere.additive_texture, expected_sphere.additive_texture);
             assert_eq!(
-                actual_environment.additive_uv.map(f32::to_bits),
-                expected_environment.additive_uv.map(f32::to_bits),
+                actual_sphere.additive_uv.map(f32::to_bits),
+                expected_sphere.additive_uv.map(f32::to_bits),
             );
             assert_eq!(
-                matrix_bits(actual_environment.transform),
-                matrix_bits(expected_environment.transform),
+                matrix_bits(actual_sphere.transform),
+                matrix_bits(expected_sphere.transform),
             );
         }
         assert_eq!(cached.flat_model_draws.len(), 1);

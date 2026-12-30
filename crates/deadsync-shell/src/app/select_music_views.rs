@@ -1,19 +1,19 @@
 use super::{App, MusicWheelDisplayPolicy, post_step_sync_needed};
+use crate::mounted_theme::{
+    SelectMusicRequestlineRuntime, SelectMusicRuntimeHost, SelectMusicSessionRuntime,
+    SelectMusicWheelToken,
+};
 use deadsync_config as config;
 use deadsync_online::score_compat as scores;
 use deadsync_profile as profile_data;
 use deadsync_profile_gameplay::stage_scores::scorebox_pane_filter;
-use deadsync_theme::views::AudioPlaybackView;
-#[cfg(test)]
-use deadsync_theme_simply_love::screens::select_course;
 use deadsync_theme::Screen as CurrentScreen;
-use deadsync_theme_simply_love::screens::select_music;
-use deadsync_theme_simply_love::views::{
+use deadsync_theme::select_music::{
     SelectMusicDownloadView, SelectMusicLeaderboardRequest, SelectMusicLeaderboardSideView,
-    SelectMusicLeaderboardView, SelectMusicPadProfileView, SelectMusicPolicyView,
-    SelectMusicProfileView, SelectMusicRequestlineView, SelectMusicRuntimeView,
-    SelectMusicScoreboxRequest, SelectMusicSessionView, SelectMusicSettingsView,
+    SelectMusicLeaderboardView, SelectMusicPadProfileView, SelectMusicProfileView,
+    SelectMusicScoreboxRequest,
 };
+use deadsync_theme::views::AudioPlaybackView;
 use std::{sync::Arc, time::Instant};
 
 /// Config-generation policy for Select Music's frame-time view preparation.
@@ -21,14 +21,10 @@ use std::{sync::Arc, time::Instant};
 /// only resolved inputs needed by the active screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct SelectMusicFramePolicy {
-    view: SelectMusicPolicyView,
     wheel: MusicWheelDisplayPolicy,
     pane_filter: deadsync_score::SelectMusicScoreboxFilter,
-    sync_graph_mode: config::theme::SyncGraphMode,
-    sync_graph_orientation: null_or_die::GraphOrientation,
-    sync_graph_origin: config::null_or_die::GraphOrigin,
-    arrow_bounce_offset: f32,
-    sync_confidence_percent: u8,
+    show_scorebox: bool,
+    scorebox_cycle_enabled: bool,
     enable_groovestats: bool,
     enable_arrowcloud: bool,
     auto_populate_gs_scores: bool,
@@ -91,7 +87,7 @@ fn has_new_requests(
 
 #[derive(Debug)]
 pub(super) struct MusicWheelRuntimeKey {
-    source: select_music::MusicWheelRuntimeToken,
+    source: SelectMusicWheelToken,
     profile_snapshot: Arc<profile_data::MusicProfileSnapshot>,
     display: MusicWheelDisplayPolicy,
     favorites_generation: u64,
@@ -100,7 +96,7 @@ pub(super) struct MusicWheelRuntimeKey {
 
 impl MusicWheelRuntimeKey {
     fn new(
-        source: select_music::MusicWheelRuntimeToken,
+        source: SelectMusicWheelToken,
         profile_snapshot: &Arc<profile_data::MusicProfileSnapshot>,
         display: MusicWheelDisplayPolicy,
     ) -> Self {
@@ -115,7 +111,7 @@ impl MusicWheelRuntimeKey {
 
     fn matches(
         &self,
-        source: select_music::MusicWheelRuntimeToken,
+        source: SelectMusicWheelToken,
         profile_snapshot: &Arc<profile_data::MusicProfileSnapshot>,
         display: MusicWheelDisplayPolicy,
     ) -> bool {
@@ -253,15 +249,14 @@ impl LeaderboardRuntimeKey {
 
 impl SelectMusicFramePolicy {
     pub(super) fn from_config(config: &config::app_config::Config) -> Self {
+        let pane_filter = scorebox_pane_filter(config);
         Self {
-            view: crate::select_music::policy_view(config),
             wheel: MusicWheelDisplayPolicy::from_config(config),
-            pane_filter: scorebox_pane_filter(config),
-            sync_graph_mode: config.null_or_die_sync_graph,
-            sync_graph_orientation: config.null_or_die_graph_orientation,
-            sync_graph_origin: config.null_or_die_graph_origin,
-            arrow_bounce_offset: -10.0 * config.global_offset_seconds,
-            sync_confidence_percent: config.null_or_die_confidence_percent,
+            pane_filter,
+            show_scorebox: config.show_select_music_scorebox,
+            scorebox_cycle_enabled: deadsync_score::select_music_scorebox_filter_has_any(
+                pane_filter,
+            ),
             enable_groovestats: config.enable_groovestats,
             enable_arrowcloud: config.enable_arrowcloud,
             auto_populate_gs_scores: config.auto_populate_gs_scores,
@@ -269,20 +264,9 @@ impl SelectMusicFramePolicy {
             requestline: RequestlinePolicy::from_config(config),
         }
     }
-
-    const fn settings_view(self) -> SelectMusicSettingsView {
-        SelectMusicSettingsView {
-            arrow_bounce_offset: self.arrow_bounce_offset,
-            policy: self.view,
-            sync_graph_mode: self.sync_graph_mode,
-            sync_graph_orientation: self.sync_graph_orientation,
-            sync_graph_origin: self.sync_graph_origin,
-            sync_confidence_percent: self.sync_confidence_percent,
-        }
-    }
 }
 
-fn pad_in_play(session: SelectMusicSessionView, pad: usize) -> bool {
+fn pad_in_play(session: SelectMusicSessionRuntime, pad: usize) -> bool {
     match session.play_style {
         profile_data::PlayStyle::Double
         | profile_data::PlayStyle::Versus
@@ -335,8 +319,11 @@ impl App {
         if self.state.screens.current_screen != CurrentScreen::SelectMusic {
             return;
         }
-        let source =
-            select_music::music_wheel_runtime_token(&self.state.screens.select_music_state);
+        let source = self
+            .state
+            .screens
+            .select_music_state
+            .music_wheel_runtime_token();
         let synced = self.select_music_wheel_key.as_ref().map(|key| key.source);
         if !post_step_sync_needed(synced, source) {
             return;
@@ -346,20 +333,21 @@ impl App {
 
     fn select_music_pad_profiles(
         &mut self,
-        session: SelectMusicSessionView,
+        session: SelectMusicSessionRuntime,
     ) -> Option<[Vec<SelectMusicPadProfileView>; 2]> {
         let state = &self.state.screens.select_music_state;
-        if !select_music::pad_profile_menu_visible(state) {
+        if !state.pad_profile_menu_visible() {
             return None;
         }
 
+        let smx_pads = state.smx_pads();
         let active: [bool; 2] =
-            std::array::from_fn(|pad| state.smx_pads[pad].connected && pad_in_play(session, pad));
+            std::array::from_fn(|pad| smx_pads[pad].connected && pad_in_play(session, pad));
         for pad in 0..2 {
             if !active[pad] {
                 continue;
             }
-            let smx = &state.smx_pads[pad];
+            let smx = &smx_pads[pad];
             if self
                 .pad_config_sync
                 .profiles_stale(pad, smx.pad_type.as_deref())
@@ -388,8 +376,8 @@ impl App {
             };
             !pad_profile_rows_match(
                 configs,
-                &state.smx_pads[pad].serial,
-                select_music::pad_profile_rows(state, pad),
+                &smx_pads[pad].serial,
+                state.pad_profile_rows(pad),
             )
         });
         changed.then(|| {
@@ -397,7 +385,7 @@ impl App {
                 if !active[pad] {
                     return Vec::new();
                 }
-                let serial = &state.smx_pads[pad].serial;
+                let serial = &smx_pads[pad].serial;
                 self.pad_config_sync
                     .profiles_for(pad)
                     .iter()
@@ -416,10 +404,10 @@ impl App {
     fn select_music_requestline_view(
         &mut self,
         policy: RequestlinePolicy,
-    ) -> Option<SelectMusicRequestlineView> {
+    ) -> Option<SelectMusicRequestlineRuntime> {
         let resend = self.select_music_settings_rebuild;
         if !policy.enabled {
-            return resend.then_some(SelectMusicRequestlineView {
+            return resend.then_some(SelectMusicRequestlineRuntime {
                 enabled: false,
                 side: policy.side,
                 visual: policy.visual,
@@ -445,7 +433,7 @@ impl App {
         if queue.is_some() {
             key.seen.clone_from(&queue);
         }
-        Some(SelectMusicRequestlineView {
+        Some(SelectMusicRequestlineRuntime {
             enabled: true,
             side: policy.side,
             visual: policy.visual,
@@ -455,17 +443,24 @@ impl App {
         })
     }
 
-    pub(super) fn sync_select_music_runtime_view(&mut self, mut policy: SelectMusicFramePolicy) {
+    pub(super) fn sync_select_music_runtime_view(&mut self, policy: SelectMusicFramePolicy) {
         if self.state.screens.current_screen != CurrentScreen::SelectMusic {
             return;
         }
         // Device hotplug can enable the shared pad editor without changing the
         // cached configuration policy or requiring the FSR option.
-        policy.view.fsr_profiles |= deadsync_reflex::connected();
+        let reflex_connected = deadsync_reflex::connected();
+        if self.select_music_reflex_connected != reflex_connected {
+            self.select_music_reflex_connected = reflex_connected;
+            self.select_music_settings_rebuild = true;
+        }
         let now = Instant::now();
         let lobby = self.select_music_lobby.refresh_if_dirty(now);
-        let downloads_visible =
-            select_music::downloads_overlay_visible(&self.state.screens.select_music_state);
+        let downloads_visible = self
+            .state
+            .screens
+            .select_music_state
+            .downloads_overlay_visible();
         let downloads = if downloads_visible {
             let last_generation = if self.select_music_downloads_visible {
                 self.select_music_download_generation
@@ -493,8 +488,11 @@ impl App {
             None
         };
         let requestline = self.select_music_requestline_view(policy.requestline);
-        let shop_visible =
-            select_music::srpg_shop_overlay_visible(&self.state.screens.select_music_state);
+        let shop_visible = self
+            .state
+            .screens
+            .select_music_state
+            .srpg_shop_overlay_visible();
         let srpg_shop = if shop_visible {
             let last_generation = if self.select_music_shop_visible {
                 self.select_music_shop_generation
@@ -517,8 +515,7 @@ impl App {
         } else {
             0.0
         };
-        let scorebox_enabled = policy.view.presentation.show_scorebox
-            && policy.view.presentation.scorebox_cycle_enabled;
+        let scorebox_enabled = policy.show_scorebox && policy.scorebox_cycle_enabled;
         let profile_policy = (
             policy.enable_groovestats,
             policy.enable_arrowcloud,
@@ -533,19 +530,31 @@ impl App {
                 .expect("Select Music profile snapshot should be warmed"),
         );
         let profile_view = &profile_snapshot.scorebox;
-        let scorebox_request =
-            select_music::scorebox_runtime_request(&self.state.screens.select_music_state);
-        let leaderboard_request =
-            select_music::leaderboard_runtime_request(&self.state.screens.select_music_state);
-        let music_wheel_source =
-            select_music::music_wheel_runtime_token(&self.state.screens.select_music_state);
+        let scorebox_request = self
+            .state
+            .screens
+            .select_music_state
+            .scorebox_runtime_request();
+        let leaderboard_request = self
+            .state
+            .screens
+            .select_music_state
+            .leaderboard_runtime_request();
+        let music_wheel_source = self
+            .state
+            .screens
+            .select_music_state
+            .music_wheel_runtime_token();
         let music_wheel_dirty = self.select_music_wheel_rebuild
             || self.select_music_wheel_key.as_ref().is_none_or(|key| {
                 !key.matches(music_wheel_source, &profile_snapshot, policy.wheel)
             });
         let music_wheel = music_wheel_dirty.then(|| {
-            let request =
-                select_music::music_wheel_runtime_request(&self.state.screens.select_music_state);
+            let request = self
+                .state
+                .screens
+                .select_music_state
+                .music_wheel_runtime_request();
             self.select_music_wheel_key = Some(MusicWheelRuntimeKey::new(
                 music_wheel_source,
                 &profile_snapshot,
@@ -672,7 +681,7 @@ impl App {
             view
         });
         self.select_music_score_views_rebuild = false;
-        let session_view = SelectMusicSessionView {
+        let session_view = SelectMusicSessionRuntime {
             play_style: profile_view.play_style,
             player_side: profile_view.player_side,
             joined: profile_view.sides.each_ref().map(|side| side.joined),
@@ -695,13 +704,22 @@ impl App {
                 .map(|id| id.as_ref().map(Arc::clone)),
         });
         let favorites = (profile_views_dirty
-            && select_music::local_profile_ids(&self.state.screens.select_music_state)
+            && self
+                .state
+                .screens
+                .select_music_state
+                .local_profile_ids()
                 != &profile_snapshot.local_profile_ids)
             .then(deadsync_profile::runtime_favorite_snapshot);
         let pad_profiles = self.select_music_pad_profiles(session_view);
+        let show_random_entries = self
+            .state
+            .screens
+            .wheel(CurrentScreen::SelectMusic)
+            .is_some_and(|selection| selection.show_random_entries());
         let settings = self
             .select_music_settings_rebuild
-            .then(|| policy.settings_view());
+            .then(|| (self.frame_config.clone(), reflex_connected, show_random_entries));
         self.select_music_settings_rebuild = false;
         let unlock_status_generation =
             deadsync_online::runtime::unlock_download_status_generation();
@@ -720,9 +738,10 @@ impl App {
                 self.select_music_ready_reload_generation = generation;
                 dirs
             });
-        select_music::sync_runtime_view(
-            &mut self.state.screens.select_music_state,
-            SelectMusicRuntimeView {
+        self.state
+            .screens
+            .select_music_state
+            .sync_runtime_view(SelectMusicRuntimeHost {
                 session,
                 profiles,
                 favorites,
@@ -740,8 +759,7 @@ impl App {
                 leaderboard,
                 unlock_downloads_available,
                 ready_song_reload_dirs,
-            },
-        );
+            });
     }
 }
 
@@ -784,14 +802,14 @@ mod tests {
 
     #[test]
     fn pad_profile_activity_matches_play_style() {
-        let single = SelectMusicSessionView {
+        let single = SelectMusicSessionRuntime {
             joined: [true, false],
             ..Default::default()
         };
         assert!(pad_in_play(single, 0));
         assert!(!pad_in_play(single, 1));
 
-        let double = SelectMusicSessionView {
+        let double = SelectMusicSessionRuntime {
             play_style: profile_data::PlayStyle::Double,
             joined: [true, false],
             ..Default::default()
@@ -802,6 +820,8 @@ mod tests {
 
     #[test]
     fn post_step_wheel_sources_detect_selection_advance() {
+        use deadsync_theme_simply_love::screens::{select_course, select_music};
+
         let mut music = select_music::init_placeholder();
         let synced = select_music::music_wheel_runtime_token(&music);
 
@@ -828,8 +848,7 @@ mod tests {
         let config = config::app_config::Config {
             translated_titles: false,
             machine_bar_color: config::theme::MachineBarColor::Transparent,
-            global_offset_seconds: 0.025,
-            null_or_die_confidence_percent: 91,
+            show_select_music_scorebox: false,
             enable_groovestats: false,
             enable_arrowcloud: false,
             auto_populate_gs_scores: true,
@@ -842,12 +861,11 @@ mod tests {
         };
 
         let policy = SelectMusicFramePolicy::from_config(&config);
-        assert_eq!(policy.view, crate::select_music::policy_view(&config));
+        assert!(!policy.show_scorebox);
+        assert!(policy.scorebox_cycle_enabled);
         assert!(!policy.wheel.translated_titles);
         assert!(policy.wheel.song_bg_dimmed);
         assert!(policy.wheel.section_bg_dimmed);
-        assert!((policy.arrow_bounce_offset + 0.25).abs() <= f32::EPSILON);
-        assert_eq!(policy.sync_confidence_percent, 91);
         assert!(!policy.enable_groovestats);
         assert!(!policy.enable_arrowcloud);
         assert!(policy.auto_populate_gs_scores);

@@ -11,11 +11,12 @@
 //! gameplay uses too.
 
 use crate::graphics::RenderAssets;
+use crate::mounted_content_browser::BrowserPreviewSkinModels;
+use deadlib_image::RgbaImage;
 use deadlib_render::Backend;
 use deadlib_render_core::SamplerDesc;
 use deadsync_assets::noteskin::{self, Noteskin, Style};
-use deadsync_theme_simply_love::screens::content_browser::{self as browser, PreviewSkinModels};
-use deadlib_image::RgbaImage;
+use deadsync_assets::noteskin_preview;
 use std::sync::{Arc, mpsc};
 
 /// Decoded textures the worker may hold ready ahead of the uploads. Small, so
@@ -26,7 +27,7 @@ const DECODED_AHEAD: usize = 2;
 /// What the worker hands over, in order: the skin, each texture, then done.
 /// The geometry is boxed: it is far bigger than any other message.
 enum Loaded {
-    Skin(Arc<Noteskin>, Box<PreviewSkinModels>),
+    Skin(Arc<Noteskin>, BrowserPreviewSkinModels),
     Texture(String, Arc<RgbaImage>, SamplerDesc),
     Done,
     Failed(String),
@@ -41,7 +42,7 @@ pub(super) struct Service {
     loading: Option<mpsc::Receiver<Loaded>>,
     skin: Option<Arc<Noteskin>>,
     /// The skin's model geometry, until the browser takes it.
-    models: Option<PreviewSkinModels>,
+    models: Option<BrowserPreviewSkinModels>,
     /// Every texture the window draws with is resident.
     ready: bool,
     /// The textures the window draws with, as uploaded.
@@ -111,7 +112,7 @@ impl Service {
             match rx.try_recv() {
                 Ok(Loaded::Skin(skin, models)) => {
                     self.skin = Some(skin);
-                    self.models = Some(*models);
+                    self.models = Some(models);
                 }
                 Ok(Loaded::Texture(key, image, sampler)) => {
                     // Up already -- gameplay's, with gameplay's sampler -- stays.
@@ -147,7 +148,7 @@ impl Service {
 
     /// The ready skin's model geometry, handed over once: the browser keeps
     /// it from then on.
-    pub(super) fn take_models(&mut self) -> Option<PreviewSkinModels> {
+    pub(super) fn take_models(&mut self) -> Option<BrowserPreviewSkinModels> {
         if !self.ready {
             return None;
         }
@@ -159,8 +160,9 @@ impl Service {
 /// decode its textures one at a time as the application thread takes them.
 /// Stops at the first send nobody is waiting for.
 fn load(name: &str, tx: &mpsc::SyncSender<Loaded>) {
+    const PREVIEW_COLS: usize = 4;
     let style = Style {
-        num_cols: 4,
+        num_cols: PREVIEW_COLS,
         num_players: 1,
     };
     let skin = match noteskin::load_itg_skin_cached(&style, name) {
@@ -170,12 +172,9 @@ fn load(name: &str, tx: &mpsc::SyncSender<Loaded>) {
             return;
         }
     };
-    let textures = browser::preview_skin_textures(&skin);
-    let models = browser::preview_skin_models(&skin);
-    if tx
-        .send(Loaded::Skin(Arc::clone(&skin), Box::new(models)))
-        .is_err()
-    {
+    let textures = noteskin_preview::preview_skin_textures(&skin, PREVIEW_COLS);
+    let models = noteskin_preview::preview_skin_models(&skin, PREVIEW_COLS);
+    if tx.send(Loaded::Skin(Arc::clone(&skin), models)).is_err() {
         return;
     }
     for (key, model) in textures {
@@ -251,7 +250,7 @@ mod tests {
         let Ok(Loaded::Skin(skin, _)) = rx.recv() else {
             panic!("the skin comes first");
         };
-        let wanted: Vec<String> = browser::preview_skin_textures(&skin)
+        let wanted: Vec<String> = noteskin_preview::preview_skin_textures(&skin, 4)
             .iter()
             .map(|(key, _)| deadsync_assets::textures::canonical_texture_key(key.as_ref()))
             .collect();

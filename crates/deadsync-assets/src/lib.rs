@@ -7,6 +7,7 @@ pub mod gameplay_stage;
 pub mod language;
 pub mod media_cache;
 pub mod noteskin;
+pub mod noteskin_preview;
 pub mod present_dsl;
 pub mod progress;
 pub mod screenshot;

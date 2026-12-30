@@ -279,7 +279,8 @@ pub(crate) fn compose_notefield_feedback<S, F>(
     let current_beat = prepared.current_beat;
     let field_zoom = prepared.field_zoom;
     let spacing_multiplier = request.visual.spacing_multiplier;
-    let measure_column_xs = &notes.measure_column_xs;
+    let columns = notes.columns();
+    let measure_column_xs = &columns.measure_column_xs;
 
     compose_column_feedback(
         hud_draws,
@@ -316,9 +317,9 @@ pub(crate) fn compose_notefield_feedback<S, F>(
 
     let receptor = notes.receptor;
     let tap_explosion = notes.tap_explosion;
-    let col_offsets = &notes.unzoomed_col_offsets;
-    let invert_distances = &notes.invert_distances;
-    let tornado_bounds = &notes.tornado_bounds;
+    let col_offsets = &columns.unzoomed_col_offsets;
+    let invert_distances = &columns.invert_distances;
+    let tornado_bounds = &columns.tornado_bounds;
     let beat_factor = notes.beat_factor;
     let mut lane_base_zooms = [0.0; MAX_COLS];
     let mut lane_spline_zooms = [[1.0; 3]; MAX_COLS];
@@ -410,7 +411,7 @@ pub(crate) fn compose_notefield_feedback<S, F>(
         lane_rotations_x[local_col] = rx;
         lane_rotations_y[local_col] = ry;
         lane_rotations[local_col] = confusion_rotation_deg;
-        let mut center = if let Some(offsets) = &notes.static_note_x_offsets {
+        let mut center = if let Some(offsets) = &columns.static_note_x_offsets {
             [
                 0.0 + offsets[local_col],
                 receptor_y + effects.move_y + effects.tipsy_y,
@@ -425,11 +426,11 @@ pub(crate) fn compose_notefield_feedback<S, F>(
                 &col_offsets[..num_cols],
                 &invert_distances[..num_cols],
                 &tornado_bounds[..num_cols],
-                &notes.tornado_lane_caches[..num_cols],
-                &notes.move_x_offsets[..num_cols],
+                &columns.tornado_lane_caches[..num_cols],
+                &columns.move_x_offsets[..num_cols],
                 effects.move_y,
                 &notes.note_x_params,
-                notes.tiny_spacing_scale,
+                columns.tiny_spacing_scale,
                 effects.tipsy_y,
             )
         };
@@ -1052,7 +1053,7 @@ mod tests {
         }
     }
 
-    fn style() -> NotefieldHudStyle {
+    const fn style() -> NotefieldHudStyle {
         NotefieldHudStyle {
             field_feedback: None,
             judgment_normal_y: -30.0,
@@ -1343,16 +1344,21 @@ mod tests {
                 assert_eq!(actual.field, expected.field);
                 let actual_notes = actual.notes.as_ref().unwrap();
                 assert_eq!(actual_notes.target_arrow_px, arrow_px);
-                assert_eq!(actual_notes.col_offsets, expected_notes.col_offsets);
                 assert_eq!(
-                    actual_notes.measure_column_xs,
-                    expected_notes.measure_column_xs
+                    actual_notes.columns().col_offsets,
+                    expected_notes.columns().col_offsets
+                );
+                assert_eq!(
+                    actual_notes.columns().measure_column_xs,
+                    expected_notes.columns().measure_column_xs
                 );
                 assert_eq!(
                     actual_notes
+                        .columns()
                         .static_note_x_offsets
                         .map(|offsets| offsets.map(f32::to_bits)),
                     expected_notes
+                        .columns()
                         .static_note_x_offsets
                         .map(|offsets| offsets.map(f32::to_bits)),
                 );
@@ -1432,6 +1438,8 @@ mod tests {
         }
     }
 
+    const TEST_STYLE: NotefieldHudStyle = style();
+
     fn request<'a>(
         noteskin: &'a NoteskinRuntime<TestSlot>,
         timing: &'a TimingData,
@@ -1444,7 +1452,7 @@ mod tests {
         total_cols: usize,
     ) -> NotefieldComposeRequest<'a, TestSlot> {
         NotefieldComposeRequest {
-            hud_style: style(),
+            hud_style: &TEST_STYLE,
             timing_labels: &[],
             placement,
             view: ViewOverride::default(),
@@ -1782,8 +1790,10 @@ mod tests {
             .into_iter()
             .flat_map(|mode| [(mode, false), (mode, true)])
         {
+            let mut styled_hud = style();
+            styled_hud.field_feedback = styled.then_some(&LABEL_STYLE);
             let mut req = request(&ns, &timing, &[], &hides, FieldPlacement::P1, 0, 1, 2, 2);
-            req.hud_style.field_feedback = styled.then_some(&LABEL_STYLE);
+            req.hud_style = &styled_hud;
             req.options.combo_visible = true;
             req.capture_requests = capture;
             let prepared = prepare_notefield(&req).expect("two-column HUD geometry");
@@ -2452,8 +2462,8 @@ mod tests {
             for (col, lane) in lanes.iter().enumerate() {
                 let visual = &request.visual.visual;
                 let mut params = gameplay_visual_effect_params(visual, col);
-                params.col_x = notes.unzoomed_col_offsets[col];
-                params.tornado_z_bounds = notes.tornado_z_bounds[col];
+                params.col_x = notes.columns().unzoomed_col_offsets[col];
+                params.tornado_z_bounds = notes.columns().tornado_z_bounds[col];
                 let direct = crate::lane_note_transform_cache(beat, params);
                 assert_eq!(
                     lane.offset_y.to_bits(),
@@ -4585,7 +4595,7 @@ mod tests {
                 ["note", "note", "mine"],
             );
             // Empty spline lanes produce the same inputs and select the general sampler.
-            prepared.splines = Some([Default::default(); MAX_COLS]);
+            prepared.splines = Some(crate::compose::PreparedSplines::owned_default());
             assert_eq!(format!("{plain:?}"), format!("{:?}", compose(&prepared)));
         }
     }
@@ -6605,6 +6615,7 @@ mod tests {
                                             .notes
                                             .as_ref()
                                             .expect("prepared notes")
+                                            .columns()
                                             .col_offsets[col]
                                             + x_at(0.0))
                                             * 0.5;
@@ -6932,8 +6943,12 @@ mod tests {
                             let row_extra = if square { -amount * 32.0 } else { 0.0 };
                             let expected_receptor_x = prepared.field.playfield_center_x
                                 + prepared.column_x_offsets[col]
-                                + (prepared.notes.as_ref().expect("prepared notes").col_offsets
-                                    [col]
+                                + (prepared
+                                    .notes
+                                    .as_ref()
+                                    .expect("prepared notes")
+                                    .columns()
+                                    .col_offsets[col]
                                     + row_extra)
                                     * 0.5;
                             assert!((receptor[0] - expected_receptor_x).abs() < 0.0001);
@@ -7612,7 +7627,10 @@ mod tests {
             request.visual.visual.shrink_linear = value("linear");
             let mut prepared = prepare_notefield(&request).expect("prepared spline");
             assert!(prepared.column_splines(0).is_none());
-            let columns = prepared.splines.get_or_insert_with(Default::default);
+            let columns = prepared
+                .splines
+                .get_or_insert_with(crate::compose::PreparedSplines::owned_default)
+                .as_mut_slice();
             columns[0].zoom = deadsync_gameplay::SongLuaPositionSpline {
                 enabled: value("mode") != 0.0,
                 absolute: value("mode") == 2.0,

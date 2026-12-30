@@ -210,7 +210,9 @@ impl<T> EventLoop<T> {
         let mut timeout = 0;
         loop {
             let result = unsafe { (hub.api.pump)(hub.ptr, self.core.reader.as_raw_fd(), timeout) };
-            hub.wake.waiting.store(false, SeqCst);
+            if timeout != 0 {
+                hub.wake.waiting.store(false, SeqCst);
+            }
             if result < 0 {
                 return Err(EventLoopError("Window server disconnected".into()));
             }
@@ -265,7 +267,8 @@ impl<T> EventLoop<T> {
                 let redraw = {
                     let windows = self.core.windows.borrow();
                     let w = &windows[index];
-                    (w.live.load(Acquire) && w.redraw.swap(false, AcqRel)).then_some(w.id)
+                    (w.live.load(Acquire) && w.redraw.load(Acquire) && w.redraw.swap(false, AcqRel))
+                        .then_some(w.id)
                 };
                 if let Some(id) = redraw {
                     app.window_event(&active, id, WindowEvent::RedrawRequested);
@@ -279,15 +282,9 @@ impl<T> EventLoop<T> {
             if active.exit.get() {
                 break;
             }
-            timeout = match active.flow.get() {
-                ControlFlow::Poll => 0,
-                ControlFlow::Wait => -1,
-                ControlFlow::WaitUntil(t) => t
-                    .saturating_duration_since(Instant::now())
-                    .as_nanos()
-                    .min(i64::MAX as u128) as i64,
-            };
-            if timeout != 0 {
+            let flow = active.flow.get();
+            timeout = 0;
+            if !matches!(flow, ControlFlow::Poll) {
                 hub.wake.waiting.store(true, SeqCst);
                 if self
                     .queue
@@ -306,7 +303,21 @@ impl<T> EventLoop<T> {
                         .iter()
                         .any(|w| w.redraw.load(SeqCst) || !w.live.load(SeqCst))
                 {
-                    timeout = 0;
+                    hub.wake.waiting.store(false, SeqCst);
+                    continue;
+                }
+                // Queue contention and the final redraw check count against
+                // the absolute deadline. Only arm a sleep for the time left.
+                timeout = match flow {
+                    ControlFlow::Poll => unreachable!(),
+                    ControlFlow::Wait => -1,
+                    ControlFlow::WaitUntil(t) => t
+                        .saturating_duration_since(Instant::now())
+                        .as_nanos()
+                        .min(i64::MAX as u128) as i64,
+                };
+                if timeout == 0 {
+                    hub.wake.waiting.store(false, SeqCst);
                 }
             }
         }

@@ -2,7 +2,8 @@ use crate::act;
 use crate::fonts::machine_font_key;
 use crate::i18n::tr;
 use crate::screens::gameplay::{GameplayCoreState, GameplayScreenView};
-use deadlib_present::actors::Actor;
+use super::FRAME_TEXT_GOLF_BASE;
+use deadlib_present::actors::{Actor, InlineText, TextContent};
 use deadlib_present::cache::{TextCache, cached_text, text_cache_with_capacity};
 use deadsync_config::theme::MachineFont;
 use deadsync_core::input::MAX_PLAYERS;
@@ -13,7 +14,6 @@ use std::cell::{Cell, RefCell};
 
 thread_local! {
     static PAR_TEXT: RefCell<TextCache<(Option<u64>, u64)>> = RefCell::new(text_cache_with_capacity(128));
-    static FEEDBACK_TEXT: RefCell<TextCache<(u32, u64)>> = RefCell::new(text_cache_with_capacity(128));
 }
 
 pub(crate) const COLOR: [f32; 4] = [0.2, 0.8, 0.2, 1.0];
@@ -140,18 +140,15 @@ pub(crate) fn push_feedback(
     }
     let alpha = ((0.7 - age) / 0.3).clamp(0.0, 1.0);
     let t = (strokes as f32 / 65.0).clamp(0.0, 1.0).sqrt();
-    let text = cached_text(
-        &FEEDBACK_TEXT,
-        (strokes, crate::i18n::revision()),
-        256,
-        || {
-            if strokes == 0 {
-                tr("Golf", "Ace").to_string()
-            } else {
-                format!("+{strokes}")
-            }
-        },
-    );
+    let text = if strokes == 0 {
+        TextContent::Shared(tr("Golf", "Ace"))
+    } else {
+        // A plus sign and all ten u32 digits fit without formatting a String.
+        let mut text = InlineText::new();
+        let fits = text.push_ascii(b'+') && text.push_u32(strokes);
+        debug_assert!(fits);
+        TextContent::frame_inline_slot(text, FRAME_TEXT_GOLF_BASE + u8::from(side == PlayerSide::P2))
+    };
     // Match the Lua's P1/P2 offsets and Common Normal font. Scale with the
     // counter when it moves into the smaller step-statistics layout.
     let scale = score_zoom / 0.5;
@@ -205,6 +202,18 @@ mod tests {
             assert_eq!(content.as_str(), "Par");
             assert_eq!(*offset, [84.0, 65.5]);
             assert_eq!(*scale, [0.5; 2]);
+        }
+    }
+
+    #[test]
+    fn stroke_feedback_uses_distinct_prepared_slots_even_for_maximum_strokes() {
+        for (i, side) in [PlayerSide::P1, PlayerSide::P2].into_iter().enumerate() {
+            let mut actors = Vec::new();
+            push_feedback(&mut actors, u32::MAX, 0.0, side, [0.0; 2], 0.5);
+            let Actor::Text { content, .. } = &actors[0] else { panic!("feedback") };
+            assert_eq!(content.as_str(), "+4294967295");
+            assert!(matches!(content, TextContent::FrameInline { slot, .. }
+                if *slot == FRAME_TEXT_GOLF_BASE + i as u8));
         }
     }
 

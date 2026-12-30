@@ -1,5 +1,4 @@
 use super::App;
-use crate::ActiveTheme;
 use crate::input::{
     GameplayQueuedEvent, GameplayRawKeyEvent, GameplayRawKeyRouteContext, PreScreenInputContext,
     PreScreenInputRoute, QueuedInputBatchState, QueuedInputEventRoute, QueuedInputFlushPlan,
@@ -9,10 +8,7 @@ use crate::input::{
 use deadsync_config as config;
 use deadsync_gameplay::RawKeyAction;
 use deadsync_input::{self as logical_input, InputEvent};
-use deadsync_theme::evaluation::ThemeEvaluation;
-use deadsync_theme::profile_picker::ThemeProfilePicker;
 use deadsync_theme::app_requests::AppEffect as ThemeEffect;
-use deadsync_theme_simply_love::screens;
 use deadsync_theme::Screen as CurrentScreen;
 use std::error::Error;
 use deadlib_window::event_loop::ActiveEventLoop;
@@ -285,7 +281,7 @@ impl App {
                 | CurrentScreen::ConfigurePads
         ) {
             let mut menu_ev = ev;
-            menu_ev.action = screens::input::menu_action(
+            menu_ev.action = logical_input::menu_action(
                 ev.action,
                 config::runtime::get().game_flag,
                 input_policy.only_dedicated_menu_buttons,
@@ -298,9 +294,7 @@ impl App {
             }
         }
         let evaluation_test_input_active = current_screen == CurrentScreen::Evaluation
-            && ActiveTheme::evaluation_test_input_pane_active(
-                &self.state.screens.evaluation_state,
-            );
+            && self.state.screens.evaluation_state.test_input_pane_active();
         match pre_screen_input_route(
             ev.pressed,
             ev.action,
@@ -357,35 +351,31 @@ impl App {
         }
         if current_screen == CurrentScreen::SelectProfile {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            ActiveTheme::handle_profile_picker_input(
-                &mut self.state.screens.select_profile_state,
-                &ev,
-                &mut self.theme_effect_scratch,
-            );
+            self.state
+                .screens
+                .select_profile_state
+                .handle_input(&ev, &mut self.theme_effect_scratch);
             return self.drain_theme_effects(event_loop);
         }
         if current_screen == CurrentScreen::ArrowCloudLogin {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            screens::arrowcloud_login::handle_input(
-                &mut self.state.screens.arrowcloud_login_state,
-                &ev,
-                &mut self.theme_effect_scratch,
-            );
+            self.state
+                .screens
+                .arrowcloud_login_state
+                .handle_input(&ev, &mut self.theme_effect_scratch);
             return self.drain_theme_effects(event_loop);
         }
         if current_screen == CurrentScreen::GrooveStatsLogin {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            screens::groovestats_login::handle_input(
-                &mut self.state.screens.groovestats_login_state,
-                &ev,
-                &mut self.theme_effect_scratch,
-            );
+            self.state
+                .screens
+                .groovestats_login_state
+                .handle_input(&ev, &mut self.theme_effect_scratch);
             return self.drain_theme_effects(event_loop);
         }
         if current_screen == CurrentScreen::SelectMusic {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            screens::select_music::handle_input(
-                &mut self.state.screens.select_music_state,
+            self.state.screens.select_music_state.handle_input(
                 &ev,
                 self.state.shell.interaction.controls().shift(),
                 &mut self.theme_effect_scratch,
@@ -394,25 +384,22 @@ impl App {
         }
         if current_screen == CurrentScreen::SelectCourse {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            screens::select_course::handle_input(
-                &mut self.state.screens.select_course_state,
-                &ev,
-                &mut self.theme_effect_scratch,
-            );
+            self.state
+                .screens
+                .select_course_state
+                .handle_input(&ev, &mut self.theme_effect_scratch);
             return self.drain_theme_effects(event_loop);
         }
         if current_screen == CurrentScreen::Options {
             debug_assert!(self.theme_effect_scratch.is_empty());
             let change = self.updater_view.refresh();
-            screens::options::sync_updater_panels(
-                &mut self.state.screens.options_state,
+            self.state.screens.options_state.sync_updater_panels(
                 self.updater_view.view(),
                 change.update,
                 change.ffmpeg,
                 change.workshop,
             );
-            screens::options::handle_input(
-                &mut self.state.screens.options_state,
+            self.state.screens.options_state.handle_input(
                 &self.asset_manager,
                 self.updater_view.view(),
                 &ev,
@@ -433,20 +420,18 @@ impl App {
         }
         if current_screen == CurrentScreen::OverscanAdjustment {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            screens::overscan_adjustment::handle_input(
-                &mut self.state.screens.overscan_adjustment_state,
-                &ev,
-                &mut self.theme_effect_scratch,
-            );
+            self.state
+                .screens
+                .overscan_adjustment_state
+                .handle_input(&ev, &mut self.theme_effect_scratch);
             return self.drain_theme_effects(event_loop);
         }
         if current_screen == CurrentScreen::SmxAssignPads {
             debug_assert!(self.theme_effect_scratch.is_empty());
-            screens::smx_assign::handle_input(
-                &mut self.state.screens.smx_assign_state,
-                &ev,
-                &mut self.theme_effect_scratch,
-            );
+            self.state
+                .screens
+                .smx_assign_state
+                .handle_input(&ev, &mut self.theme_effect_scratch);
             return self.drain_theme_effects(event_loop);
         }
         let action = match self.state.screens.current_screen {
@@ -456,48 +441,30 @@ impl App {
                 self.state.screens.menu_state.handle_input(&ev)
             }
             CurrentScreen::SelectProfile => unreachable!("Select Profile uses the flat buffer"),
-            CurrentScreen::SelectColor => {
-                screens::select_color::handle_input(self.state.screens.select_color_mut(), &ev)
-            }
+            CurrentScreen::SelectColor => self.state.screens.select_color_mut().handle_input(&ev),
             CurrentScreen::ArrowCloudLogin | CurrentScreen::GrooveStatsLogin => {
                 unreachable!("QR login input uses the flat buffer")
             }
-            CurrentScreen::SelectStyle => {
-                screens::select_style::handle_input(&mut self.state.screens.select_style_state, &ev)
+            CurrentScreen::SelectStyle => self.state.screens.select_style_state.handle_input(&ev),
+            CurrentScreen::SelectPlayMode => {
+                self.state.screens.select_play_mode_state.handle_input(&ev)
             }
-            CurrentScreen::SelectPlayMode => screens::select_mode::handle_input(
-                &mut self.state.screens.select_play_mode_state,
-                &ev,
-            ),
-            CurrentScreen::ProfileLoad => {
-                screens::profile_load::handle_input(&mut self.state.screens.profile_load_state, &ev)
-            }
+            CurrentScreen::ProfileLoad => self.state.screens.profile_load_state.handle_input(&ev),
             CurrentScreen::Options => unreachable!("Options input routed directly"),
-            CurrentScreen::ContentBrowser => screens::content_browser::handle_input(
-                &mut self.state.screens.content_browser_state,
-                &ev,
-            ),
-            CurrentScreen::Credits => {
-                screens::credits::handle_input(&mut self.state.screens.credits_state, &ev)
-            }
-            CurrentScreen::ManageLocalProfiles => screens::manage_local_profiles::handle_input(
-                &mut self.state.screens.manage_local_profiles_state,
-                &ev,
-            ),
-            CurrentScreen::Mappings => {
-                screens::mappings::handle_input(&mut self.state.screens.mappings_state, &ev)
-            }
-            CurrentScreen::Input => {
-                screens::input::handle_input(&mut self.state.screens.input_state, &ev)
-            }
-            CurrentScreen::ConfigurePads => screens::pad_config::handle_input(
-                &mut self.state.screens.pad_config_state,
+            CurrentScreen::ContentBrowser => self.state.screens.content_browser_state.handle_input(&ev),
+            CurrentScreen::Credits => self.state.screens.credits_state.handle_input(&ev),
+            CurrentScreen::ManageLocalProfiles => self
+                .state
+                .screens
+                .manage_local_profiles_state
+                .handle_input(&ev),
+            CurrentScreen::Mappings => self.state.screens.mappings_state.handle_input(&ev),
+            CurrentScreen::Input => self.state.screens.input_state.handle_input(&ev),
+            CurrentScreen::ConfigurePads => self.state.screens.pad_config_state.handle_input(
                 &ev,
                 self.state.shell.interaction.controls().shift(),
             ),
-            CurrentScreen::TestLights => {
-                screens::test_lights::handle_input(&mut self.state.screens.test_lights_state, &ev)
-            }
+            CurrentScreen::TestLights => self.state.screens.test_lights_state.handle_input(&ev),
             CurrentScreen::OverscanAdjustment => {
                 unreachable!("Overscan Adjustment input uses the flat buffer")
             }
@@ -507,10 +474,7 @@ impl App {
                 unreachable!("Select Course input uses the flat buffer")
             }
             CurrentScreen::PlayerOptions => unreachable!("Player Options input routed directly"),
-            CurrentScreen::Evaluation => ActiveTheme::handle_evaluation_input(
-                &mut self.state.screens.evaluation_state,
-                &ev,
-            ),
+            CurrentScreen::Evaluation => self.state.screens.evaluation_state.handle_input(&ev),
             screen @ (CurrentScreen::EvaluationSummary
             | CurrentScreen::Initials
             | CurrentScreen::GameOver)
@@ -522,21 +486,31 @@ impl App {
                 let num_stages = self.post_select_display_stage_count(
                     config::runtime::get().show_course_individual_scores,
                 );
-                screens::evaluation_summary::handle_input(
-                    &mut self.state.screens.evaluation_summary_state,
-                    num_stages,
-                    &ev,
-                )
+                self.state
+                    .screens
+                    .post_song
+                    .as_mut()
+                    .map_or(ThemeEffect::None, |post_song| {
+                        post_song.evaluation_summary.handle_input(num_stages, &ev)
+                    })
             }
-            CurrentScreen::Initials => {
-                screens::initials::handle_input(&mut self.state.screens.initials_state, &ev)
-            }
-            CurrentScreen::GameOver => {
-                screens::gameover::handle_input(&mut self.state.screens.gameover_state, &ev)
-            }
-            CurrentScreen::Sandbox => {
-                screens::sandbox::handle_input(&mut self.state.screens.sandbox_state, &ev)
-            }
+            CurrentScreen::Initials => self
+                .state
+                .screens
+                .post_song
+                .as_mut()
+                .map_or(ThemeEffect::None, |post_song| {
+                    post_song.initials.handle_input(&ev)
+                }),
+            CurrentScreen::GameOver => self
+                .state
+                .screens
+                .post_song
+                .as_mut()
+                .map_or(ThemeEffect::None, |post_song| {
+                    post_song.gameover.handle_input(&ev)
+                }),
+            CurrentScreen::Sandbox => self.state.screens.sandbox_state.handle_input(&ev),
             CurrentScreen::Init => {
                 use logical_input::VirtualAction;
                 let startup = &mut self.state.screens.startup_load;

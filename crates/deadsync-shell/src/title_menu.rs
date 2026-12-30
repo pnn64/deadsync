@@ -3,12 +3,11 @@
 use crate::{ThemeScreen as Screen, TransitionState};
 use deadlib_platform::input::RawKeyboardEvent;
 use deadlib_present::actors::Actor;
+use deadsync_config::app_config::Config;
 use deadsync_input::InputEvent;
 use deadsync_theme::app_requests::{AppEffect, AppInputResult};
 use deadsync_theme::main_menu::{MainMenuFrame, MainMenuPhase, MenuBackgroundMovie, ThemeMainMenu};
-use deadsync_theme_simply_love::views::SimplyLoveVisualPolicyView;
 
-type Policy = SimplyLoveVisualPolicyView;
 type Runtime = crate::main_menu::MainMenuRuntimeView;
 
 pub struct InstalledMenu {
@@ -16,7 +15,11 @@ pub struct InstalledMenu {
 }
 
 impl InstalledMenu {
-    pub fn mount<T>(color_index: i32, policy: fn(Policy) -> T::MenuVisualPolicy) -> Self
+    pub fn mount<T>(
+        color_index: i32,
+        config: &Config,
+        policy: fn(&Config) -> T::MenuVisualPolicy,
+    ) -> Self
     where
         T: ThemeMainMenu<
                 Screen = Screen,
@@ -26,12 +29,17 @@ impl InstalledMenu {
                 MenuRawKey = RawKeyboardEvent,
             > + 'static,
         T::MenuState: 'static,
+        T::MenuVisualPolicy: Copy + 'static,
         for<'a> T::EntryContext<'a>: Default,
     {
-        Self::mount_state::<T>(T::init_menu(color_index), policy)
+        Self::mount_state::<T>(T::init_menu(color_index), config, policy)
     }
 
-    pub fn mount_state<T>(state: T::MenuState, policy: fn(Policy) -> T::MenuVisualPolicy) -> Self
+    pub fn mount_state<T>(
+        state: T::MenuState,
+        config: &Config,
+        policy: fn(&Config) -> T::MenuVisualPolicy,
+    ) -> Self
     where
         T: ThemeMainMenu<
                 Screen = Screen,
@@ -41,11 +49,21 @@ impl InstalledMenu {
                 MenuRawKey = RawKeyboardEvent,
             > + 'static,
         T::MenuState: 'static,
+        T::MenuVisualPolicy: Copy + 'static,
         for<'a> T::EntryContext<'a>: Default,
     {
+        let cached_policy = policy(config);
         Self {
-            title: Box::new(MountedTitle::<T> { state, policy }),
+            title: Box::new(MountedTitle::<T> {
+                state,
+                policy,
+                cached_policy,
+            }),
         }
+    }
+
+    pub(crate) fn refresh_visual_policy(&mut self, config: &Config) {
+        self.title.refresh_visual_policy(config);
     }
 
     pub(crate) fn background_movie(&self) -> Option<MenuBackgroundMovie> {
@@ -110,7 +128,7 @@ impl InstalledMenu {
     pub(crate) fn push_actors(
         &self,
         actors: &mut Vec<Actor>,
-        frame: MainMenuFrame<'_, Screen, Policy>,
+        frame: MainMenuFrame<'_, Screen, ()>,
     ) {
         self.title.push_actors(actors, frame);
     }
@@ -119,13 +137,13 @@ impl InstalledMenu {
         &self,
         actors: &mut Vec<Actor>,
         transition: &TransitionState,
-        policy: Policy,
     ) {
-        self.title.push_exit_overlay(actors, transition, policy);
+        self.title.push_exit_overlay(actors, transition);
     }
 }
 
 trait TitlePresentation {
+    fn refresh_visual_policy(&mut self, config: &Config);
     fn background_movie(&self) -> Option<MenuBackgroundMovie>;
     fn entry_transition(&self) -> (Vec<Actor>, f32);
     fn exit_transition(&self, target: Screen) -> (Vec<Actor>, f32);
@@ -138,18 +156,14 @@ trait TitlePresentation {
     fn update(&mut self, dt: f32, phase: MainMenuPhase) -> AppEffect;
     fn input(&mut self, input: &InputEvent) -> AppEffect;
     fn raw_key(&mut self, key: &RawKeyboardEvent) -> AppInputResult;
-    fn push_actors(&self, actors: &mut Vec<Actor>, frame: MainMenuFrame<'_, Screen, Policy>);
-    fn push_exit_overlay(
-        &self,
-        actors: &mut Vec<Actor>,
-        transition: &TransitionState,
-        policy: Policy,
-    );
+    fn push_actors(&self, actors: &mut Vec<Actor>, frame: MainMenuFrame<'_, Screen, ()>);
+    fn push_exit_overlay(&self, actors: &mut Vec<Actor>, transition: &TransitionState);
 }
 
 struct MountedTitle<T: ThemeMainMenu> {
     state: T::MenuState,
-    policy: fn(Policy) -> T::MenuVisualPolicy,
+    policy: fn(&Config) -> T::MenuVisualPolicy,
+    cached_policy: T::MenuVisualPolicy,
 }
 
 impl<T> TitlePresentation for MountedTitle<T>
@@ -161,8 +175,12 @@ where
             MenuInput = InputEvent,
             MenuRawKey = RawKeyboardEvent,
         >,
+    T::MenuVisualPolicy: Copy,
     for<'a> T::EntryContext<'a>: Default,
 {
+    fn refresh_visual_policy(&mut self, config: &Config) {
+        self.cached_policy = (self.policy)(config);
+    }
     fn background_movie(&self) -> Option<MenuBackgroundMovie> {
         T::MENU_BACKGROUND_MOVIE
     }
@@ -211,7 +229,7 @@ where
         T::handle_menu_raw_key(&mut self.state, key)
     }
 
-    fn push_actors(&self, actors: &mut Vec<Actor>, frame: MainMenuFrame<'_, Screen, Policy>) {
+    fn push_actors(&self, actors: &mut Vec<Actor>, frame: MainMenuFrame<'_, Screen, ()>) {
         T::push_menu_actors(
             actors,
             &self.state,
@@ -220,18 +238,13 @@ where
                 background_key: frame.background_key,
                 alpha_multiplier: frame.alpha_multiplier,
                 transition: frame.transition,
-                visual_policy: (self.policy)(frame.visual_policy),
+                visual_policy: self.cached_policy,
             },
         );
     }
 
-    fn push_exit_overlay(
-        &self,
-        actors: &mut Vec<Actor>,
-        transition: &TransitionState,
-        policy: Policy,
-    ) {
-        T::push_menu_exit_overlay(actors, &self.state, transition, (self.policy)(policy));
+    fn push_exit_overlay(&self, actors: &mut Vec<Actor>, transition: &TransitionState) {
+        T::push_menu_exit_overlay(actors, &self.state, transition, self.cached_policy);
     }
 }
 
@@ -246,8 +259,9 @@ mod tests {
 
     #[test]
     fn installed_title_menus_request_profile_selection_from_p2() {
+        let config = Config::default();
         for flag in ThemeFlag::CHOICES {
-            let mut menu = (crate::theme_registry::mount(flag).title)(2);
+            let mut menu = (crate::theme_registry::mount(flag).title)(2, &config);
             let now = Instant::now();
             let start = InputEvent::new(
                 VirtualAction::p2_start,

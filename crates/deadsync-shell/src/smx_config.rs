@@ -68,35 +68,38 @@ pub fn smx_gif_catalog_view() -> SmxGifCatalogView {
     }
 }
 
-pub fn apply_smx_underglow() {
+pub fn apply_smx_underglow(underglow_rgba: fn(i32, bool) -> [[f32; 4]; 2]) {
     let cfg = deadsync_config::runtime::get();
     if !cfg.smx_input || !cfg.smx_underglow_theme {
         return;
     }
 
     let lone_pad = deadsync_smx::get_info(0).connected ^ deadsync_smx::get_info(1).connected;
-    let colors = deadsync_theme_simply_love::color::underglow_rgba(cfg.theme_color, lone_pad);
+    let colors = underglow_rgba(cfg.theme_color, lone_pad);
     deadsync_smx::set_platform_lights_grb(cfg.smx_underglow_grb);
     deadsync_smx::set_platform_lights_solid(deadsync_smx::platform_light_colors_from_srgb(colors));
 }
 
-pub fn set_smx_underglow_theme(enabled: bool) {
+pub fn set_smx_underglow_theme(
+    enabled: bool,
+    underglow_rgba: fn(i32, bool) -> [[f32; 4]; 2],
+) {
     if deadsync_config::runtime_update::update_smx_underglow_theme(enabled) && enabled {
-        apply_smx_underglow();
+        apply_smx_underglow(underglow_rgba);
     }
 }
 
-pub fn set_smx_underglow_grb(grb: bool) {
+pub fn set_smx_underglow_grb(grb: bool, underglow_rgba: fn(i32, bool) -> [[f32; 4]; 2]) {
     if !deadsync_config::runtime_update::update_smx_underglow_grb(grb) {
         return;
     }
     deadsync_smx::set_platform_lights_grb(grb);
-    apply_smx_underglow();
+    apply_smx_underglow(underglow_rgba);
 }
 
-pub fn set_theme_color(index: i32) {
+pub fn set_theme_color(index: i32, underglow_rgba: fn(i32, bool) -> [[f32; 4]; 2]) {
     if deadsync_config::runtime_update::update_theme_color(index) {
-        apply_smx_underglow();
+        apply_smx_underglow(underglow_rgba);
     }
 }
 

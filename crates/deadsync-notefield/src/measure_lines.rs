@@ -24,7 +24,7 @@ pub enum MeasureLineMode {
 pub(crate) struct MeasureComposeRequest<'a, 'travel> {
     pub mode: MeasureLineMode,
     pub show_cues: bool,
-    pub hud_style: NotefieldHudStyle,
+    pub hud_style: &'a NotefieldHudStyle,
     pub column_xs: &'a [f32],
     pub column_dirs: &'a [f32],
     pub column_receptor_ys: &'a [f32],
@@ -539,7 +539,7 @@ fn append_group_lines(
     };
     let y_min = -crate::style::MEASURE_LINE_OVERSCAN_Y;
     let y_max = request.screen_height + crate::style::MEASURE_LINE_OVERSCAN_Y;
-    let start = (request.current_beat / plan.line_step).floor() as i64;
+    let start = crate::hud::fast_floor_f32(request.current_beat / plan.line_step) as i64;
     let mut backward_cursor = edit_cursor;
     let mut forward_cursor = edit_cursor;
     let mut beat_cache = BeatTimeCache::new(request.travel.timing());
@@ -763,7 +763,7 @@ pub(crate) fn compose_measure_lines(
     }
     let plan = measure_line_plan(&request);
     let groups = measure_groups(&request);
-    let start = (request.current_beat / plan.line_step).floor() as i64;
+    let start = crate::hud::fast_floor_f32(request.current_beat / plan.line_step) as i64;
     let edit_cursor = plan.edit.then(|| {
         let row = start
             .checked_mul(i64::from(plan.edit_candidate_step_rows))
@@ -819,7 +819,7 @@ mod tests {
         MiniIndicatorStyle,
     };
 
-    fn style() -> NotefieldHudStyle {
+    const fn style() -> NotefieldHudStyle {
         NotefieldHudStyle {
             field_feedback: None,
             judgment_normal_y: -30.0,
@@ -1073,10 +1073,11 @@ mod tests {
         column_receptor_ys: &'a [f32],
     ) -> MeasureComposeRequest<'a, 'travel> {
         static COLUMN_XS: [f32; 4] = [-96.0, -32.0, 32.0, 96.0];
+        const TEST_STYLE: NotefieldHudStyle = style();
         MeasureComposeRequest {
             mode,
             show_cues: false,
-            hud_style: style(),
+            hud_style: &TEST_STYLE,
             column_xs: &COLUMN_XS,
             column_dirs,
             column_receptor_ys,

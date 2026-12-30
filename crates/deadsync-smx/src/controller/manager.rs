@@ -8,8 +8,9 @@ use crate::controller::device::{SmxDevice, SmxEvent, SmxInfo};
 use crate::controller::protocol::{
     BYTES_PER_PAD_16, BYTES_PER_PAD_25, ENUMERATION_INTERVAL_SECONDS, LEDS_PER_PANEL_16,
     LEDS_PER_PANEL_25, LEGACY_LIGHTS_PAYLOAD_SIZE, LIGHTS_FRAME_INTERVAL,
-    LIGHTS_LEGACY_COMMAND_DELAY, NUM_PANELS, PANEL_TEST_REFRESH_SECONDS, PLATFORM_STRIP_LEDS,
-    SERIAL_SIZE, SMX_USB_PRODUCT_ID, SMX_USB_PRODUCT_STRING, SMX_USB_VENDOR_ID,
+    LIGHTS_LEGACY_COMMAND_DELAY, NUM_PANELS, OPEN_RETRY_SECONDS, PANEL_TEST_REFRESH_SECONDS,
+    PLATFORM_STRIP_LEDS, SERIAL_SIZE, SMX_USB_PRODUCT_ID, SMX_USB_PRODUCT_STRING,
+    SMX_USB_VENDOR_ID,
 };
 
 /// Panel-side diagnostic test modes.
@@ -148,8 +149,9 @@ struct ManagerState {
     last_input_state: [u16; 2],
     always_fire_input: bool,
 
-    // Paths that failed to open (removed when the device disappears from enumeration).
-    failed_paths: Vec<String>,
+    // Paths that failed to open, with the time of the last attempt. Retried
+    // after `OPEN_RETRY_SECONDS`; removed when the device opens or disappears.
+    failed_paths: Vec<(String, Instant)>,
 
     // Optional user-pinned serial->slot assignment, index = desired slot
     // (0 = P1, 1 = P2). When both connected pads' serials are covered by this,
@@ -775,7 +777,7 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
     // Clear failed paths that are no longer in the enumeration (device was unplugged).
     state
         .failed_paths
-        .retain(|p| devs.iter().any(|d| d.path == *p));
+        .retain(|(p, _)| devs.iter().any(|d| d.path == *p));
 
     for dev_info in devs {
         if dev_info.path.is_empty() {
@@ -786,7 +788,13 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
             continue;
         }
 
-        if state.failed_paths.contains(&dev_info.path) {
+        let failed = state
+            .failed_paths
+            .iter()
+            .position(|(p, _)| *p == dev_info.path);
+        if let Some(i) = failed
+            && state.failed_paths[i].1.elapsed().as_secs_f64() < OPEN_RETRY_SECONDS
+        {
             continue;
         }
 
@@ -803,21 +811,34 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
             break;
         };
 
-        deadlib_log::info!("Opening SMX device: {}", dev_info.path);
+        // Retries stay quiet so a device that never opens can't flood the log.
+        if failed.is_none() {
+            deadlib_log::info!("Opening SMX device: {}", dev_info.path);
+        }
         // Open the path twice: a dedicated read handle for the poll thread and a
         // dedicated write handle for the main thread, so a read never waits
         // behind a blocking write. (macOS needs the macos-shared-device feature
         // for the second open; Linux/Windows already allow shared opens.)
         let devices = {
             let enumerator = shared.enumerator.lock().unwrap();
-            // First (read) open. A failure here means the device can't be opened
-            // at all, so mark the path failed to avoid re-open spam (original
-            // behavior).
+            // First (read) open. This can fail for a moment after power-on:
+            // on Linux the hidraw node appears before udev has granted access
+            // to it. Remember the attempt and try again later.
             let read_device = match enumerator.open(&dev_info.path) {
                 Ok(d) => d,
                 Err(e) => {
-                    deadlib_log::error!("Error opening device {} (read): {e}", dev_info.path);
-                    state.failed_paths.push(dev_info.path.clone());
+                    match failed {
+                        Some(i) => state.failed_paths[i].1 = Instant::now(),
+                        None => {
+                            deadlib_log::error!(
+                                "Error opening device {} (read), will retry: {e}",
+                                dev_info.path
+                            );
+                            state
+                                .failed_paths
+                                .push((dev_info.path.clone(), Instant::now()));
+                        }
+                    }
                     continue;
                 }
             };
@@ -838,6 +859,10 @@ fn attempt_connections(shared: &Arc<ManagerShared>) {
             };
             (read_device, write_device)
         };
+        if let Some(i) = failed {
+            deadlib_log::info!("SMX device {} opened on retry", dev_info.path);
+            state.failed_paths.remove(i);
+        }
         let (read_device, write_device) = devices;
 
         let input_cb = {
@@ -1217,10 +1242,13 @@ fn generate_serial() -> [u8; SERIAL_SIZE] {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{SmxManager, capture_dir_from_value, override_should_swap};
+    use crate::controller::connection::{HidDevice, HidDeviceInfo, HidEnumerator};
     use crate::controller::device::SmxInfo;
+    use crate::controller::error::SmxError;
     use crate::controller::protocol::BYTES_PER_PAD_25;
     use crate::controller::test_helpers::{FakeDevice, FakeEnumerator};
 
@@ -1271,6 +1299,39 @@ mod tests {
         let sent = light_frames(&pad);
         let most = start.elapsed().as_secs_f64() * 30.0 + 1.0;
         assert!(sent >= 2 && sent as f64 <= most, "{sent} of {most}");
+    }
+
+    /// Refuses the first open, like a hidraw node udev hasn't chmodded yet.
+    struct DeniedOnce {
+        inner: FakeEnumerator,
+        denied: AtomicBool,
+    }
+
+    impl HidEnumerator for DeniedOnce {
+        fn enumerate(&self, vid: u16, pid: u16) -> Vec<HidDeviceInfo> {
+            self.inner.enumerate(vid, pid)
+        }
+
+        fn open(&self, path: &str) -> Result<Box<dyn HidDevice>, SmxError> {
+            if !self.denied.swap(true, Ordering::Relaxed) {
+                return Err(SmxError::NotConnected);
+            }
+            self.inner.open(path)
+        }
+    }
+
+    #[test]
+    fn failed_open_is_retried_without_replug() {
+        let enumerator = DeniedOnce {
+            inner: FakeEnumerator::new(vec![("pad".into(), FakeDevice::new_auto(false, 5))]),
+            denied: AtomicBool::new(false),
+        };
+        let manager = SmxManager::new(Box::new(enumerator), |_| {});
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !manager.get_info(0).connected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(manager.get_info(0).connected);
     }
 
     #[test]

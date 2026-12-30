@@ -1,10 +1,11 @@
+use crate::mounted_pad_config::PadCommand;
 use deadsync_input::fsr::BackendKind;
 use deadsync_input::fsr::PadDeviceId;
 use deadsync_input_fsr::Monitor;
 use deadsync_profile::pad_config::{self, PadConfigProfile};
 use deadsync_profile::pad_config_sync::PadConfigSync;
 use deadsync_theme::Screen as Screen;
-use deadsync_theme_simply_love::screens::pad_config::{PadCommand, ProfileListEntry};
+use deadsync_theme::views::PadProfileEntry as ProfileListEntry;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PadConfigFsrTarget {

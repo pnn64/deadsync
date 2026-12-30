@@ -1442,6 +1442,16 @@ where
         }
     }
 
+    /// Borrow pre-settled options directly when available to avoid copying the
+    /// full `NotefieldPlayerOptions` (~1.3 KB) per player per frame.
+    #[inline(always)]
+    pub fn settled_notefield_player_options(&self, player: usize) -> Option<&NotefieldPlayerOptions> {
+        if player >= self.setup.num_players || player >= MAX_PLAYERS {
+            return None;
+        }
+        self.mods.settled_notefield_options[player].as_ref()
+    }
+
     #[inline]
     pub fn notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
         if player >= self.setup.num_players || player >= MAX_PLAYERS {
@@ -1454,6 +1464,8 @@ where
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn resolve_notefield_player_options(&self, player: usize) -> NotefieldPlayerOptions {
         let profile = &self.profiles_runtime.profiles[player];
         let (base_cleared, visual) = self.current_visual_overrides(player);

@@ -34,6 +34,7 @@ struct SlotState {
     retired_input: Option<RetiredInputTime>,
     due_at: Option<Instant>,
     scheduled_ix: u32,
+    active_ix: usize,
     epoch: u32,
 }
 
@@ -44,6 +45,7 @@ impl Default for SlotState {
             retired_input: None,
             due_at: None,
             scheduled_ix: NOT_SCHEDULED,
+            active_ix: 0,
             epoch: 0,
         }
     }
@@ -66,7 +68,9 @@ pub struct DebounceStore {
     // Indexed min-heap: each slot occurs at most once, so input chatter updates
     // bounded storage instead of appending stale records until the next drain.
     due_slots: Vec<usize>,
-    active_len: usize,
+    // Held and debouncing slots, including releases awaiting pruning. Input
+    // ages are sampled every frame with PAD Stick or a live song script.
+    active_slots: Vec<usize>,
     pressed_action_mask: u32,
     // Multiple physical slots can report the same action as held.
     pressed_action_counts: [usize; 32],
@@ -81,7 +85,7 @@ impl DebounceStore {
             slots: Vec::new(),
             retired_slots: Vec::new(),
             due_slots: Vec::new(),
-            active_len: 0,
+            active_slots: Vec::new(),
             pressed_action_mask: 0,
             pressed_action_counts: [0; 32],
             epoch: 0,
@@ -92,7 +96,8 @@ impl DebounceStore {
     pub fn clear_and_reserve(&mut self, cap: usize) {
         self.due_slots.clear();
         self.retired_slots.clear();
-        self.active_len = 0;
+        self.active_slots.clear();
+        self.active_slots.reserve(cap);
         self.pressed_action_mask = 0;
         self.pressed_action_counts.fill(0);
         self.epoch = self.epoch.wrapping_add(1);
@@ -174,17 +179,9 @@ impl DebounceStore {
     }
 
     pub(crate) fn accumulate_input_ages(&self, now: Instant, ages: &mut [f32; 32]) {
-        if self.active_len != 0 {
-            for slot in &self.slots {
-                if slot.epoch != self.epoch {
-                    continue;
-                }
-                if let Some(state) = slot.state {
-                    accumulate_input_age(
-                        ages, state.action_mask, state.last_reported_change_time, now,
-                    );
-                }
-            }
+        for &slot in &self.active_slots {
+            let state = self.slots[slot].state.as_ref().expect("active debounce slot");
+            accumulate_input_age(ages, state.action_mask, state.last_reported_change_time, now);
         }
         for &slot in &self.retired_slots {
             let slot = &self.slots[slot];
@@ -217,6 +214,16 @@ impl DebounceStore {
                 slot.retired_input = None;
                 self.retired_slots.swap_remove(index);
             }
+        }
+    }
+
+    #[inline(always)]
+    fn remove_active_slot(&mut self, slot: usize) {
+        let index = self.slots[slot].active_ix;
+        let removed = self.active_slots.swap_remove(index);
+        debug_assert_eq!(removed, slot);
+        if let Some(&moved) = self.active_slots.get(index) {
+            self.slots[moved].active_ix = index;
         }
     }
 
@@ -776,10 +783,11 @@ pub fn debounce_input_edge_in_store_mut(
     }
     if was_empty {
         if !prune {
-            states.active_len += 1;
+            states.slots[slot].active_ix = states.active_slots.len();
+            states.active_slots.push(slot);
         }
     } else if prune {
-        states.active_len = states.active_len.saturating_sub(1);
+        states.remove_active_slot(slot);
     }
     states.refresh_due_slot(slot, old_due_at, new_due_at);
     if debug_log {
@@ -792,7 +800,7 @@ pub fn debounce_input_edge_in_store_mut(
             states.slots[slot].state,
             edges,
             states.slots[slot].due_at,
-            states.active_len,
+            states.active_slots.len(),
             now,
         );
     }
@@ -858,7 +866,7 @@ fn next_due_edge_for_snapshot(
         states.update_pressed_actions(next_slot, previous_pressed);
 
         if remove {
-            states.active_len = states.active_len.saturating_sub(1);
+            states.remove_active_slot(next_slot);
             if between_snapshots
                 && let Some(retired) = states.slots[next_slot].retired_input.as_mut()
             {
@@ -879,7 +887,7 @@ fn next_due_edge_for_snapshot(
                 edge,
                 after_state,
                 states.slots[next_slot].due_at,
-                states.active_len,
+                states.active_slots.len(),
                 emitted_at,
             );
         }
@@ -946,6 +954,48 @@ mod tests {
     }
 
     #[test]
+    fn sparse_input_ages_match_slot_scan_through_chatter_and_resets() {
+        let mut store = DebounceStore::new();
+        store.prepare_slots(512);
+        let capacity = store.active_slots.capacity();
+        let start = Instant::now();
+        let windows = DebounceWindows::uniform(Duration::from_millis(5));
+        for step in 0..400 {
+            let now = start + Duration::from_millis(step);
+            if step == 200 {
+                store.prepare_slots(512);
+            }
+            store.begin_input_snapshot();
+            let slot = [511, 2, 347, 100, 4][step as usize % 5];
+            debounce_input_edge_in_store_mut(
+                &mut store, slot, 1 << (slot % 3), InputSource::Gamepad,
+                (step * 7 / 3) % 4 < 2, now, step, windows, || now,
+            );
+            while next_due_edge(&mut store, now, now, windows).is_some() {}
+            let mut expected = [0.0; 32];
+            let mut count = 0;
+            for slot in &store.slots {
+                if slot.epoch != store.epoch {
+                    continue;
+                }
+                if let Some(state) = slot.state {
+                    count += 1;
+                    accumulate_input_age(
+                        &mut expected, state.action_mask, state.last_reported_change_time, now,
+                    );
+                } else if let Some(retired) = slot.retired_input {
+                    accumulate_input_age(&mut expected, retired.action_mask, retired.timestamp, now);
+                }
+            }
+            let mut actual = [0.0; 32];
+            store.accumulate_input_ages(now, &mut actual);
+            assert_eq!(actual, expected);
+            assert_eq!(store.active_slots.len(), count);
+            assert_eq!(store.active_slots.capacity(), capacity);
+        }
+    }
+
+    #[test]
     fn first_released_value_keeps_slot_empty_and_next_press_exact() {
         let windows = DebounceWindows::uniform(Duration::from_millis(20));
         let timestamp = Instant::now();
@@ -968,7 +1018,7 @@ mod tests {
         assert!(store.slots[0].state.is_none());
         assert!(store.slots[0].due_at.is_none());
         assert!(store.due_slots.is_empty());
-        assert_eq!(store.active_len, 0);
+        assert_eq!(store.active_slots.len(), 0);
 
         let pressed = debounce_input_edge_in_store_mut(
             &mut store,
@@ -986,7 +1036,7 @@ mod tests {
         assert!(edge.pressed);
         assert_eq!(edge.timestamp, timestamp);
         assert_eq!(edge.timestamp_host_nanos, 11);
-        assert_eq!(store.active_len, 1);
+        assert_eq!(store.active_slots.len(), 1);
     }
 
     #[test]
@@ -1586,7 +1636,7 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].action_mask, TEST_MASK);
         assert!(!emitted[0].pressed);
-        assert_eq!(states.lock().unwrap().active_len, 2);
+        assert_eq!(states.lock().unwrap().active_slots.len(), 2);
 
         emitted.clear();
         assert!(emit_due_debounce_edges_from(
@@ -1598,7 +1648,7 @@ mod tests {
         assert_eq!(emitted.len(), 1);
         assert_eq!(emitted[0].action_mask, TEST_MASK << 1);
         assert!(!emitted[0].pressed);
-        assert_eq!(states.lock().unwrap().active_len, 2);
+        assert_eq!(states.lock().unwrap().active_slots.len(), 2);
 
         emitted.clear();
         assert!(!emit_due_debounce_edges_from(
@@ -1608,7 +1658,7 @@ mod tests {
             |edge| emitted.push(edge)
         ));
         assert!(emitted.is_empty());
-        assert_eq!(states.lock().unwrap().active_len, 1);
+        assert_eq!(states.lock().unwrap().active_slots.len(), 1);
 
         emitted.clear();
         assert!(!emit_due_debounce_edges_from(
@@ -1618,7 +1668,7 @@ mod tests {
             |edge| emitted.push(edge)
         ));
         assert!(emitted.is_empty());
-        assert_eq!(states.lock().unwrap().active_len, 0);
+        assert_eq!(states.lock().unwrap().active_slots.len(), 0);
     }
 
     #[test]
@@ -1668,7 +1718,7 @@ mod tests {
             assert_eq!(next_due_edge(&mut store, due, due, windows), None);
             assert_eq!(next_due_edge(&mut store, due + window, due + window, windows), None);
             assert!(store.due_slots.is_empty());
-            assert_eq!(store.active_len, 0);
+            assert_eq!(store.active_slots.len(), 0);
         }
     }
 

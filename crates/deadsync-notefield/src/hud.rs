@@ -51,6 +51,84 @@ pub(crate) struct CounterHudRequest<'a> {
     pub timer_text: fn(i32, i32, bool) -> TextContent,
 }
 
+/// Bit-exact `x.floor()` without CRT `floorf` on `|x| < 2^23`.
+#[inline(always)]
+pub(crate) fn fast_floor_f32(x: f32) -> f32 {
+    if x == 0.0 {
+        return x;
+    }
+    if x.abs() < 8_388_608.0 {
+        let t = x as i32 as f32;
+        if t > x { t - 1.0 } else { t }
+    } else {
+        floor_f32_cold(x)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn floor_f32_cold(x: f32) -> f32 {
+    x.floor()
+}
+
+/// Bit-exact `x.floor() as i32` without CRT `floorf` on `|x| < 2^23`.
+#[inline(always)]
+pub(crate) fn fast_floor_to_i32(x: f32) -> i32 {
+    if x.abs() < 8_388_608.0 {
+        let t = x as i32;
+        t - i32::from((t as f32) > x)
+    } else {
+        floor_to_i32_cold(x)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn floor_to_i32_cold(x: f32) -> i32 {
+    x.floor() as i32
+}
+
+/// Bit-exact `x.ceil() as i32` without CRT `ceilf` on `|x| < 2^23`.
+#[inline(always)]
+pub(crate) fn fast_ceil_to_i32(x: f32) -> i32 {
+    if x.abs() < 8_388_608.0 {
+        let t = x as i32;
+        t + i32::from((t as f32) < x)
+    } else {
+        ceil_to_i32_cold(x)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn ceil_to_i32_cold(x: f32) -> i32 {
+    x.ceil() as i32
+}
+
+/// Bit-exact `x.rem_euclid(1.0)` without CRT `fmodf` on `|x| < 2^23`.
+#[inline(always)]
+pub(crate) fn fast_rem_euclid_1(x: f32) -> f32 {
+    if x.abs() < 8_388_608.0 {
+        let t = x as i32 as f32;
+        let r = x - t;
+        if r == 0.0 {
+            0.0_f32.copysign(x)
+        } else if r < 0.0 {
+            r + 1.0
+        } else {
+            r
+        }
+    } else {
+        rem_euclid_1_cold(x)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn rem_euclid_1_cold(x: f32) -> f32 {
+    x.rem_euclid(1.0)
+}
+
 /// Compose the canonical measure counter, broken-run counter, and run timer.
 /// The caller supplies resolved gameplay values, theme metrics, and cached text
 /// formatters; placement and actor construction stay inside the notefield.
@@ -66,7 +144,7 @@ pub(crate) fn compose_counter_hud(
 
     let mut plan = CounterHudTextPlan::default();
 
-    let beat_floor = request.current_beat.floor();
+    let beat_floor = fast_floor_f32(request.current_beat);
     let current_measure = beat_floor / 4.0;
     let (base_index, run_timer_index) = request
         .broken_run_lookup
@@ -264,11 +342,12 @@ fn append_run_timer(
 
     let measure_seconds = 4.0 / (current_bps * request.music_rate);
     let current_time = request.current_display_beat / (current_bps * request.music_rate);
-    let segment_len = (((segment.end() - segment.start()) as f32) * measure_seconds).ceil() as i32;
-    let remaining = (segment.end() as f32)
-        .fma(measure_seconds, -current_time)
-        .ceil()
-        .max(0.0) as i32;
+    let segment_len = fast_ceil_to_i32(((segment.end() - segment.start()) as f32) * measure_seconds);
+    let remaining = fast_ceil_to_i32(
+        (segment.end() as f32)
+            .fma(measure_seconds, -current_time)
+            .max(0.0),
+    );
     let text = if remaining > segment_len {
         (request.timer_text)(segment_len, 60, false)
     } else if remaining < 1 {
@@ -374,6 +453,8 @@ fn append_flat_hud_text(
     });
 }
 
+#[cold]
+#[inline(never)]
 fn hud_text_actor(style: CounterHudStyle, font: &'static str, run: HudTextRun) -> Actor {
     let mut text = TextBuilder::new();
     text.font(font);
@@ -970,5 +1051,82 @@ mod tests {
             TextAlign::Left,
             11,
         );
+    }
+
+    #[test]
+    fn fast_float_helpers_match_std_bit_exact() {
+        let samples = [
+            0.0_f32,
+            -0.0,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            1e-7,
+            -1e-7,
+            0.25,
+            -0.25,
+            0.5,
+            -0.5,
+            0.99999994,
+            -0.99999994,
+            1.0,
+            -1.0,
+            1.0000001,
+            -1.0000001,
+            1.5,
+            -1.5,
+            42.75,
+            -42.75,
+            8_388_607.0,
+            -8_388_607.0,
+            8_388_607.5,
+            -8_388_607.5,
+            8_388_608.0,
+            -8_388_608.0,
+            16_777_216.0,
+            -16_777_216.0,
+            1e20,
+            -1e20,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ];
+        for x in samples {
+            let gf = fast_floor_f32(x);
+            let sf = x.floor();
+            if sf.is_nan() {
+                assert!(gf.is_nan(), "fast_floor_f32({x:?}) expected NaN, got {gf:?}");
+            } else {
+                assert_eq!(
+                    gf.to_bits(),
+                    sf.to_bits(),
+                    "fast_floor_f32({x:?}): got {gf:?}, expected {sf:?}"
+                );
+            }
+
+            assert_eq!(
+                fast_floor_to_i32(x),
+                x.floor() as i32,
+                "fast_floor_to_i32({x:?})"
+            );
+            assert_eq!(
+                fast_ceil_to_i32(x),
+                x.ceil() as i32,
+                "fast_ceil_to_i32({x:?})"
+            );
+
+            let gr = fast_rem_euclid_1(x);
+            let sr = x.rem_euclid(1.0);
+            if sr.is_nan() {
+                assert!(gr.is_nan(), "fast_rem_euclid_1({x:?}) expected NaN, got {gr:?}");
+            } else {
+                assert_eq!(
+                    gr.to_bits(),
+                    sr.to_bits(),
+                    "fast_rem_euclid_1({x:?}): got {gr:?}, expected {sr:?}"
+                );
+            }
+        }
     }
 }

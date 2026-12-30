@@ -749,15 +749,73 @@ pub enum FlatMeshVertices {
     Arena { id: ActorMeshId, len: u32 },
 }
 
-/// Material texture stages and an affine transform before model projection.
+/// Sphere-map transform and additive reflection stage for metallic models.
 #[derive(Clone, Debug)]
-pub struct MeshEnvironment {
-    pub sampler: Option<deadlib_render_core::MeshSampler>,
+pub struct MeshSphereMap {
     /// Matching world-to-clip and world-to-eye cameras, before model projection.
     pub camera: Option<(Matrix4, Matrix4)>,
     pub transform: Matrix4,
     pub additive_texture: Option<Arc<str>>,
     pub additive_uv: [f32; 4],
+}
+
+/// Material texture stages and an affine transform before model projection.
+///
+/// The rare sphere-map matrices live behind `Option<Box<MeshSphereMap>>` so
+/// ordinary `FlatDraw` and `Actor` values stay compact without heap allocation.
+#[derive(Clone, Debug)]
+pub struct MeshEnvironment {
+    pub sampler: Option<deadlib_render_core::MeshSampler>,
+    /// When `true` and `sphere` is `None`, `compose` derives sphere-map rows
+    /// from the mesh's `local_transform` with default UV `[0, 0, 1, 1]` and no
+    /// additive texture.
+    pub sphere_from_local: bool,
+    pub sphere: Option<Box<MeshSphereMap>>,
+}
+
+impl MeshEnvironment {
+    #[inline(always)]
+    #[must_use]
+    pub const fn sampler_only(sampler: Option<deadlib_render_core::MeshSampler>) -> Self {
+        Self {
+            sampler,
+            sphere_from_local: false,
+            sphere: None,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn sampler_with_local_sphere(
+        sampler: Option<deadlib_render_core::MeshSampler>,
+    ) -> Self {
+        Self {
+            sampler,
+            sphere_from_local: true,
+            sphere: None,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn sphere_map(
+        sampler: Option<deadlib_render_core::MeshSampler>,
+        sphere: MeshSphereMap,
+    ) -> Self {
+        Self {
+            sampler,
+            sphere_from_local: false,
+            sphere: Some(Box::new(sphere)),
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn additive_uv(&self) -> [f32; 4] {
+        self.sphere
+            .as_deref()
+            .map_or([0.0, 0.0, 1.0, 1.0], |sphere| sphere.additive_uv)
+    }
 }
 
 #[derive(Clone, Debug)]

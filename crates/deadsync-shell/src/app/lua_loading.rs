@@ -567,7 +567,7 @@ impl App {
         let mut practice_state = crate::gameplay_runtime::prepare_practice(
             gs,
             finish.init,
-            practice::PracticePresentation::new_mounted,
+            self.practice_presentation,
         );
         if let Some(snapshot) = finish.edit_snapshot {
             crate::gameplay_runtime::restore_practice_edit_snapshot(&mut practice_state, snapshot);

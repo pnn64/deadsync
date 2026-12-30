@@ -62,19 +62,23 @@ fn renderer_and_shell_cues_use_theme_resources() {
     assert!(prewarm.contains("textures::ensure_native_texture_for_key("));
 
     let graphics_app = production_source(&shell.join("app/graphics.rs"));
-    let app = read_source(shell.join("app/mod.rs")).expect("application source should be readable");
-    let app = app.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+    let app = module_source(&shell.join("app/mod.rs"), true);
     let screenshot = production_source(&shell.join("app/screenshot.rs"));
-    assert!(graphics_app.contains("ActiveTheme::asset_manifest()"));
+    assert!(graphics_app.contains("(self.theme_resources.base_manifest)()"));
+    assert!(!graphics_app.contains("ActiveTheme::asset_manifest"));
     let registry = production_source(&root.join("src/theme_registry.rs"));
     assert!(graphics_app.contains("manifest.embedded_pngs = supplemental.embedded_pngs"));
     assert!(graphics_app.contains("supplemental.fonts"));
     assert!(registry.contains("let manifest = T::asset_manifest()"));
     assert!(registry.contains("sounds: T::SOUNDS"));
-    assert!(contains_rust(app, "UiSfx::prepare(&mut audio, ActiveTheme::SOUNDS, theme_resources.sounds)"));
+    assert!(contains_rust(
+        &app,
+        "UiSfx::prepare(&mut audio, theme_resources.base_sounds, theme_resources.sounds,"
+    ));
+    assert!(!app.contains("ActiveTheme::SOUNDS"));
     assert!(app.contains("AudioRequest::PlayUiCue(UiCue::Confirm)"));
     assert!(screenshot.contains("UiCue::Screenshot"));
-    for cue_file in [app, &screenshot] {
+    for cue_file in [&app, &screenshot] {
         assert!(!cue_file.contains("assets/sounds/"));
     }
 }
@@ -136,8 +140,9 @@ fn confirmed_song_and_course_launches_share_game_policy() {
         ("select_music", "SongLaunchPrompt", "SongLaunchRequest"),
         ("select_course", "StageLaunchPrompt", "StageLaunchRequest"),
     ] {
-        let theme = production_source(
+        let theme = module_source(
             &root.join(format!("crates/deadsync-theme-simply-love/src/screens/{screen}.rs")),
+            true,
         );
         assert!(theme.contains(&format!("launch_prompt: {prompt}")));
         assert!(theme.contains(&format!("{request}::Confirm(")));
@@ -222,14 +227,9 @@ fn course_startup_and_renewal_use_game_contracts() {
         );
     }
 
-    // App declares external test modules near its imports; its inline test
-    // block, rather than those declarations, ends the production source.
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("application source should be readable");
-    let app = app.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), true);
     assert!(app.contains("Some(StageSelection::Course(selection)) => selection.start()"));
-    assert!(app.contains("select_course::selected_course_choice(selection)"));
-    assert!(app.contains("select_course::course_catalog(selection).start(choice)"));
+    assert!(app.contains("self.state.screens.select_course_state.selected_start()"));
     assert!(app.contains(".map(|course| Arc::clone(&course.song))"));
     assert!(!app.contains("select_course::selected_course_start_with_cycles("));
     assert!(!app.contains("select_course::selected_course_plan("));
@@ -237,17 +237,24 @@ fn course_startup_and_renewal_use_game_contracts() {
     for delegation in [
         "super::renew_endless_cycle(",
         "Some(StageSelection::Course(selection)) => selection.can_start()",
-        "select_course::has_selected_course(",
+        "self.state.screens.select_course_state.has_selected()",
     ] {
         assert!(navigation.contains(delegation), "missing {delegation}");
     }
+    let select_mount = production_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_mount.rs"),
+    );
+    assert!(select_mount.contains("select_course::selected_course_choice(state)"));
+    assert!(select_mount.contains("select_course::course_catalog(state).start(choice)"));
+    assert!(select_mount.contains("select_course::has_selected_course(state)"));
     assert!(!navigation.contains("select_course::selected_course_plan("));
     assert!(!navigation.contains("select_course::reroll_selected_endless_plan("));
     assert!(!navigation.contains("select_course::reroll_selected_endless_cycle("));
     assert!(!navigation.contains("select_course::selected_course_cycle("));
 
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        true,
     );
     for (start, end) in [
         ("pub fn selected_course_cycle(", "pub fn selected_course_plan("),
@@ -313,8 +320,9 @@ fn course_selection_preparation_stays_below_the_theme() {
         "use deadsync_chart::course::{CourseCyclePlan, CourseSessionPlan, CourseStagePlan};",
     ));
 
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        true,
     );
     for delegation in [
         "PreparedCourseCatalog::new(",
@@ -386,7 +394,7 @@ fn course_selection_preparation_stays_below_the_theme() {
 fn gameplay_noteskin_preparation_stays_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme_path = root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs");
-    let theme = production_source(&theme_path);
+    let theme = module_source(&theme_path, true);
     assert!(contains_rust(
         &theme,
         "pub use deadsync_assets::gameplay_noteskin::{GameplayNoteskinAssets, gameplay_noteskin_assets};",
@@ -430,9 +438,10 @@ fn gameplay_stage_bootstrap_is_game_owned() {
     for presentation in ["deadsync_theme", "GameplayInitView", "CourseDisplayInfo"] {
         assert!(!stage.contains(presentation), "game startup depends on {presentation}");
     }
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("theme gameplay source");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     for implementation in [
         "init_gameplay_runtime(",
         "gameplay_pack_data(",
@@ -452,15 +461,15 @@ fn gameplay_stage_bootstrap_is_game_owned() {
     assert!(theme.contains("pub fn present_stage("));
     assert!(theme.contains("pub fn init(") && theme.contains("prepare_gameplay_stage("));
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell gameplay entry source");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(!app.contains("gameplay::init("));
     let chart_policy = production_source(&root.join("crates/deadsync-gameplay/src/stage_charts.rs"));
     let chart_adapter =
         production_source(&root.join("crates/deadsync-profile-gameplay/src/stage_charts.rs"));
     let song_selection = production_source(&root.join("crates/deadsync-gameplay/src/song_launch.rs"));
-    let select_music = production_source(
+    let select_music = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        true,
     );
     let chart_options = production_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/player_options/panes/main.rs"),
@@ -560,8 +569,9 @@ fn gameplay_stage_bootstrap_is_game_owned() {
         .expect("attach callbacks");
     assert!(lobby < host_call && split < present && present < attach);
     assert!(contains_rust(&host, "host.stage.song_lua_attachment_parts()"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     assert!(contains_rust(&host, "pub struct GameplayHost<L, P>"));
     assert!(contains_rust(&host, "pub stage: ActiveGameplayStage"));
@@ -658,9 +668,10 @@ fn chart_lua_playback_has_no_theme_dependency() {
             "playback depends on {forbidden}"
         );
     }
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("theme gameplay source");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     for implementation in [
         "fn prepare_song_lua(",
         "fn compile_primary_song_lua(",
@@ -684,8 +695,9 @@ fn chart_lua_playback_has_no_theme_dependency() {
     let presentation = production_source(
         &root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"),
     );
-    let practice = production_source(
+    let practice = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        true,
     );
     assert!(theme.contains("impl GameplayFramePresenter for GameplayPresenter<'_>"));
     let theme_storage = theme.split_once("pub struct GameplayPresentation {").unwrap()
@@ -763,8 +775,9 @@ fn normal_gameplay_lifecycle_and_callbacks_stay_below_the_theme() {
         &root.join("crates/deadsync-song-lua/src/gameplay_session.rs"),
     );
     let inputs = production_source(&root.join("crates/deadsync-input/src/callback_input.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     let shell = production_source(&root.join("crates/deadsync-shell/src/gameplay_runtime.rs"));
 
@@ -897,8 +910,9 @@ fn practice_playback_lifecycle_stays_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let controller = production_source(&root.join("crates/deadsync-gameplay/src/practice.rs"));
     let session = production_source(&root.join("crates/deadsync-gameplay/src/practice/session.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        true,
     );
 
     for contract in [
@@ -983,8 +997,9 @@ fn practice_editor_decisions_stay_below_the_theme() {
     let editor = production_source(&root.join("crates/deadsync-gameplay/src/practice/editor.rs"));
     let session = production_source(&root.join("crates/deadsync-gameplay/src/practice/session.rs"));
     let input = production_source(&root.join("crates/deadsync-input/src/practice.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        true,
     );
     for contract in [
         "pub struct PracticeEditor",
@@ -1115,8 +1130,9 @@ fn practice_editor_decisions_stay_below_the_theme() {
 fn gameplay_lobby_start_readiness_and_input_routing_stay_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let controller = production_source(&root.join("crates/deadsync-online/src/gameplay_lobby.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     let views = production_source(&root.join("crates/deadsync-theme-simply-love/src/views.rs"));
     let shell = production_source(&root.join("crates/deadsync-shell/src/gameplay_runtime.rs"));
@@ -1217,10 +1233,8 @@ fn evaluation_and_selection_lobby_decisions_stay_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let controller = production_source(&root.join("crates/deadsync-online/src/lobby_wait.rs"));
     let theme = root.join("crates/deadsync-theme-simply-love/src/screens");
-    // Evaluation has test modules between its production items.
-    let evaluation = read_source(theme.join("evaluation.rs"))
-        .expect("Evaluation source should be readable");
-    let selection = production_source(&theme.join("select_music.rs"));
+    let evaluation = module_source(&theme.join("evaluation.rs"), true);
+    let selection = module_source(&theme.join("select_music.rs"), true);
 
     for contract in [
         "pub struct LocalLobbyPlayers",
@@ -1351,7 +1365,7 @@ fn select_music_remote_selection_policy_stays_below_the_theme() {
         production_source(&root.join("crates/deadsync-online/src/lobby_selection.rs"));
     let session = production_source(&root.join("crates/deadsync-online/src/lobby_wait.rs"));
     let theme = root.join("crates/deadsync-theme-simply-love/src/screens");
-    let selection = production_source(&theme.join("select_music.rs"));
+    let selection = module_source(&theme.join("select_music.rs"), true);
     let playlists = production_source(&theme.join("select_music/playlists.rs"));
 
     for contract in [
@@ -2616,8 +2630,7 @@ fn generic_runtime_requests_stay_backend_neutral() {
     let concrete =
         read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
             .expect("shared runtime requests should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let audio = read_source(root.join("crates/deadsync-shell/src/app/audio_requests.rs"))
         .expect("shell audio executor should be readable");
 
@@ -2713,8 +2726,7 @@ fn generic_runtime_requests_stay_backend_neutral() {
 fn replaygain_prewarm_execution_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love");
-    let select_music = read_source(theme.join("src/screens/select_music.rs"))
-        .expect("SelectMusic source should be readable");
+    let select_music = module_source(&theme.join("src/screens/select_music.rs"), false);
     let theme_manifest =
         read_source(theme.join("Cargo.toml")).expect("theme manifest should be readable");
     let shell_manifest = read_source(root.join("crates/deadsync-shell/Cargo.toml"))
@@ -2758,8 +2770,7 @@ fn select_music_sync_analysis_execution_is_shell_owned() {
         );
     }
     let theme_sync = theme.join("src/screens/components/select_music/sync_analysis.rs");
-    let pack_sync = read_source(theme.join("src/screens/pack_sync.rs"))
-        .expect("Pack Sync UI should be readable");
+    let pack_sync = module_source(&theme.join("src/screens/pack_sync.rs"), false);
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("shared runtime requests should be readable");
     let shell_manifest = read_source(root.join("crates/deadsync-shell/Cargo.toml"))
@@ -2819,19 +2830,14 @@ fn select_music_sync_analysis_execution_is_shell_owned() {
 fn pack_sync_runtime_state_is_explicit_and_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love");
-    let overlay = read_source(theme.join("src/screens/pack_sync.rs"))
-        .expect("Pack Sync overlay should be readable");
+    let overlay = module_source(&theme.join("src/screens/pack_sync.rs"), false);
     let options = read_source(theme.join("src/screens/options/pack_sync.rs"))
         .expect("Options Pack Sync source should be readable");
     let select_music = read_source(theme.join("src/screens/select_music/pack_sync.rs"))
         .expect("Select Music Pack Sync source should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let views = read_source(theme.join("src/views.rs"))
         .expect("Simply Love views should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
-    let shell_select_music =
-        read_source(root.join("crates/deadsync-shell/src/select_music.rs"))
-            .expect("shell Select Music adapter should be readable");
 
     for direct_access in [
         "config::runtime::get(",
@@ -2855,12 +2861,16 @@ fn pack_sync_runtime_state_is_explicit_and_shell_prepared() {
             && select_music.contains("state.policy.three_key_navigation"),
         "Pack Sync must consume explicit confidence, navigation, and chart policy"
     );
+    let shared_options = read_source(
+        root.join("crates/deadsync-theme/src/system_options.rs"),
+    )
+    .expect("shared options contracts should be readable");
     assert!(
-        views.contains("pub struct OptionsPackSyncView")
-            && views.contains("pub target_chart_type: String")
+        shared_options.contains("pub struct OptionsPackSyncView")
+            && shared_options.contains("pub target_chart_type: String")
             && shell.contains("fn options_pack_sync_view() -> OptionsPackSyncView")
             && shell.contains("profile::get_session_play_style()")
-            && shell_select_music.contains("three_key_navigation: config.three_key_navigation"),
+            && views.contains("three_key_navigation: config.three_key_navigation"),
         "shell must prepare Pack Sync profile and Select Music navigation state"
     );
 }
@@ -2878,8 +2888,7 @@ fn overscan_runtime_and_persistence_are_shell_owned() {
         .expect("Simply Love effects should be readable");
     let shell_nav = read_source(root.join("crates/deadsync-shell/src/app/screen_nav.rs"))
         .expect("shell navigation should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     for direct_access in [
         "crate::config",
@@ -2891,8 +2900,13 @@ fn overscan_runtime_and_persistence_are_shell_owned() {
             "Overscan Adjustment still owns runtime config access through {direct_access}"
         );
     }
+    let shared_service_views = read_source(
+        root.join("crates/deadsync-theme/src/service_screens.rs"),
+    )
+    .expect("shared service screen contracts should be readable");
     assert!(
-        views.contains("pub struct OverscanAdjustmentView")
+        shared_service_views.contains("pub struct OverscanAdjustmentView")
+            && views.contains("OverscanAdjustmentView")
             && screen.contains("view: OverscanAdjustmentView")
             && effects.contains("Overscan {")
             && screen.contains("SimplyLoveConfigRequest::Overscan"),
@@ -2915,10 +2929,10 @@ fn overscan_runtime_and_persistence_are_shell_owned() {
 #[test]
 fn pad_config_fsr_policy_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/pad_config.rs"),
-    )
-    .expect("Pad Config source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/pad_config.rs"),
+        false,
+    );
     let shell = read_source(root.join("crates/deadsync-shell/src/app/smx_runtime.rs"))
         .expect("shell SMX runtime should be readable");
 
@@ -2935,13 +2949,18 @@ fn pad_config_fsr_policy_is_shell_owned() {
     assert!(
         screen.contains("fsr_enabled: bool")
             && screen.contains("pub const fn set_fsr_enabled")
-            && screen.matches("if !state.fsr_enabled").count() == 2,
-        "Pad Config input and presentation must share prepared FSR policy"
+            && screen.matches("if !state.fsr_enabled").count() == 3,
+        "Pad Config input, host keys, and presentation must share prepared FSR policy"
     );
+    let select_mount = read_source(
+        root.join("crates/deadsync-theme-simply-love/src/screens/select_mount.rs"),
+    )
+    .expect("Select Music mount adapter should be readable");
     assert!(
-        shell.matches("pad_config::set_fsr_enabled").count() == 2
+        shell.contains(".set_fsr_enabled(editor_enabled)")
+            && shell.contains(".set_pad_config_fsr_enabled(editor_enabled)")
             && shell.contains("policy.use_fsrs")
-            && shell.contains("select_music_state.pad_config_overlay"),
+            && select_mount.contains("pad_config::set_fsr_enabled(&mut state.pad_config_overlay, enabled)"),
         "shell must refresh FSR policy for the full screen and Select Music overlay"
     );
 }
@@ -2952,8 +2971,7 @@ fn manage_local_profiles_import_execution_is_shell_owned() {
     let theme = root.join("crates/deadsync-theme-simply-love");
     let theme_manifest = read_source(theme.join("Cargo.toml"))
         .expect("Simply Love manifest should be readable");
-    let screen = read_source(theme.join("src/screens/manage_local_profiles.rs"))
-        .expect("Manage Local Profiles should be readable");
+    let screen = module_source(&theme.join("src/screens/manage_local_profiles.rs"), false);
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("shared requests should be readable");
     let profile_picker =
@@ -2966,8 +2984,7 @@ fn manage_local_profiles_import_execution_is_shell_owned() {
     let shell_profiles =
         read_source(root.join("crates/deadsync-shell/src/local_profiles.rs"))
             .expect("shell local-profile adapter should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     assert!(
         !theme_manifest.contains("deadsync-import =") && !screen.contains("deadsync_import"),
@@ -3035,7 +3052,7 @@ fn manage_local_profiles_import_execution_is_shell_owned() {
             && shell_service.contains("import_itg_profile_dir")
             && shell_service.contains("deadlib_platform::folder_dialog::pick_folder")
             && shell_app.contains("self.profile_import.poll()")
-            && shell_app.contains("manage_local_profiles::apply_import_events")
+            && shell_app.contains(".apply_import_events(events)")
             && shell_profiles.contains("pub fn view() -> ManageLocalProfilesView")
             && shell_profiles.contains("profile::scan_local_profiles()")
             && shell_profiles.contains("pub fn create(")
@@ -3050,18 +3067,15 @@ fn manage_local_profiles_import_execution_is_shell_owned() {
 fn shared_profile_picker_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love/src");
-    let picker = read_source(theme.join("screens/components/shared/profile_boxes.rs"))
-        .expect("profile picker should be readable");
+    let picker = module_source(&theme.join("screens/components/shared/profile_boxes.rs"), false);
     let catalog = read_source(root.join("crates/deadsync-profile/src/picker.rs"))
         .expect("game profile catalog should be readable");
     let views =
         read_source(theme.join("views.rs")).expect("Simply Love views should be readable");
     let shell = read_source(root.join("crates/deadsync-shell/src/local_profiles.rs"))
         .expect("shell local-profile adapter should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
-    let select_music = read_source(theme.join("screens/select_music.rs"))
-        .expect("Select Music should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
+    let select_music = module_source(&theme.join("screens/select_music.rs"), false);
     let shell_input = production_source(&root.join("crates/deadsync-shell/src/app/input_routing.rs"));
 
     for runtime in [
@@ -3090,16 +3104,26 @@ fn shared_profile_picker_runtime_is_shell_prepared() {
             && shell.contains("total_songs_played_for_profile")
             && shell.contains("deadlib_platform::ini::borrowed_ini_sections")
             && select_music.contains("profile_picker: state.profile_picker.clone()")
-            && shell_app.contains("select_music::sync_profile_picker("),
+            && contains_rust(&shell_app, "select_music_state.sync_profile_picker("),
         "shell must prepare and Select Music must retain the shared profile-picker catalog"
     );
-    assert!(shell_app.contains("<ActiveTheme as ThemeProfilePicker>::ProfilePickerState"));
-    assert!(shell_app.contains("ActiveTheme::init_profile_picker("));
-    assert!(shell_app.contains("ActiveTheme::push_profile_picker_actors("));
-    assert!(shell_app.contains("ActiveTheme::with_profile_picker_view("));
+    assert!(shell_app.contains("select_profile_state: InstalledProfilePicker"));
+    assert!(shell_app.contains("(profile_picker_factory)("));
+    assert!(shell_app.contains("state.push_actors(&mut actors, &self.asset_manager, screen_alpha_multiplier)"));
+    assert!(shell_app.contains("state.with_view(screen_alpha_multiplier, |view|"));
     assert!(picker.contains("state.seats.start(side, choices)"));
     assert!(picker.contains("state.seats.back(side)"));
-    assert!(shell_input.contains("ActiveTheme::handle_profile_picker_input("));
+    assert!(contains_rust(
+        &shell_input,
+        "self.state.screens.select_profile_state.handle_input(&ev, &mut self.theme_effect_scratch)",
+    ));
+    let mounted_picker = production_source(&root.join("crates/deadsync-shell/src/mounted_profile_picker.rs"));
+    assert!(mounted_picker.contains("T::init_profile_picker("));
+    assert!(mounted_picker.contains("T::push_profile_picker_actors("));
+    assert!(mounted_picker.contains("T::with_profile_picker_view("));
+    assert!(mounted_picker.contains("T::handle_profile_picker_input("));
+    assert!(!shell_app.contains("ActiveTheme"));
+    assert!(!shell_input.contains("ActiveTheme"));
     assert!(!shell_app.contains("select_profile::"));
     assert!(!shell_input.contains("select_profile::"));
 }
@@ -3108,14 +3132,12 @@ fn shared_profile_picker_runtime_is_shell_prepared() {
 fn practice_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love/src");
-    let practice =
-        read_source(theme.join("screens/practice.rs")).expect("Practice should be readable");
+    let practice = module_source(&theme.join("screens/practice.rs"), false);
     let views =
         read_source(theme.join("views.rs")).expect("Simply Love views should be readable");
     let shell = read_source(root.join("crates/deadsync-shell/src/gameplay_runtime.rs"))
         .expect("shell gameplay runtime should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let loading = read_source(root.join("crates/deadsync-shell/src/app/lua_loading.rs"))
         .expect("shell Lua loading completion should be readable");
     let editor = production_source(&root.join("crates/deadsync-gameplay/src/practice/editor.rs"));
@@ -3146,7 +3168,7 @@ fn practice_runtime_is_shell_prepared() {
             && !shell.contains("PracticeRuntimeView")
             && shell.contains("hud: hud.clone()")
             && shell_app.contains("init: practice_init")
-            && contains_rust(&loading, "crate::gameplay_runtime::prepare_practice(gs, finish.init, practice::PracticePresentation::new_mounted,")
+            && contains_rust(&loading, "crate::gameplay_runtime::prepare_practice(gs, finish.init, self.practice_presentation,")
             && stage_host.contains("let mut session = PracticeSession::new(")
             && stage_host.contains("session.snap_display_to_cursor(")
             && shell.contains("gameplay.into_practice(init.editor,")
@@ -3203,8 +3225,8 @@ fn shared_session_components_use_prepared_screen_state() {
         .expect("mode pads should be readable");
     let lobby_hud = read_source(screens.join("components/shared/lobby_hud.rs"))
         .expect("lobby HUD should be readable");
-    let gameplay_stats = read_source(screens.join("components/gameplay/gameplay_stats.rs"))
-        .expect("gameplay stats should be readable");
+    let gameplay_stats =
+        module_source(&screens.join("components/gameplay/gameplay_stats.rs"), false);
 
     for (name, source) in [
         ("mode pads", mode_pads.as_str()),
@@ -3236,8 +3258,7 @@ fn options_score_import_execution_is_shell_owned() {
         .expect("shared requests should be readable");
     let shell_service = read_source(root.join("crates/deadsync-shell/src/score_import.rs"))
         .expect("shell score-import service should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     for runtime in [
         "import_scores_for_profile",
@@ -3275,7 +3296,7 @@ fn options_score_import_execution_is_shell_owned() {
             && shell_service.contains("mpsc::sync_channel")
             && shell_service.contains("AtomicBool")
             && shell_app.contains("self.score_import.poll()")
-            && shell_app.contains("options::apply_score_import_events")
+            && shell_app.contains(".apply_score_import_events(events)")
             && shell_app.contains("OnlineRequest::StartScoreImport")
             && shell_app.contains("OnlineRequest::CancelScoreImport"),
         "shell must own score-import execution, cancellation, conversion, and event polling"
@@ -3300,12 +3321,13 @@ fn options_song_pack_catalog_is_shell_prepared() {
         "Options must retain the prepared catalog for score-import and Pack Sync UI"
     );
 
-    let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
-        .expect("Simply Love views should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
+    let shared_options = read_source(
+        root.join("crates/deadsync-theme/src/system_options.rs"),
+    )
+    .expect("shared options contracts should be readable");
     assert!(
-        views.contains("pub struct OptionsSongPackView")
+        shared_options.contains("pub struct OptionsSongPackView")
             && shell.contains("fn options_song_pack_view() -> Vec<OptionsSongPackView>")
             && shell.contains("deadsync_simfile::runtime_cache::get_song_cache()")
             && shell.contains("fn sync_options_song_packs(&mut self)")
@@ -3342,8 +3364,7 @@ fn options_runtime_state_and_persistence_are_shell_owned() {
         .expect("Simply Love views should be readable");
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let runtime = read_source(root.join("crates/deadsync-shell/src/options_runtime.rs"))
         .expect("shell Options runtime adapter should be readable");
     let executor =
@@ -3353,8 +3374,13 @@ fn options_runtime_state_and_persistence_are_shell_owned() {
         .expect("game profile requests should be readable");
     let profile_executor = read_source(root.join("crates/deadsync-shell/src/app/profile_requests.rs"))
         .expect("shell profile executor should be readable");
+    let shared_options = read_source(
+        root.join("crates/deadsync-theme/src/system_options.rs"),
+    )
+    .expect("shared options contracts should be readable");
     assert!(
-        views.contains("pub struct OptionsInitView")
+        shared_options.contains("pub struct OptionsInitView")
+            && views.contains("pub type OptionsInitView =")
             && source.contains("pub fn init(view: OptionsInitView)")
             && shell.contains("fn options_init_view(")
             && shell.contains("config: config::runtime::get()")
@@ -3367,7 +3393,10 @@ fn options_runtime_state_and_persistence_are_shell_owned() {
             && profile_requests.contains("SetMachineDefaultScroll")
             && profile_requests.contains("SetMachineDefaultBackgroundFilter")
             && profile_requests.contains("SetMachineDefaultNoteskin")
-            && shell.contains("config_requests::execute_options(request, &mut self.input)")
+            && contains_rust(
+                &shell,
+                "config_requests::execute_options(request, &mut self.input, self.theme_locale.set_locale,",
+            )
             && profile_executor.contains("profile::update_machine_default_scroll_speed(")
             && profile_executor.contains("profile::update_machine_default_scroll(")
             && profile_executor.contains("profile::update_machine_default_background_filter(")
@@ -3542,8 +3571,7 @@ fn simply_love_options_audio_settings_use_theme_requests() {
             "shell is missing {executor}"
         );
     }
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(
         shell.contains(
             "pub(super) fn options_view(audio: &deadsync_audio_stream::AudioControl) -> AudioOptionsView",
@@ -3579,8 +3607,7 @@ fn simply_love_select_music_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3643,8 +3670,7 @@ fn simply_love_machine_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3687,8 +3713,7 @@ fn simply_love_advanced_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3729,8 +3754,7 @@ fn simply_love_course_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3785,8 +3809,7 @@ fn simply_love_gameplay_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3834,8 +3857,7 @@ fn simply_love_lights_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3883,8 +3905,7 @@ fn simply_love_null_or_die_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3946,8 +3967,7 @@ fn simply_love_online_options_persist_through_shell() {
 
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let executor =
         read_source(root.join("crates/deadsync-shell/src/app/config_requests.rs"))
             .expect("shell config executor should be readable");
@@ -3972,8 +3992,7 @@ fn simply_love_online_options_persist_through_shell() {
 #[test]
 fn share_rips_reaches_rip_packs_whenever_the_machine_config_changes() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let hand_over = "deadsync_online::rip_packs::runtime_set_sharing(config.share_rips);";
     // The frame loop's config snapshot, from the check to its adoption: the
     // one place every screen's config change passes through.
@@ -4018,8 +4037,7 @@ fn noteskin_discovery_is_shell_prepared_for_themes() {
         read_source(theme.join("views.rs")).expect("Simply Love views should be readable");
     let shell_manifest = read_source(root.join("crates/deadsync-shell/Cargo.toml"))
         .expect("shell manifest should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let options = read_source(theme.join("screens/options/state.rs"))
         .expect("Simply Love options state should be readable");
     let player_options = read_source(theme.join("screens/player_options/mod.rs"))
@@ -4053,8 +4071,11 @@ fn noteskin_discovery_is_shell_prepared_for_themes() {
             && shell.contains("deadsync_noteskin::itg::discover_skins"),
         "shell must discover installed noteskins and prepare the theme view"
     );
+    let shared_options = read_source(root.join("crates/deadsync-theme/src/system_options.rs"))
+        .expect("shared options contracts should be readable");
     assert!(
-        concrete_views.contains("pub noteskins: deadsync_theme::views::NoteskinCatalogView")
+        shared_options.contains("pub noteskins: NoteskinCatalogView")
+            && concrete_views.contains("pub type OptionsInitView =")
             && options.contains("noteskins: noteskin_catalog")
             && player_options.contains("noteskin_catalog: NoteskinCatalogView"),
         "Simply Love options screens must receive the prepared noteskin catalog"
@@ -4118,7 +4139,7 @@ fn player_options_runtime_reads_are_shell_prepared() {
     let adapter = read_source(root.join("crates/deadsync-shell/src/player_options.rs"))
         .expect("shell Player Options adapter should be readable");
     for runtime_owner in [
-        "pub(crate) fn init_view() -> PlayerOptionsView",
+        "pub(crate) fn init_view(judgment_preset: JudgmentPalettePreset) -> PlayerOptionsView",
         "profile::get_session_snapshot()",
         "profile::get_for_side",
         "profile.current_player_options()",
@@ -4136,8 +4157,7 @@ fn player_options_runtime_reads_are_shell_prepared() {
     let state = read_source(player_options.join("state.rs"))
         .expect("Player Options state should be readable");
     let theme_profile = production_source(&player_options.join("profile.rs"));
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), true);
     let preload = shell
         .split_once("fn preload_gameplay(")
         .and_then(|(_, body)| body.split_once("fn defer_gameplay_entry("))
@@ -4162,7 +4182,7 @@ fn player_options_runtime_reads_are_shell_prepared() {
                 .contains("player_options: [deadsync_profile::PlayerOptionsData; PLAYER_SLOTS]")
             && state.contains("heart_rate_device_ids: [Option<String>; PLAYER_SLOTS]")
             && !state.contains("deadsync_profile::Profile")
-            && shell.contains("crate::player_options::init_view()")
+            && shell.contains("crate::player_options::init_view(self.theme_palette.judgment_preset)")
             && shell.contains("deadsync_profile_gameplay::stage_options::gameplay_profiles(")
             && preload.contains("StageOptions::from_profiles(")
             && !preload.contains("player_options::init")
@@ -4198,11 +4218,13 @@ fn player_options_runtime_reads_are_shell_prepared() {
     assert!(shell.contains("po_state.handle_raw_key("));
     assert!(input.contains("state.handle_input("));
     for hook in ["init_player_options", "handle_player_options_input", "player_options_stage"] {
-        assert!(mount.contains(&format!("ActiveTheme::{hook}(")));
+        assert!(mount.contains(&format!("T::{hook}(")));
         assert!(!mount.contains(&format!("OpenItgTheme::{hook}(")));
+        assert!(!mount.contains("ActiveTheme"));
     }
-    assert!(mount.contains("ActiveTheme::push_player_options_actors("));
-    assert!(mount.contains("ActiveTheme::with_player_options_page("));
+    assert!(mount.contains("T::push_player_options_actors("));
+    assert!(mount.contains("T::with_player_options_page("));
+    assert!(!mount.contains("deadsync_theme_simply_love"));
     assert!(mount.contains("layout.push_page("));
     assert!(mount.contains("layout.entry_transition("));
     assert!(mount.contains("layout.exit_transition("));
@@ -4225,18 +4247,49 @@ fn shell_judgment_palettes_use_the_installed_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let shell = root.join("crates/deadsync-shell/src");
     for path in ["app/mod.rs", "player_options.rs", "post_song.rs"] {
-        let source = read_source(shell.join(path)).expect("shell palette consumer source");
+        let source = module_source(&shell.join(path), false);
         assert!(
-            contains_rust(&source, "runtime_catalog(ActiveTheme::JUDGMENT_PRESET"),
+            contains_rust(&source, "runtime_catalog(judgment_preset"),
             "{path} must use the selected theme's judgment palette"
         );
         assert!(!source.contains("color::JUDGMENT_PRESET"), "{path}");
+        assert!(!source.contains("ActiveTheme::JUDGMENT_PRESET"), "{path}");
     }
-    let app = read_source(shell.join("app/mod.rs")).unwrap();
+    let app = module_source(&shell.join("app/mod.rs"), false);
     assert!(contains_rust(
         &app,
-        "update_runtime_catalog(ActiveTheme::JUDGMENT_PRESET",
+        "update_runtime_catalog(self.theme_palette.judgment_preset",
     ));
+    let main = production_source(&root.join("src/main.rs"));
+    assert!(!main.contains("deadsync_theme_simply_love"));
+    assert!(!main.contains("deadsync_theme_openitg"));
+    assert!(!main.contains("deadsync_theme_stepmania_395"));
+    let registry = production_source(&root.join("src/theme_registry.rs"));
+    for expected in [
+        "palette::<SimplyLoveTheme>()",
+        "palette::<OpenItgTheme>()",
+        "palette::<StepManiaTheme>()",
+    ] {
+        assert!(registry.contains(expected), "theme registry missing {expected}");
+    }
+    for overlay in [
+        "stats_overlay.rs",
+        "frame_stats_overlay.rs",
+        "version_overlay.rs",
+        "gamepad_overlay.rs",
+    ] {
+        assert!(
+            shell.join("overlays").join(overlay).is_file(),
+            "host overlay missing from shell: {overlay}"
+        );
+        assert!(
+            !root
+                .join("crates/deadsync-theme-simply-love/src/screens/components/shared")
+                .join(overlay)
+                .exists(),
+            "host overlay still present in Simply Love: {overlay}"
+        );
+    }
 }
 
 #[test]
@@ -4244,11 +4297,11 @@ fn recorded_replay_playback_is_prepared_by_the_game() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let replay =
         production_source(&root.join("crates/deadsync-profile-gameplay/src/stage_replay.rs"));
-    let wheel = production_source(
+    let wheel = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        true,
     );
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let stage = production_source(&root.join("crates/deadsync-shell/src/app/stage_start.rs"));
     let recorded = production_source(&root.join("crates/deadsync-score/src/leaderboard.rs"));
     let theme = root.join("crates/deadsync-theme");
@@ -4279,8 +4332,7 @@ fn simply_love_smx_assignment_uses_shell_prepared_hardware_state() {
         .expect("generic theme views should be readable");
     let shell_smx = read_source(root.join("crates/deadsync-shell/src/smx_config.rs"))
         .expect("shell SMX service should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let shell_navigation =
         read_source(root.join("crates/deadsync-shell/src/app/screen_nav.rs"))
             .expect("shell navigation should be readable");
@@ -4333,7 +4385,7 @@ fn simply_love_smx_assignment_uses_shell_prepared_hardware_state() {
     assert!(
         theme_screen.contains(
             "pub fn on_enter(state: &mut State, view: &SmxAssignmentView, return_screen: Screen)",
-        ) && shell_app_compact.contains("&crate::smx_config::smx_assignment_view(),prev,")
+        ) && shell_app_compact.contains(".on_enter(&crate::smx_config::smx_assignment_view(),prev)")
             && !shell_navigation_compact.contains("smx_assign::on_enter"),
         "shell must pass the initiating screen directly into SMX assignment state"
     );
@@ -4356,15 +4408,11 @@ fn simply_love_options_smx_assignment_uses_prepared_hardware_state() {
         "visibility.rs",
         "submenus/input_dev.rs",
     ] {
-        options_source
-            .push_str(&read_source(options.join(path)).unwrap_or_else(|_| {
-                panic!("Simply Love Options source {path} should be readable")
-            }));
+        options_source.push_str(&module_source(&options.join(path), false));
     }
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     for forbidden in [
         "deadsync_smx::get_info",
@@ -4398,18 +4446,17 @@ fn simply_love_options_smx_assignment_uses_prepared_hardware_state() {
 #[test]
 fn select_music_smx_pad_profile_hardware_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let select_music = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Simply Love Select Music source should be readable");
+    let select_music = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
     let generic_views = read_source(root.join("crates/deadsync-theme/src/views.rs"))
         .expect("generic theme views should be readable");
     let shell_smx = read_source(root.join("crates/deadsync-shell/src/smx_config.rs"))
         .expect("shell SMX service should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     assert!(
         !select_music.contains("deadsync_smx"),
@@ -4522,8 +4569,7 @@ fn smx_hardware_side_effects_are_shell_owned_not_config_owned() {
             .expect("config runtime updates should be readable");
     let shell_smx = read_source(root.join("crates/deadsync-shell/src/smx_config.rs"))
         .expect("shell SMX service should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
 
@@ -4631,8 +4677,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
         "pack_sync.rs",
         "select_color.rs",
     ] {
-        let source =
-            read_source(screens.join(path)).expect("theme screen should be readable");
+        let source = module_source(&screens.join(path), true);
         assert!(
             !source.contains("deadsync_audio_stream"),
             "{path} still executes audio directly"
@@ -4709,8 +4754,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
         );
     }
 
-    let select_music = read_source(screens.join("select_music.rs"))
-        .expect("SelectMusic should be readable");
+    let select_music = module_source(&screens.join("select_music.rs"), false);
     assert!(select_music.contains("pending_audio: Vec<AudioRequest>"));
     assert!(select_music.contains("AudioRequest::PlayMusic"));
     assert!(select_music.contains("AudioRequest::StopMusic"));
@@ -4718,8 +4762,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
     let options = read_source(screens.join("options/state.rs"))
         .expect("Options state should be readable");
     assert!(options.contains("audio_options: AudioOptionsView"));
-    let practice =
-        read_source(screens.join("practice.rs")).expect("Practice should be readable");
+    let practice = module_source(&screens.join("practice.rs"), false);
     let practice_editor =
         production_source(&root.join("crates/deadsync-gameplay/src/practice/editor.rs"));
     assert!(
@@ -4748,8 +4791,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
     assert!(!select_color.contains("config::runtime_update::update_theme_color"));
     assert!(select_color.contains("SimplyLoveConfigRequest::PersistColor"));
 
-    let profile_boxes = read_source(screens.join("components/shared/profile_boxes.rs"))
-        .expect("profile boxes should be readable");
+    let profile_boxes = module_source(&screens.join("components/shared/profile_boxes.rs"), false);
     assert!(contains_rust(
         &profile_boxes,
         "let [p1_joined, p2_joined] = state.seats.states().map(PickerSeat::joined);",
@@ -4770,8 +4812,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
 
     let generic = read_source(root.join("crates/deadsync-theme/src/effect.rs"))
         .expect("generic theme effects should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let shell_audio =
         read_source(root.join("crates/deadsync-shell/src/app/audio_requests.rs"))
             .expect("shell audio executor should be readable");
@@ -4839,8 +4880,7 @@ fn music_clock_reader_uses_pre_v0_5_654_global_runtime() {
     assert!(music_map.contains("pub(crate) fn clear_music_pos_map"));
     assert!(music_map.contains("and_then(PlayedMapReader::pop)"));
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(app.contains("music_clock: deadsync_audio_stream::MusicClock"));
 
     let runtime = read_source(root.join("crates/deadsync-audio-stream/src/runtime.rs"))
@@ -4866,8 +4906,7 @@ fn audio_control_and_hot_sfx_are_application_owned() {
     assert!(cache.contains("pub fn play(&mut self, sound: &SfxId"));
     assert!(!cache.contains("Mutex<"));
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(app.contains("audio: deadsync_audio_stream::AudioControl"));
     assert!(app.contains("gameplay_sfx: GameplaySfx"));
 
@@ -4888,8 +4927,7 @@ fn gameplay_crossover_parity_stays_behind_simfile() {
     let theme = root.join("crates/deadsync-theme-simply-love");
     let manifest = read_source(theme.join("Cargo.toml"))
         .expect("Simply Love manifest should be readable");
-    let gameplay = read_source(theme.join("src/screens/gameplay.rs"))
-        .expect("Simply Love gameplay should be readable");
+    let gameplay = module_source(&theme.join("src/screens/gameplay.rs"), false);
     let adapter = read_source(root.join("crates/deadsync-profile-gameplay/src/lib.rs"))
         .expect("gameplay startup adapter should be readable");
     let timing = read_source(root.join("crates/deadsync-simfile/src/timing.rs"))
@@ -6175,8 +6213,7 @@ fn simply_love_test_lights_uses_shell_prepared_state() {
         "SMX gameplay slot mapping should use its explicit session inputs"
     );
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app owner should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let sync_lights = app
         .split_once("fn sync_lights")
         .and_then(|(_, rest)| rest.split_once("fn deactivate_lighting"))
@@ -6207,10 +6244,10 @@ fn simply_love_test_lights_uses_shell_prepared_state() {
 #[test]
 fn select_music_unlock_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     assert!(!screen.contains("deadsync_online::runtime::unlock_downloads_available"));
     assert!(!screen.contains("deadsync_online::runtime::take_ready_song_reload_request"));
     assert!(screen.contains("pub fn sync_runtime_view"));
@@ -6236,9 +6273,11 @@ fn select_music_unlock_runtime_is_shell_prepared() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     assert!(
         views.contains("pub struct SelectMusicRuntimeView")
-            && views.contains("pub struct SelectMusicDownloadView")
+            && shared_select.contains("pub struct SelectMusicDownloadView")
             && views.contains("pub downloads: Option<Vec<SelectMusicDownloadView>>")
     );
     let shell =
@@ -6253,10 +6292,10 @@ fn select_music_unlock_runtime_is_shell_prepared() {
 #[test]
 fn select_music_arrow_offset_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
     let shell =
@@ -6266,17 +6305,17 @@ fn select_music_arrow_offset_is_shell_prepared() {
     assert!(!screen.contains("config::runtime::get().global_offset_seconds"));
     assert!(screen.contains("state.arrow_bounce_offset"));
     assert!(views.contains("pub arrow_bounce_offset: f32"));
-    assert!(shell.contains("-10.0 * config.global_offset_seconds"));
-    assert!(shell.contains("arrow_bounce_offset,"));
+    assert!(views.contains("-10.0 * config.global_offset_seconds"));
+    assert!(shell.contains("self.frame_config.clone()"));
 }
 
 #[test]
 fn select_music_session_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     let pack_sync = read_source(
         root.join("crates/deadsync-theme-simply-love/src/screens/select_music/pack_sync.rs"),
     )
@@ -6343,16 +6382,24 @@ fn select_music_session_runtime_is_shell_prepared() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     for contract in [
         "pub struct SelectMusicSessionView",
         "pub struct SelectMusicProfileView",
         "pub struct SelectMusicLastPlayedView",
         "pub struct SelectMusicPadProfileView",
-        "pub play_style: deadsync_profile::PlayStyle",
-        "pub player_side: deadsync_profile::PlayerSide",
         "pub joined: [bool; 2]",
         "pub guest: [bool; 2]",
         "pub music_rate: f32",
+    ] {
+        assert!(
+            shared_select.contains(contract),
+            "missing shared session contract {contract}"
+        );
+    }
+    for contract in [
+        "pub type SelectMusicSessionView =",
         "pub session: SelectMusicSessionView",
         "pub profiles: SelectMusicProfileView",
         "pub last_played: SelectMusicLastPlayedView",
@@ -6369,7 +6416,7 @@ fn select_music_session_runtime_is_shell_prepared() {
     let init_shell = read_source(root.join("crates/deadsync-shell/src/select_music.rs"))
         .expect("shell Select Music init preparation should be readable");
     for prepared_read in [
-        "pub(crate) fn session_view() -> SelectMusicSessionView",
+        "pub(crate) fn session_view() -> SelectMusicSessionRuntime",
         "pub(crate) fn profile_view() -> SelectMusicProfileView",
         "profile::get_session_snapshot()",
         "profile::is_session_side_guest",
@@ -6386,7 +6433,7 @@ fn select_music_session_runtime_is_shell_prepared() {
     let runtime_shell =
         read_source(root.join("crates/deadsync-shell/src/app/select_music_views.rs"))
             .expect("shell Select Music runtime preparation should be readable");
-    assert!(runtime_shell.contains("let session_view = SelectMusicSessionView"));
+    assert!(runtime_shell.contains("let session_view = SelectMusicSessionRuntime"));
     assert!(runtime_shell.contains("let profiles = profile_views_dirty.then("));
     assert!(runtime_shell.contains(".then(deadsync_profile::runtime_favorite_snapshot)"));
     assert!(runtime_shell.contains("fn select_music_pad_profiles("));
@@ -6419,8 +6466,7 @@ fn select_music_session_runtime_is_shell_prepared() {
             "missing session request {request}"
         );
     }
-    let mut executor = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let mut executor = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     executor.push_str(
         &read_source(root.join("crates/deadsync-shell/src/app/profile_requests.rs"))
             .expect("shell profile executor should be readable"),
@@ -6455,14 +6501,14 @@ fn select_music_session_runtime_is_shell_prepared() {
 #[test]
 fn select_music_feature_policy_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/select_music.rs"))
-        .expect("shell Select Music policy preparation should be readable");
+    let registry = read_source(root.join("src/theme_registry.rs"))
+        .expect("theme registry should be readable");
     let runtime_shell =
         read_source(root.join("crates/deadsync-shell/src/app/select_music_views.rs"))
             .expect("shell Select Music runtime view preparation should be readable");
@@ -6636,10 +6682,12 @@ fn select_music_feature_policy_is_shell_prepared() {
         "config.machine_pack_ini_offsets",
         "config.machine_default_sync_offset",
     ] {
-        assert!(shell.contains(field));
+        assert!(views.contains(field), "views missing policy field {field}");
     }
     assert!(
-        runtime_shell.contains("crate::select_music::policy_view(config)")
+        registry.contains("SelectMusicInitView::from_host")
+            && registry.contains("SelectMusicRuntimeView::from_host")
+            && runtime_shell.contains("self.frame_config.clone()")
             && screen.contains("state.policy.machine_font")
             && screen.contains("machine_font_key(state.policy.machine_font")
             && screen.contains("state.policy.media.show_previews")
@@ -6660,18 +6708,17 @@ fn select_music_feature_policy_is_shell_prepared() {
 #[test]
 fn select_music_leaderboard_refresh_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
     let shared_views = read_source(root.join("crates/deadsync-theme/src/views.rs"))
         .expect("shared theme views should be readable");
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     assert!(!screen.contains("scores::is_gs_active_for_side"));
     assert!(!screen.contains("scores::refresh_player_leaderboards_for_side"));
@@ -6726,16 +6773,13 @@ fn simply_love_scorebox_uses_shell_prepared_runtime_data() {
     ] {
         assert!(views.contains(contract));
     }
-    let runtime_views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
-        .expect("Simply Love runtime views should be readable");
-    assert!(runtime_views.contains("pub struct SelectMusicScoreboxRequest"));
     let selection = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
         .expect("shared Select Music view should be readable");
+    assert!(selection.contains("pub struct SelectMusicScoreboxRequest"));
     assert!(selection.contains("pub local_records: ScoreboxLocalRecords<'a>"));
     assert!(scorebox.contains("runtime.local_records(chart_hash)"));
 
-    let mut shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let mut shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     shell.push_str(
         &read_source(root.join("crates/deadsync-shell/src/app/select_music_views.rs"))
             .expect("shell Select Music view preparation should be readable"),
@@ -6796,26 +6840,28 @@ fn select_music_leaderboard_overlay_runtime_is_shell_prepared() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     for contract in [
         "pub struct SelectMusicLeaderboardRequest",
         "pub struct SelectMusicLeaderboardSideView",
         "pub struct SelectMusicLeaderboardView",
-        "pub leaderboard: Option<SelectMusicLeaderboardView>",
     ] {
-        assert!(views.contains(contract));
+        assert!(shared_select.contains(contract));
     }
+    assert!(views.contains("pub leaderboard: Option<SelectMusicLeaderboardView>"));
 
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     assert!(screen.contains("pub fn leaderboard_runtime_request"));
     assert!(screen.contains("sync_leaderboard_overlay"));
 
     let shell =
         read_source(root.join("crates/deadsync-shell/src/app/select_music_views.rs"))
             .expect("shell Select Music view preparation should be readable");
-    assert!(shell.contains("select_music::leaderboard_runtime_request"));
+    assert!(contains_rust(&shell, "select_music_state.leaderboard_runtime_request()"));
     assert!(shell.contains("SelectMusicLeaderboardSideView"));
     assert!(shell.contains("scores::get_machine_leaderboard_local_with_names"));
     assert!(shell.contains("scores::get_or_fetch_player_leaderboards_for_profile"));
@@ -6833,8 +6879,7 @@ fn select_music_leaderboard_overlay_runtime_is_shell_prepared() {
         );
     }
     assert!(
-        read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-            .expect("shell app should be readable")
+        module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false)
             .contains("profile_data::runtime_music_profile_snapshot")
             && select_music_runtime
                 .contains("scores::get_or_fetch_player_leaderboards_for_profile"),
@@ -6849,14 +6894,13 @@ fn select_music_replay_cache_is_shell_owned() {
         "crates/deadsync-theme-simply-love/src/screens/components/select_music/select_music_menu/replay.rs",
     ))
     .expect("Select Music replay overlay should be readable");
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     for runtime_access in [
         "deadsync_online::score_compat",
@@ -6873,7 +6917,7 @@ fn select_music_replay_cache_is_shell_owned() {
     assert!(screen.contains("pub fn sync_machine_replays("));
     assert!(effects.contains("LoadMachineReplays {"));
     assert!(shell.contains("scores::get_machine_replays_local(&chart_hash, max_entries)"));
-    assert!(shell.contains("select_music::sync_machine_replays("));
+    assert!(contains_rust(&shell, "select_music_state.sync_machine_replays(entries)"));
     for path in rust_files(&root.join("crates/deadsync-theme-simply-love/src")) {
         let source = read_source(&path).expect("Simply Love source should be readable");
         let score_alias = source.match_indices("scores::").any(|(index, _)| {
@@ -6920,6 +6964,8 @@ fn music_wheel_runtime_data_is_shell_prepared() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     for contract in [
         "pub const MUSIC_WHEEL_SLOT_COUNT: usize = 19",
         "pub enum MusicWheelSlotRuntimeRequest",
@@ -6930,29 +6976,28 @@ fn music_wheel_runtime_data_is_shell_prepared() {
         "pub translated_titles: bool",
         "pub song_bg_dimmed: bool",
         "pub section_bg_dimmed: bool",
-        "pub slots: [MusicWheelSlotRuntimeView; MUSIC_WHEEL_SLOT_COUNT]",
-        "pub music_wheel: Option<MusicWheelRuntimeView>",
+        "pub slots: [MusicWheelSlotRuntimeView<ScoreType>; MUSIC_WHEEL_SLOT_COUNT]",
     ] {
         assert!(
-            views.contains(contract),
-            "missing wheel contract {contract}"
+            shared_select.contains(contract),
+            "missing shared wheel contract {contract}"
         );
     }
+    assert!(views.contains("pub music_wheel: Option<MusicWheelRuntimeView>"));
 
-    let select_music = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
-    let select_course = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let select_music = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
+    let select_course = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     assert!(select_music.contains("pub fn music_wheel_runtime_request"));
     assert!(select_course.contains("pub fn music_wheel_runtime_request"));
     assert!(select_course.contains("pub fn sync_runtime_view"));
 
-    let mut shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let mut shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     shell.push_str(
         &read_source(root.join("crates/deadsync-shell/src/app/select_music_views.rs"))
             .expect("shell Select Music view preparation should be readable"),
@@ -6973,8 +7018,8 @@ fn music_wheel_runtime_data_is_shell_prepared() {
         "context.get_or_fetch_tournament_rank",
         "scores::get_cached_itl_tournament_overall_ranks_for_profile",
         ".get_or_fetch_srpg_self_score",
-        "select_music::music_wheel_runtime_request",
-        "select_course::music_wheel_runtime_request",
+        "select_music_state.music_wheel_runtime_request()",
+        "select_course_state.music_wheel_runtime_request()",
         "let bar_color = config.machine_bar_color.resolve(config.visual_style.presentation_style(config.srpg_variant))",
         "translated_titles: config.translated_titles",
         "song_bg_dimmed: config.visual_style.is_srpg()",
@@ -7042,10 +7087,10 @@ fn selection_screen_chrome_and_search_use_prepared_player_state() {
     let ranking = production_source(&root.join("crates/deadsync-simfile/src/song_search_index.rs"));
     assert!(ranking.contains("chart_type: &str"));
 
-    let select_music = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let select_music = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     for prepared_use in [
         "state.session.play_style.chart_type()",
         "joined: state.session.joined[idx]",
@@ -7059,10 +7104,10 @@ fn selection_screen_chrome_and_search_use_prepared_player_state() {
         );
     }
 
-    let select_course = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let select_course = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     for prepared_use in [
         "players: [SelectFlowPlayerView; 2]",
         "if let Some(players) = view.players",
@@ -7076,10 +7121,10 @@ fn selection_screen_chrome_and_search_use_prepared_player_state() {
         );
     }
 
-    let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
-        .expect("Simply Love views should be readable");
-    assert!(views.contains("pub avatar_texture_keys: [Option<Arc<str>>; 2]"));
-    assert!(views.contains("pub players: Option<[SelectFlowPlayerView; 2]>"));
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
+    assert!(shared_select.contains("pub avatar_texture_keys: [Option<Arc<str>>; 2]"));
+    assert!(shared_select.contains("pub players: Option<[SelectFlowPlayerView; 2]>"));
 
     let select_music_shell =
         read_source(root.join("crates/deadsync-shell/src/select_music.rs"))
@@ -7087,8 +7132,7 @@ fn selection_screen_chrome_and_search_use_prepared_player_state() {
     let select_flow_shell =
         read_source(root.join("crates/deadsync-shell/src/select_flow.rs"))
             .expect("shell select-flow adapter should be readable");
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(select_music_shell.contains("avatar_texture_keys: std::array::from_fn"));
     assert!(select_flow_shell.contains("pub(crate) fn players_view()"));
     assert!(app.contains("Self::select_course_players(profile_snapshot)"));
@@ -7097,10 +7141,10 @@ fn selection_screen_chrome_and_search_use_prepared_player_state() {
 #[test]
 fn select_course_score_pane_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     let (_, composition) = screen
         .split_once("pub fn push_actors")
         .expect("Select Course should keep an actor-composition entry point");
@@ -7119,8 +7163,8 @@ fn select_course_score_pane_is_shell_prepared() {
     assert!(screen.contains("pub fn score_runtime_request"));
     assert!(screen.contains("state.score_view"));
 
-    let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
-        .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     for contract in [
         "pub struct SelectCourseScoreRequest",
         "pub struct SelectCourseScoreView",
@@ -7128,23 +7172,22 @@ fn select_course_score_pane_is_shell_prepared() {
         "pub score: Option<SelectCourseScoreView>",
     ] {
         assert!(
-            views.contains(contract),
+            shared_select.contains(contract),
             "missing course score contract {contract}"
         );
     }
 
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     for runtime_owner in [
         "fn prepare_select_course_score",
-        "select_course::score_runtime_request",
+        "select_course_state.score_runtime_request()",
         "let profile_view = &profile_snapshot.scorebox",
         "scores::get_cached_local_score_for_profile",
         "scores::get_machine_record_local",
-        "SelectCourseRuntimeView {",
+        "SelectCourseRuntime {",
     ] {
         assert!(
-            shell.contains(runtime_owner),
+            contains_rust(&shell, runtime_owner),
             "shell must own Select Course score operation {runtime_owner}"
         );
     }
@@ -7169,10 +7212,10 @@ fn select_course_score_pane_is_shell_prepared() {
 #[test]
 fn select_course_runtime_and_caches_are_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     for runtime_access in [
         "config::runtime::get()",
         "profile::",
@@ -7204,13 +7247,22 @@ fn select_course_runtime_and_caches_are_shell_prepared() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     for contract in [
         "pub struct SelectCoursePolicyView",
         "pub struct SelectCourseContextView",
         "pub struct SelectCoursePresentationInitView",
+        "pub last_course_path: Option<PathBuf>",
+    ] {
+        assert!(
+            shared_select.contains(contract),
+            "missing shared course contract {contract}"
+        );
+    }
+    for contract in [
         "pub song_packs: Vec<deadsync_chart::SongPack>",
         "pub courses: Vec<deadsync_simfile::runtime_cache::CourseData>",
-        "pub last_course_path: Option<PathBuf>",
     ] {
         assert!(
             views.contains(contract),
@@ -7227,7 +7279,7 @@ fn select_course_runtime_and_caches_are_shell_prepared() {
         ".last_played_course(context.play_style)",
         "scores::played_chart_counts_for_machine()",
         "PreparedCourseCatalog::new(",
-        "select_course::init_prepared(",
+        "(mount.init_prepared)(",
     ] {
         assert!(
             service.contains(shell_owner),
@@ -7261,10 +7313,10 @@ fn profile_load_preparation_worker_is_shell_owned() {
     assert!(profile_load.contains("state.next_screen.map(ThemeEffect::Navigate)"));
     assert!(!profile_load.contains("PlayMode"));
 
-    let select_course = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let select_course = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     assert!(!select_course.contains("deadsync_online::score_compat"));
     assert!(!select_course.contains("scores::played_chart_counts_for_machine"));
     assert!(select_course.contains("pub fn init(init_view: SelectCourseInitView)"));
@@ -7282,8 +7334,8 @@ fn profile_load_preparation_worker_is_shell_owned() {
         "mpsc::sync_channel(1)",
         "scores::prewarm_select_music_score_caches",
         "scores::played_chart_counts_for_machine",
-        "select_music::init(init)",
-        "PreparedState::Course(Box::new(prepare_course_screen()))",
+        "(select_music.init)(init, &config)",
+        "PreparedState::Course(Box::new(prepare_course_screen(select_course, &config)))",
     ] {
         assert!(
             service.contains(runtime_owner),
@@ -7291,8 +7343,7 @@ fn profile_load_preparation_worker_is_shell_owned() {
         );
     }
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     for integration in [
         "profile_load: crate::profile_load::Service",
         "fn poll_profile_load",
@@ -7300,7 +7351,7 @@ fn profile_load_preparation_worker_is_shell_owned() {
         "self.profile_load.start(play_mode, select_music)",
         "self.profile_load.poll()",
         "let target = match prepared",
-        "profile_load::sync_ready(&mut self.state.screens.profile_load_state, target)",
+        "self.state.screens.profile_load_state.sync_ready(target)",
         "selection.push_profile_load(",
         "selection.push_course(",
     ] {
@@ -7314,10 +7365,10 @@ fn profile_load_preparation_worker_is_shell_owned() {
 #[test]
 fn options_online_reinitialization_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let input = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/options/input.rs"),
-    )
-    .expect("Simply Love Options input should be readable");
+    let input = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/options/input.rs"),
+        false,
+    );
     assert!(!input.contains("deadsync_online::runtime::init"));
     assert_eq!(input.matches("queue_online_reinitialize(state)").count(), 2);
     assert!(input.contains("SubRowId::EnableGrooveStats | SubRowId::EnableBoogieStats"));
@@ -7327,8 +7378,7 @@ fn options_online_reinitialization_is_shell_owned() {
         .expect("Simply Love effects should be readable");
     assert!(effects.contains("pub enum OnlineRequest"));
     assert!(effects.contains("Reinitialize,"));
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(shell.contains("OnlineRequest::Reinitialize"));
     assert!(shell.contains("deadsync_online::runtime::init()"));
 }
@@ -7343,8 +7393,7 @@ fn options_folder_paths_are_shell_prepared() {
         read_source(theme.join("state.rs")).expect("Options state should be readable");
     let views = read_source(root.join("crates/deadsync-theme/src/views.rs"))
         .expect("generic theme views should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let reload = read_source(theme.join("reload.rs"))
         .expect("Options reload source should be readable");
 
@@ -7367,10 +7416,10 @@ fn options_folder_paths_are_shell_prepared() {
 #[test]
 fn select_music_uses_shell_prepared_paths_and_playlists() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let select_music = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let select_music = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     for forbidden in [
         "deadlib_platform::dirs",
         "std::fs",
@@ -7400,28 +7449,26 @@ fn select_music_uses_shell_prepared_paths_and_playlists() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     let shell = read_source(root.join("crates/deadsync-shell/src/select_music.rs"))
         .expect("shell Select Music adapter should be readable");
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
-    let runtime =
-        read_source(root.join("crates/deadsync-shell/src/app/select_music_views.rs"))
-            .expect("shell Select Music view preparation should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(
         views.contains("pub struct SelectMusicInitView")
-            && views.contains("pub struct SelectMusicPlaylistView")
+            && shared_select.contains("pub struct SelectMusicPlaylistView")
             && views.contains("pub song_scan_roots: Vec<PathBuf>")
             && views.contains("pub song_packs: Vec<deadsync_chart::SongPack>")
             && views.contains("pub sync_graph_mode:")
             && views.contains("pub sync_confidence_percent: u8")
+            && views.contains("config.null_or_die_sync_graph")
+            && views.contains("config.null_or_die_confidence_percent")
             && shell.contains("dirs: &deadsync_config::dirs::AppDirs")
             && shell.contains("std::fs::read_dir")
             && shell.contains("std::fs::read_to_string")
-            && shell.contains("pub(crate) fn init_view(dirs: &deadsync_config::dirs::AppDirs) -> SelectMusicInitView")
-            && runtime.contains("config.null_or_die_sync_graph")
-            && runtime.contains("config.null_or_die_confidence_percent")
+            && shell.contains("pub(crate) fn init_view(dirs: &deadsync_config::dirs::AppDirs) -> SelectMusicInitHostRuntime")
             && app.contains("crate::select_music::prepared_init_view(&self.dirs)")
-            && app.contains("select_music::init(init_view)"),
+            && app.contains("(self.state.screens.select_music_mount.init)(init_view, &cfg)"),
         "shell must resolve Select Music paths and load playlist files"
     );
 }
@@ -7448,10 +7495,10 @@ fn simfile_takes_load_settings_and_duration_probing_from_its_callers() {
 #[test]
 fn content_reload_execution_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     for runtime_work in [
         "deadsync_simfile::app_runtime",
         "runtime_cache::get_song_cache",
@@ -7601,8 +7648,7 @@ fn content_reload_execution_is_shell_owned() {
         );
     }
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     for integration in [
         "content_reload: crate::content_reload::Service",
         "RuntimeRequest::Content(request)",
@@ -7615,12 +7661,12 @@ fn content_reload_execution_is_shell_owned() {
         "startup_load.apply(events)",
         "startup_load.complete_if_finished()",
         "startup_screen.push_loading",
-        "options::sync_reload_events",
-        "select_music::sync_reload_events",
+        "options_state.sync_reload_events",
+        "select_music_state.sync_reload_events",
         "self.content_reload.poll()",
     ] {
         assert!(
-            app.contains(integration),
+            contains_rust(&app, integration),
             "shell app is missing {integration}"
         );
     }
@@ -7629,10 +7675,10 @@ fn content_reload_execution_is_shell_owned() {
 #[test]
 fn select_music_history_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
-    )
-    .expect("Select Music source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        false,
+    );
     for runtime_read in [
         "scores::played_chart_counts_for_machine()",
         "scores::recent_played_chart_hashes_for_machine()",
@@ -7653,18 +7699,18 @@ fn select_music_history_is_shell_prepared() {
         "build_recent_grouped_entries(&ranking, &mut ranking_workspace, &init_view.history)"
     ));
 
-    let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
-        .expect("Simply Love views should be readable");
+    let shared_select = read_source(root.join("crates/deadsync-theme/src/select_music.rs"))
+        .expect("shared Select Music contracts should be readable");
     for contract in [
         "pub struct SelectMusicHistorySideView",
         "pub struct SelectMusicHistoryView",
         "pub machine_played_chart_counts: Vec<(String, u32)>",
         "pub machine_recent_chart_hashes: Vec<String>",
-        "pub cached_scores: Vec<(String, deadsync_score::CachedScore)>",
+        "pub cached_scores: Vec<(String, CachedScore)>",
         "pub history: SelectMusicHistoryView",
     ] {
         assert!(
-            views.contains(contract),
+            shared_select.contains(contract),
             "missing history contract {contract}"
         );
     }
@@ -7693,7 +7739,7 @@ fn select_music_history_is_shell_prepared() {
 fn select_music_lobby_runtime_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love/src");
-    let select_music = production_source(&theme.join("screens/select_music.rs"));
+    let select_music = module_source(&theme.join("screens/select_music.rs"), true);
     let overlay =
         production_source(&theme.join("screens/components/select_music/lobby_overlay.rs"));
     for runtime_call in [
@@ -7731,8 +7777,7 @@ fn select_music_lobby_runtime_is_shell_owned() {
             && effects.contains("pub enum LobbyRequest")
     );
 
-    let mut shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let mut shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     shell.push_str(
         &read_source(root.join("crates/deadsync-shell/src/app/lobby_views.rs"))
             .expect("shell lobby view owner should be readable"),
@@ -7784,10 +7829,8 @@ fn select_music_lobby_runtime_is_shell_owned() {
 fn gameplay_and_evaluation_lobby_runtime_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love/src");
-    let gameplay = read_source(theme.join("screens/gameplay.rs"))
-        .expect("Simply Love Gameplay source should be readable");
-    let evaluation = read_source(theme.join("screens/evaluation.rs"))
-        .expect("Simply Love Evaluation source should be readable");
+    let gameplay = module_source(&theme.join("screens/gameplay.rs"), false);
+    let evaluation = module_source(&theme.join("screens/evaluation.rs"), true);
     for runtime_call in [
         "runtime_snapshot",
         "runtime_reconnect_status_text",
@@ -7814,8 +7857,7 @@ fn gameplay_and_evaluation_lobby_runtime_is_shell_owned() {
             && evaluation.contains("SimplyLoveLobbyRequest::UpdateMachineStats")
     );
 
-    let mut shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let mut shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     shell.push_str(
         &read_source(root.join("crates/deadsync-shell/src/app/evaluation_views.rs"))
             .expect("shell Evaluation view owner should be readable"),
@@ -7823,7 +7865,7 @@ fn gameplay_and_evaluation_lobby_runtime_is_shell_owned() {
     for shell_owner in [
         "fn sync_active_online_runtime_view",
         "state.lobby_session.sync_runtime_view(lobby)",
-        "ActiveTheme::sync_evaluation_runtime",
+        "evaluation_state.sync_runtime(",
         "LobbyRequest::UpdateMachineStats",
         "runtime_update_machine_state_sides_with_stats_default",
     ] {
@@ -7837,16 +7879,22 @@ fn gameplay_and_evaluation_lobby_runtime_is_shell_owned() {
 #[test]
 fn gameplay_config_and_profile_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let gameplay =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("Simply Love Gameplay source should be readable");
-    let gameplay_stats = read_source(root.join(
-        "crates/deadsync-theme-simply-love/src/screens/components/gameplay/gameplay_stats.rs",
-    ))
-    .expect("Simply Love Gameplay statistics should be readable");
-    let practice =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"))
-            .expect("Simply Love Practice source should be readable");
+    let gameplay = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
+    let gameplay_stats = module_source(
+        &root.join(
+            "crates/deadsync-theme-simply-love/src/screens/components/gameplay/gameplay_stats.rs",
+        ),
+        false,
+    );
+    let practice = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        false,
+    );
+    let gameplay_checked =
+        gameplay.replace("deadsync_profile_gameplay::stage_scores::", "");
     for runtime_read in [
         "config::runtime::get()",
         "deadsync_online::score_compat",
@@ -7858,7 +7906,7 @@ fn gameplay_config_and_profile_runtime_is_shell_prepared() {
         "deadsync_simfile::app_runtime",
     ] {
         assert!(
-            !gameplay.contains(runtime_read),
+            !gameplay_checked.contains(runtime_read),
             "Gameplay still reads config/profile runtime through {runtime_read}"
         );
     }
@@ -7943,8 +7991,7 @@ fn gameplay_config_and_profile_runtime_is_shell_prepared() {
         );
     }
 
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let presentation_init = shell
         .split_once("fn gameplay_presentation_init(")
         .and_then(|(_, rest)| rest.split_once("fn gameplay_offset_snapshot("))
@@ -8008,8 +8055,7 @@ fn authored_song_backgrounds_use_the_game_timeline() {
     let stage = production_source(&root.join("crates/deadsync-assets/src/gameplay_stage.rs"));
     let init = production_source(&root.join("crates/deadsync-gameplay/src/runtime_init.rs"));
     let charts = production_source(&root.join("crates/deadsync-profile-gameplay/src/stage_charts.rs"));
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell background sync");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let theme = read_source(root.join("crates/deadsync-assets/src/gameplay_presentation/background.rs"))
         .expect("theme background presentation");
 
@@ -8027,8 +8073,7 @@ fn authored_song_backgrounds_use_the_game_timeline() {
 #[test]
 fn gameplay_frame_hot_path_uses_song_lifetime_caches() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let online_sync = shell
         .split_once("fn sync_active_online_runtime_view")
         .and_then(|(_, rest)| rest.split_once("fn scorebox_side_view"))
@@ -8127,8 +8172,7 @@ fn gameplay_itl_warning_is_song_lifetime_and_catalog_independent() {
         "ITL warning preparation must derive the current pack without scanning the song catalog"
     );
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = production_source(&root.join("crates/deadsync-shell/src/app/stage_lifecycle.rs"));
     let loading = read_source(root.join("crates/deadsync-shell/src/app/lua_loading.rs"))
         .expect("shell Lua loading completion should be readable");
     for (entry, source) in [("Gameplay", app), ("Practice", loading)] {
@@ -8143,10 +8187,10 @@ fn gameplay_itl_warning_is_song_lifetime_and_catalog_independent() {
 #[test]
 fn evaluation_score_service_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_read in [
         "deadsync_online::runtime",
         "online::is_boogiestats_active",
@@ -8164,9 +8208,12 @@ fn evaluation_score_service_is_shell_prepared() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let eval_contract = read_source(root.join("crates/deadsync-theme/src/evaluation.rs"))
+        .expect("Evaluation contract should be readable");
     assert!(
         views.contains("pub struct EvaluationRuntimeView")
-            && views.contains("pub enum SimplyLoveGrooveStatsService")
+            && eval_contract.contains("pub enum GrooveStatsService")
+            && views.contains("GrooveStatsService as SimplyLoveGrooveStatsService")
     );
 
     let shell = read_source(root.join("crates/deadsync-shell/src/app/evaluation_views.rs"))
@@ -8187,10 +8234,10 @@ fn evaluation_submission_runtime_is_shell_owned() {
     assert!(arrowcloud.contains("publish_result_dialog_request(&job, success.result_dialog_urls)"));
     assert!(!arrowcloud.contains("show_arrowcloud_result_dialogs"));
     assert!(!arrowcloud.contains("spawn_result_dialog_download"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_call in [
         "deadsync_profile_gameplay::save_local_scores_from_app_runtime",
         "deadsync_profile_gameplay::save_itl_data_from_app_runtime",
@@ -8220,13 +8267,14 @@ fn evaluation_submission_runtime_is_shell_owned() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let eval_contract = read_source(root.join("crates/deadsync-theme/src/evaluation.rs"))
+        .expect("Evaluation contract should be readable");
     assert!(
-        views.contains("pub struct EvaluationSubmissionView")
+        eval_contract.contains("pub struct EvaluationSubmissionView")
             && views.contains("pub submissions: Option<[EvaluationSubmissionView; 2]>")
     );
 
-    let mut shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let mut shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let result_dialog_worker =
         production_source(&root.join("crates/deadsync-shell/src/app/arrowcloud_result_dialog.rs"));
     assert!(result_dialog_worker.contains("request.download_images()"));
@@ -8265,10 +8313,10 @@ fn evaluation_submission_runtime_is_shell_owned() {
 #[test]
 fn evaluation_leaderboards_are_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_access in [
         "deadsync_online::score_compat",
         "scores::get_or_fetch_player_leaderboards_for_side",
@@ -8300,8 +8348,7 @@ fn evaluation_leaderboards_are_shell_prepared() {
         runtime_views.contains("pub scoreboxes: Option<[ScoreboxSideView; 2]>")
     );
 
-    let mut shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let mut shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     shell.push_str(
         &read_source(root.join("crates/deadsync-shell/src/app/evaluation_views.rs"))
             .expect("shell Evaluation view owner should be readable"),
@@ -8318,7 +8365,7 @@ fn evaluation_leaderboards_are_shell_prepared() {
         "deadsync_profile_gameplay::itl_eval_state_from_app_runtime",
         "scores::get_or_fetch_player_leaderboards_for_profile",
         "profile_data::runtime_music_profile_snapshot",
-        "ActiveTheme::evaluation_leaderboard_requests",
+        "state.leaderboard_requests()",
     ] {
         assert!(
             contains_rust(&shell, shell_owner),
@@ -8330,10 +8377,10 @@ fn evaluation_leaderboards_are_shell_prepared() {
 #[test]
 fn evaluation_config_and_profile_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_access in ["config::runtime::get()", "profile::"] {
         assert!(
             !evaluation.contains(runtime_access),
@@ -8377,9 +8424,12 @@ fn evaluation_config_and_profile_runtime_is_shell_prepared() {
 
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
+    let eval_contract = read_source(root.join("crates/deadsync-theme/src/evaluation.rs"))
+        .expect("Evaluation contract should be readable");
+    assert!(eval_contract.contains("pub struct EvaluationPlayerView"));
+    assert!(eval_contract.contains("pub struct EvaluationHostContext"));
     for prepared_view in [
         "pub struct EvaluationPolicyView",
-        "pub struct EvaluationPlayerView",
         "pub struct EvaluationContextView",
         "pub favorites: Option<[bool; 2]>",
         "pub transparent_panels: bool",
@@ -8391,8 +8441,7 @@ fn evaluation_config_and_profile_runtime_is_shell_prepared() {
         );
     }
 
-    let mut shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let mut shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     shell.push_str(
         &read_source(root.join("crates/deadsync-shell/src/app/evaluation_views.rs"))
             .expect("shell Evaluation view owner should be readable"),
@@ -8481,14 +8530,14 @@ fn qr_login_workers_and_persistence_are_shell_owned() {
         );
     }
 
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(
         shell_app.contains("self.qr_login.poll()")
             && shell_app.contains("OnlineRequest::StartQrLogin")
             && shell_app.contains("OnlineRequest::CancelQrLogin")
-            && shell_app.contains("screens::arrowcloud_login::apply_events")
-            && shell_app.contains("screens::groovestats_login::apply_events")
+            && shell_app.contains("arrowcloud_login_state")
+            && shell_app.contains("groovestats_login_state")
+            && shell_app.contains(".apply_events(events)")
     );
 }
 
@@ -8553,12 +8602,11 @@ fn simply_love_main_menu_uses_prepared_runtime_view() {
         );
     }
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(app.contains("crate::main_menu::runtime_view(self.state.coin.coin_balance())"));
     for hook in [
         "menu_state: crate::title_menu::InstalledMenu",
-        "(mount.title)(color_index)",
+        "(mount.title)(color_index, cfg)",
         "menu_state.sync_runtime(",
         "menu_state.update(",
         "MainMenuPhase::Entering",
@@ -8599,8 +8647,7 @@ fn simply_love_three_key_navigation_uses_prepared_policy() {
         "manage_local_profiles.rs",
         "menu.rs",
     ] {
-        let source = read_source(screens.join(screen))
-            .expect("three-key navigation consumer should be readable");
+        let source = module_source(&screens.join(screen), false);
         assert!(
             source.contains("dedicated_three_key_nav"),
             "{screen} must consume prepared three-key navigation policy"
@@ -8621,8 +8668,7 @@ fn simply_love_shared_visuals_use_theme_resolved_policy() {
     let visual_styles =
         read_source(root.join("crates/deadsync-theme-simply-love/src/visual_styles.rs"))
             .expect("Simply Love visual-style facade should be readable");
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), true);
 
     for (name, source) in [("screen bar", &screen_bar), ("background", &background)] {
         for runtime_read in [
@@ -8675,10 +8721,13 @@ fn simply_love_shared_visuals_use_theme_resolved_policy() {
             );
         }
     }
+    let registry = read_source(root.join("src/theme_registry.rs"))
+        .expect("theme registry should be readable");
     assert!(
-        shell.contains("let visual = SimplyLoveVisualPolicyView::from_config(config)")
-            && shell.contains("visual.background_video(config.show_video_backgrounds)")
+        !shell.contains("SimplyLoveVisualPolicyView")
             && !shell.contains("visual_styles::for_style_and_variant(")
+            && registry.contains("SimplyLoveVisualPolicyView::from_config")
+            && registry.contains(".background_video(enabled)")
             && contains_rust(&views, "machine_bar_color.resolve(config.visual_style.presentation_style(config.srpg_variant))")
             && views.contains("visual_styles::for_style_and_variant(")
     );
@@ -8687,17 +8736,17 @@ fn simply_love_shared_visuals_use_theme_resolved_policy() {
 #[test]
 fn simply_love_mappings_uses_shell_prepared_config_state() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/mappings.rs"))
-            .expect("Simply Love mappings screen should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/mappings.rs"),
+        false,
+    );
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
     let shell = read_source(root.join("crates/deadsync-shell/src/mappings.rs"))
         .expect("shell mappings adapter should be readable");
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     for runtime_read in [
         "crate::config",
@@ -8728,9 +8777,9 @@ fn simply_love_mappings_uses_shell_prepared_config_state() {
             && screen.contains("cleared_keymap")
     );
     assert!(
-        shell.contains("pub(crate) fn runtime_view() -> MappingsRuntimeView")
+        shell.contains("pub(crate) fn runtime_view() -> MappingsHostRuntime")
             && shell.contains("keymap: get_keymap()")
-            && shell.contains("machine_font: cfg.machine_font")
+            && views.contains("machine_font: config.machine_font")
             && screen.contains("machine_font_key(state.runtime.machine_font")
             && shell.contains("pub(crate) fn execute(request: MappingsConfigRequest)")
             && shell.contains("config::keybinds::update_keymap_binding_unique_keyboard_saved")
@@ -8776,8 +8825,11 @@ fn simply_love_select_flow_uses_shell_prepared_session_state() {
     let profile_executor = read_source(root.join("crates/deadsync-shell/src/app/profile_requests.rs"))
         .expect("shell profile executor should be readable");
 
-    assert!(views.contains("pub struct SelectFlowPlayerView"));
+    let selection_contract = read_source(root.join("crates/deadsync-theme/src/selection.rs"))
+        .expect("selection contract should be readable");
+    assert!(selection_contract.contains("pub struct SelectFlowPlayerView"));
     assert!(views.contains("pub struct SelectFlowRuntimeView"));
+    assert!(!shell.contains("deadsync_theme_simply_love"));
     assert!(profile_requests.contains("SetPlayStyle(PlayStyle)"));
     assert!(profile_requests.contains("SetPlayMode(PlayMode)"));
     for shell_access in [
@@ -8801,19 +8853,19 @@ fn music_wheels_use_the_game_catalog_and_keep_auxiliary_screens() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let game = production_source(&root.join("crates/deadsync-gameplay/src/music_wheel.rs"));
     let theme = root.join("crates/deadsync-theme-simply-love/src/screens");
-    let selection = read_source(theme.join("select_music.rs")).expect("Select Music source");
+    let selection = module_source(&theme.join("select_music.rs"), false);
     let wheel = production_source(&theme.join("components/select_music/music_wheel.rs"));
     let openitg = production_source(&root.join("crates/deadsync-theme-openitg/src/select_music.rs"));
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs")).expect("application source");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(game.contains("pub use deadsync_chart::music_wheel::{MusicWheelEntry, WheelRandomAction}"));
     assert!(selection.contains("pub use deadsync_gameplay::music_wheel::MusicWheelEntry"));
     assert!(selection.contains("wheel_entry_index(state.selected_index, direction,"));
     assert!(wheel.contains("wheel_entry_index(p.selected_index,"));
     assert!(openitg.contains("SelectMusicView<'_>"));
     assert!(app.contains("self.state.screens.wheel(CurrentScreen::SelectMusic)"));
-    assert!(app.contains("select_music::select_music_view("));
+    assert!(app.contains("state.select_music_view(stage_number, loaded_banner)"));
     assert!(app.contains("selection.push_music("));
-    assert!(app.contains("select_music::push_select_music_overlays("));
+    assert!(app.contains("state.push_overlays("));
     assert!(selection.contains("push_select_music_overlays(actors, state, asset_manager, visual_policy, true, None)"));
     assert!(contains_rust(
         &app,
@@ -8828,7 +8880,7 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     let main = production_source(&root.join("src/main.rs"));
     let mounting = production_source(&shell.join("mounted_theme.rs"));
     let registry = production_source(&root.join("src/theme_registry.rs"));
-    let app = read_source(shell.join("app/mod.rs")).expect("application source");
+    let app = module_source(&shell.join("app/mod.rs"), false);
     let app = app.split("\n#[cfg(test)]\nmod tests {").next().unwrap();
 
     assert!(main.contains("theme_registry::mount(config.theme_flag)"));
@@ -8836,10 +8888,168 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     assert!(registry.contains("ThemeFlag::StepMania395 => ThemeMount"));
     assert!(registry.contains("InstalledMenu::mount::<StepManiaTheme>"));
     assert!(registry.contains("session_end: Some(Box::new(StepManiaSessionEnd))"));
+    assert!(registry.contains("session_end: Some(Box::new(OpenItgSessionEnd))"));
     let native_mount = registry.split("ThemeFlag::StepMania395 => ThemeMount").nth(1).unwrap()
         .split("ThemeFlag::SimplyLove => ThemeMount").next().unwrap();
-    assert!(!native_mount.contains("FALLBACK_TRANSITIONS"));
+    let openitg_mount = registry.split("ThemeFlag::OpenItg => ThemeMount").nth(1).unwrap();
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            !mount_arm.contains("SIMPLY_LOVE_TRANSITIONS"),
+            "{name} must mount its own native ScreenTransitionMount instead of Simply Love transitions"
+        );
+    }
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            contains_rust(mount_arm, "profile_picker: standard_profile_picker"),
+            "{name} must mount the host-owned standard profile picker"
+        );
+        assert!(
+            contains_rust(mount_arm, "selection_flow: STANDARD_SELECTION_FLOW"),
+            "{name} must mount the host-owned standard selection flow"
+        );
+        assert!(
+            !mount_arm.contains("BASE_SELECTION_FLOW"),
+            "{name} must not borrow Simply Love's selection flow controllers"
+        );
+    }
+    let standard_selection =
+        production_source(&shell.join("standard_selection.rs"));
+    for forbidden in [
+        "deadsync_theme_simply_love",
+        "deadsync_theme_openitg",
+        "deadsync_theme_stepmania_395",
+        "assets/sounds/",
+    ] {
+        assert!(
+            !standard_selection.contains(forbidden),
+            "host selection controllers must stay theme-independent: {forbidden}"
+        );
+    }
+    assert!(standard_selection.contains("PickerSeats"));
+    assert!(standard_selection.contains("LanguageBundle"));
+    let mounted_selection = production_source(&shell.join("mounted_selection_flow.rs"));
+    assert!(mounted_selection.contains("pub init_color: Option<"));
+    assert!(mounted_selection.contains("init_color: None"));
+    assert!(contains_rust(&mounting, "pub post_song: Option<PostSongMount>"));
+    assert!(contains_rust(&mounting, "pub overlays: Option<ThemeOverlaysMount>"));
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            contains_rust(mount_arm, "overlays: None") && !mount_arm.contains("BASE_OVERLAYS"),
+            "{name} must not mount Simply Love's theme overlays"
+        );
+    }
+    let resources_contract = production_source(&root.join("crates/deadsync-theme/src/resources.rs"));
+    assert!(contains_rust(&resources_contract, "fn bundled_music_paths()"));
+    for expected in [
+        "StepManiaTheme::bundled_music_paths()",
+        "SimplyLoveTheme::bundled_music_paths()",
+        "OpenItgTheme::bundled_music_paths()",
+    ] {
+        assert!(
+            registry.contains(expected),
+            "theme_registry::bundled_music_asset_paths must dispatch via {expected}"
+        );
+    }
+    let openitg_music_arm = registry
+        .split("ThemeFlag::OpenItg => {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("bundled_music_asset_paths OpenItg arm");
+    assert!(
+        !openitg_music_arm.contains("SimplyLoveTheme::bundled_music_paths"),
+        "OpenItg bundled_music_asset_paths must not chain Simply Love's bundled music"
+    );
+    let noteskin_preview =
+        production_source(&root.join("crates/deadsync-assets/src/noteskin_preview.rs"));
+    for item in [
+        "pub struct PreviewSkinModels",
+        "pub fn preview_skin_models(",
+        "pub fn preview_skin_textures(",
+        "pub const fn preview_arrows(",
+        "pub fn preview_part_textures(",
+        "pub fn player_options_preview_textures(",
+    ] {
+        assert!(
+            contains_rust(&noteskin_preview, item),
+            "deadsync-assets::noteskin_preview must own {item}"
+        );
+    }
+    let content_browser_mount = production_source(&shell.join("mounted_content_browser.rs"));
+    let browser_skin = read_source(shell.join("app/browser_skin.rs"))
+        .expect("shell browser skin worker should be readable");
+    let player_options_contract =
+        production_source(&root.join("crates/deadsync-theme/src/player_options.rs"));
+    let player_options_mount = production_source(&shell.join("mounted_player_options.rs"));
+    let option_previews = read_source(shell.join("app/option_previews.rs"))
+        .expect("shell option preview worker should be readable");
+    assert!(!content_browser_mount.contains("BrowserSkinMount"));
+    assert!(!content_browser_mount.contains("Box<dyn Any + Send>"));
+    assert!(!browser_skin.contains("SimplyLoveTheme"));
+    assert!(!player_options_contract.contains("fn player_options_noteskin_textures("));
+    assert!(!player_options_mount.contains("NoteskinPreviewTexturesFn"));
+    assert!(!option_previews.contains("SimplyLoveTheme"));
+    let stage_contract = production_source(&root.join("crates/deadsync-theme/src/stage.rs"));
+    let evaluation_contract =
+        production_source(&root.join("crates/deadsync-theme/src/evaluation.rs"));
+    let evaluation_mount = production_source(&shell.join("mounted_evaluation.rs"));
+    let screen_nav = production_source(&shell.join("app/screen_nav.rs"));
+    assert!(contains_rust(&stage_contract, "fn evaluation_departure_cue("));
+    assert!(!evaluation_contract.contains("fn evaluation_departure_cue("));
+    assert!(!evaluation_mount.contains("departure_cue:"));
+    assert!(screen_nav.contains("screens.stage_presentation.evaluation_departure_cue(origin)"));
+    let select_music_contract =
+        production_source(&root.join("crates/deadsync-theme/src/select_music.rs"));
+    let select_course_mount = production_source(&shell.join("mounted_select_course.rs"));
+    let stage_lifecycle = production_source(&shell.join("app/stage_lifecycle.rs"));
+    assert!(contains_rust(
+        &select_music_contract,
+        "pub fn course_stepchart_label(",
+    ));
+    assert!(!select_course_mount.contains("stepchart_label:"));
+    assert!(stage_lifecycle.contains("deadsync_theme::select_music::course_stepchart_label("));
+    let select_music_mount = production_source(&shell.join("mounted_select_music.rs"));
+    assert!(!select_music_contract.contains("fn resolve_wheel_banner("));
+    assert!(!select_music_mount.contains("resolve_wheel_banner:"));
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            contains_rust(mount_arm, "post_song: None") && !mount_arm.contains("BASE_POST_SONG"),
+            "{name} owns SessionEndPresentation and must not mount Simply Love post_song fallbacks"
+        );
+    }
+    assert!(
+        contains_rust(openitg_mount, "startup: |_| Box::new(OpenItgStartup::default())")
+            && !openitg_mount.contains("startup: startup_screen"),
+        "OpenItg must mount its native OpenItgStartup loading screen"
+    );
+    let logical_input = production_source(&root.join("crates/deadsync-input/src/lib.rs"));
+    assert!(contains_rust(&logical_input, "pub const fn menu_action("));
+    let service_contract = production_source(&root.join("crates/deadsync-theme/src/service_screens.rs"));
+    let service_mount = production_source(&shell.join("mounted_service_screens.rs"));
+    assert!(!service_contract.contains("fn map_menu_action("));
+    assert!(!service_contract.contains("fn preview_skin_textures("));
+    assert!(!service_contract.contains("fn preview_skin_models("));
+    assert!(!service_contract.contains("Box<dyn Any + Send>"));
+    assert!(!service_mount.contains("menu_action:"));
+    for file in ["app/input_routing.rs", "app/stage_lifecycle.rs"] {
+        assert!(
+            production_source(&shell.join(file)).contains("logical_input::menu_action("),
+            "shell {file} must call deadsync_input::menu_action directly"
+        );
+    }
     assert!(contains_rust(native_mount, "gameplay: STEPMANIA_GAMEPLAY"));
+    for hook in [
+        "kind: OpenItgTheme::transition_kind",
+        "exit: OpenItgTheme::out_transition",
+        "screen_alpha: OpenItgTheme::screen_alpha",
+        "OpenItgTheme::transition_audio(",
+        "entry_sound: OpenItgTheme::entry_sound",
+        "exit_sound: OpenItgTheme::exit_sound",
+    ] {
+        assert!(
+            contains_rust(openitg_mount, hook),
+            "unmounted OpenITG transition: {hook}"
+        );
+    }
     for hook in [
         "kind: StepManiaTheme::transition_kind",
         "exit: StepManiaTheme::out_transition",
@@ -8862,10 +9072,13 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     for (interface, implementation) in [
         ("StagePresentation", "OpenItgStagePresentation"),
         ("StagePresentation", "StepManiaStagePresentation"),
+        ("SessionEndPresentation", "OpenItgSessionEnd"),
+        ("SessionEndPresentation", "StepManiaSessionEnd"),
         ("SelectionPresentation", "OpenItgSelectionPresentation"),
         ("SelectionPresentation", "StepManiaMusicWheel"),
         ("SystemOptionsPresentation", "OpenItgSystemOptions"),
         ("AttractPresentation", "OpenItgIntro"),
+        ("StartupPresentation", "OpenItgStartup"),
         ("StartupPresentation", "StepManiaStartup"),
         ("MusicWheelPresentation", "StepManiaMusicWheel"),
         ("PlayerOptionsLayout", "StepManiaPlayerOptions"),
@@ -8903,8 +9116,9 @@ fn selection_theme_owns_density_mesh_and_fallback_artwork() {
             assert!(!source.contains(concrete), "{path} chooses {concrete}");
         }
     }
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
+        true,
     );
     assert!(theme.contains("fn resolve_wheel_banner("));
     assert!(theme.contains("fn set_density_graph("));
@@ -8924,7 +9138,7 @@ fn gameplay_graph_geometry_is_supplied_by_the_theme() {
 
     let theme = root.join("deadsync-theme-simply-love/src");
     let layout = production_source(&theme.join("step_stats.rs"));
-    let gameplay = production_source(&theme.join("screens/gameplay.rs"));
+    let gameplay = module_source(&theme.join("screens/gameplay.rs"), true);
     assert!(layout.contains("fn density_graph_layout("));
     assert!(layout.contains("fn step_stats_density_graph_width("));
     assert!(gameplay.contains("prepared.configure_density_graph(crate::step_stats::density_graph_layout)"));
@@ -9018,7 +9232,7 @@ fn simply_love_navigation_flow_uses_narrow_shell_prepared_inputs() {
     );
     let input = production_source(&root.join("crates/deadsync-shell/src/app/input_routing.rs"));
     let navigation = production_source(&root.join("crates/deadsync-shell/src/app/screen_nav.rs"));
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs")).unwrap();
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(contains_rust(&input, "self.state.session.remember_menu_start(&ev); self.state.screens.menu_state.handle_input(&ev)"));
     for entry in [&app, &navigation] {
         assert!(entry.contains("self.state.session.menu_start_side"));
@@ -9054,21 +9268,23 @@ fn simply_love_post_song_flow_uses_shell_prepared_runtime_state() {
         .expect("Simply Love views should be readable");
     let shell = read_source(root.join("crates/deadsync-shell/src/post_song.rs"))
         .expect("shell post-song adapter should be readable");
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell runtime executor should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let profile_requests = read_source(root.join("crates/deadsync-profile/src/requests.rs"))
         .expect("game profile requests should be readable");
     let profile_executor = read_source(root.join("crates/deadsync-shell/src/app/profile_requests.rs"))
         .expect("shell profile executor should be readable");
 
-    assert!(views.contains("pub struct PostSongPlayerView"));
+    let post_game_contract = read_source(root.join("crates/deadsync-theme/src/post_game.rs"))
+        .expect("post-game contract should be readable");
+    assert!(post_game_contract.contains("pub struct PostSongPlayerView"));
     assert!(views.contains("pub struct PostSongRuntimeView"));
+    assert!(views.contains("machine_font: config.machine_font"));
+    assert!(!shell.contains("deadsync_theme_simply_love"));
     assert!(profile_requests.contains("UpdateInitials([Option<String>; PLAYER_SLOTS])"));
     for shell_access in [
         "profile::get_for_side(side)",
         "scores::total_songs_played_for_side",
         "scores::get_machine_leaderboard_local",
-        "config::runtime::get()",
     ] {
         assert!(
             shell.contains(shell_access),
@@ -9078,15 +9294,15 @@ fn simply_love_post_song_flow_uses_shell_prepared_runtime_state() {
     assert!(profile_executor.contains("ProfileRequest::UpdateInitials"));
     assert!(app.contains("post_song::initials_runtime_view"));
     assert!(app.contains("post_song::gameover_runtime_view"));
-    assert!(shell.contains("machine_font: cfg.machine_font"));
 }
 
 #[test]
 fn simply_love_gameplay_smx_execution_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("Simply Love gameplay should be readable");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     let views = production_source(&root.join("crates/deadsync-theme/src/views.rs"));
     for contract in ["pub struct SmxSensorPanelView", "pub struct SmxSensorPadView", "pub trait GameplayLivePresentation<G>"] {
         assert!(
@@ -9136,8 +9352,7 @@ fn simply_love_gameplay_smx_execution_is_shell_owned() {
     }
 
 
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let navigation = read_source(root.join("crates/deadsync-shell/src/app/screen_nav.rs"))
         .expect("shell navigation should be readable");
     assert!(app.contains("crate::gameplay_runtime::exit(gs, &mut self.state.screens.gameplay_telemetry)"));
@@ -9189,8 +9404,7 @@ fn simply_love_platform_access_is_limited_to_physical_input() {
             && content_reload.contains("scan_and_load_courses_with_progress_counts")
             && content_reload.contains("service.start_initialization(dirs.songs_dir(), dirs.courses_dir(), audio_available)")
     );
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(shell.contains("startup_screen: (mount.startup)(color_index)"));
     assert!(!shell.contains("init::State"));
     let composition = read_source(root.join("src/theme_registry.rs"))
@@ -10649,8 +10863,7 @@ fn gameplay_presenters_receive_resolved_song_event_names() {
     let stepmania = root.join("crates/deadsync-theme-stepmania-395");
     let manifest = read_source(stepmania.join("Cargo.toml")).expect("StepMania 3.95 manifest");
     assert!(!manifest.split("[dev-dependencies]").next().unwrap().contains("deadsync-simfile"));
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell gameplay entry source");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(contains_rust(
         &shell,
         "event_name: deadsync_simfile::event_intro::song_event_name(",
@@ -10660,7 +10873,7 @@ fn gameplay_presenters_receive_resolved_song_event_names() {
         root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
     ] {
         assert!(
-            !production_source(&file).contains("deadsync_simfile::event_intro"),
+            !module_source(&file, true).contains("deadsync_simfile::event_intro"),
             "{} resolves the song event name",
             file.display(),
         );
@@ -12105,12 +12318,44 @@ fn production_rust_files(dir: &Path) -> Vec<PathBuf> {
 fn production_source(path: &Path) -> String {
     let source = read_source(path).expect("production source should be readable");
     let test_module = source.match_indices("#[cfg(test)]").find_map(|(index, _)| {
-        source[index + "#[cfg(test)]".len()..]
-            .trim_start()
-            .starts_with("mod ")
-            .then_some(index)
+        let rest = source[index + "#[cfg(test)]".len()..].trim_start();
+        let line = rest.lines().next().unwrap_or_default();
+        (line.starts_with("mod ") && line.contains('{')).then_some(index)
     });
     test_module.map_or(source.clone(), |index| source[..index].to_owned())
+}
+
+fn module_source(root_file: &Path, production_only: bool) -> String {
+    let mut out = if production_only {
+        production_source(root_file)
+    } else {
+        read_source(root_file).expect("module source should be readable")
+    };
+    let is_mod_rs = root_file
+        .file_name()
+        .is_some_and(|name| name == "mod.rs");
+    let sub_dir = if is_mod_rs {
+        root_file.parent().unwrap_or(root_file).to_path_buf()
+    } else {
+        root_file.with_extension("")
+    };
+    let files = if production_only {
+        production_rust_files(&sub_dir)
+    } else {
+        rust_files(&sub_dir)
+    };
+    for file in files {
+        if is_mod_rs && file == root_file {
+            continue;
+        }
+        out.push('\n');
+        if production_only {
+            out.push_str(&production_source(&file));
+        } else {
+            out.push_str(&read_source(&file).expect("submodule source should be readable"));
+        }
+    }
+    out
 }
 
 fn files_named(dir: &Path, name: &str) -> Vec<PathBuf> {
@@ -13194,8 +13439,7 @@ fn simply_love_notefield_uses_canonical_composition_boundaries() {
     let shared_style = production_source(&root.join("crates/deadsync-assets/src/gameplay_presentation/field_style.rs"));
     assert!(shared_style.contains("combo_feedback: ComboFeedbackStyle"));
 
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(shell.contains("fn arrow_effect_time_seconds(at: Instant) -> f64"));
     assert!(shell.contains("uptime::since_start(at)"));
 }
@@ -13775,9 +14019,10 @@ fn canonical_notefield_keeps_internal_composition_helpers_crate_private() {
 #[test]
 fn song_playback_transforms_use_canonical_notefield_owner() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("Simply Love gameplay bridge should be readable");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
         .expect("shared playback should be readable");
     let canonical = production_source(&root.join("crates/deadsync-notefield/src/song_lua.rs"));
@@ -13967,7 +14212,7 @@ fn field_metrics_are_shared() {
     assert!(!theme.contains("fn song_lua_note_model_draw"));
 
     assert!(contract.contains("pub struct NotefieldHudStyle"));
-    assert!(compose.contains("pub hud_style: NotefieldHudStyle"));
+    assert!(compose.contains("pub hud_style: &'a NotefieldHudStyle"));
     for former_input_owner in [
         "NotefieldVisualState {",
         "NotefieldGeometry {",
@@ -14144,8 +14389,9 @@ fn course_type_is_owned_by_game_rules() {
     let rules_root = production_source(&root.join("crates/deadsync-rules/src/lib.rs"));
     let parser = production_source(&root.join("crates/deadsync-simfile/src/course.rs"));
     let theme = production_source(&root.join("crates/deadsync-theme/src/views.rs"));
-    let selection = production_source(
+    let selection = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        true,
     );
     let runtime = production_source(&root.join("crates/deadsync-gameplay/src/course_run.rs"));
 
@@ -14280,13 +14526,11 @@ fn course_life_selection_stays_in_gameplay() {
         );
     }
 
-    // App declares out-of-line test modules before its production methods.
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell application source should be readable");
-    let screen_entry = app
+    let screen_entry_source =
+        production_source(&root.join("crates/deadsync-shell/src/app/screen_entry.rs"));
+    let screen_entry = screen_entry_source
         .split_once("fn handle_screen_entry_on_fade(")
-        .and_then(|(_, rest)| rest.split_once("impl ApplicationHandler<UserEvent> for App {"))
-        .map(|(body, _)| body)
+        .map(|(_, rest)| rest)
         .expect("screen entry must prepare course life from its reload-adjusted entry view");
     let entry: String = screen_entry.chars().filter(|ch| !ch.is_whitespace()).collect();
     let borrowed = entry
@@ -14313,8 +14557,7 @@ fn course_progress_policy_stays_in_gameplay() {
     let navigation = production_source(&root.join("crates/deadsync-shell/src/app/screen_nav.rs"));
     // App declares out-of-line test modules before its production methods.
     // Read the complete file and inspect the specific lifecycle scopes below.
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell application source should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
 
     assert!(
         contains_rust(
@@ -14451,9 +14694,11 @@ fn course_progress_policy_stays_in_gameplay() {
         entered < advanced && contains_rust(finish, ".finish_entry(finish.lua_reload)"),
         "course progress must advance only after successful entry, preserving reload semantics"
     );
-    let failed_load = app
+    let stage_lifecycle =
+        production_source(&root.join("crates/deadsync-shell/src/app/stage_lifecycle.rs"));
+    let failed_load = stage_lifecycle
         .split_once("fn interrupt_course_loading(")
-        .and_then(|(_, rest)| rest.split_once("pub(super) fn apply_window_focus_change("))
+        .and_then(|(_, rest)| rest.split_once("fn maybe_begin_gameplay_offset_prompt("))
         .map(|(body, _)| body)
         .expect("course load-failure boundary");
     assert!(
@@ -14462,10 +14707,11 @@ fn course_progress_policy_stays_in_gameplay() {
             && !failed_load.contains("course.interrupted"),
         "the game must decide whether recorded history permits course-loading interruption"
     );
-    let screen_entry = app
+    let screen_entry_source =
+        production_source(&root.join("crates/deadsync-shell/src/app/screen_entry.rs"));
+    let screen_entry = screen_entry_source
         .split_once("fn handle_screen_entry_on_fade(")
-        .and_then(|(_, rest)| rest.split_once("impl ApplicationHandler<UserEvent> for App {"))
-        .map(|(body, _)| body)
+        .map(|(_, rest)| rest)
         .expect("screen entry must prepare gameplay from a course entry view");
     assert!(
         contains_rust(&course, "progress: self.progress.for_entry(lua_reload)")
@@ -14485,18 +14731,18 @@ fn evaluation_leaves_using_game_session_origin() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let game = production_source(&root.join("crates/deadsync-core/src/session_flow.rs"));
     let shell = root.join("crates/deadsync-shell/src");
-    let app = read_source(shell.join("app/mod.rs")).expect("Evaluation entry source");
+    let app = module_source(&shell.join("app/mod.rs"), false);
     let input = production_source(&shell.join("app/input_routing.rs"));
     let nav = production_source(&shell.join("app/screen_nav.rs"));
-    let theme = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Evaluation presentation source");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     assert!(game.contains("pub enum EvaluationOrigin"));
     assert!(game.contains("EvaluationOrigin::Course => screens.select_course"));
     assert!(app.contains("self.state.screens.evaluation_origin = if in_course_run"));
     assert!(app.contains("ThemeEffect::LeaveEvaluation =>"));
-    assert!(input.contains("ActiveTheme::handle_evaluation_input("));
+    assert!(input.contains("evaluation_state.handle_input(&ev)"));
     assert!(contains_rust(
         &nav,
         "self.handle_navigation_action(evaluation_return_to(origin))",
@@ -14513,17 +14759,20 @@ fn evaluation_leaves_using_game_session_origin() {
 fn evaluation_lifecycle_uses_the_installed_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let shell = root.join("crates/deadsync-shell/src/app");
-    let app = read_source(shell.join("mod.rs")).expect("Evaluation entry source");
+    let app = module_source(&shell.join("mod.rs"), true);
     let input = production_source(&shell.join("input_routing.rs"));
     let runtime = production_source(&shell.join("evaluation_views.rs"));
     let heart_rate = production_source(&shell.join("../heart_rate.rs"));
-    assert!(app.contains("type EvaluationState = <ActiveTheme as ThemeEvaluation>::EvaluationState"));
+    let mounted = production_source(&shell.join("../mounted_evaluation.rs"));
+    assert!(app.contains("type EvaluationState = InstalledEvaluation"));
     assert!(app.contains("evaluation_state: EvaluationState"));
+    assert!(!mounted.contains("deadsync_theme_simply_love"));
+    assert!(!runtime.contains("deadsync_theme_simply_love"));
     let draw = app.split_once("let departure_elapsed = match").unwrap().1
         .split_once("CurrentScreen::EvaluationSummary =>").unwrap().0;
     assert!(draw.contains("presentation.push_overview("));
     assert!(draw.contains("page.view("));
-    assert!(draw.contains("ActiveTheme::push_evaluation_overlays("));
+    assert!(contains_rust(draw, "evaluation_state.push_overlays(&mut actors, &self.asset_manager)"));
     let legacy = production_source(&root.join(
         "crates/deadsync-theme-simply-love/src/screens/evaluation/mount.rs",
     ));
@@ -14535,7 +14784,7 @@ fn evaluation_lifecycle_uses_the_installed_theme() {
     assert!(legacy.contains("SfxPaths::choose(custom_sounds_enabled)"));
     assert!(contains_rust(
         &app,
-        "ActiveTheme::prepare_evaluation_audio(&mut self.state.screens.evaluation_state, failed, SimplyLoveVisualPolicyView::from_config(config), config.custom_sounds_enabled,"
+        "self.state.screens.evaluation_state.prepare_audio(failed, config)",
     ));
     assert!(runtime.contains("view: EvaluationState"));
     for call in [
@@ -14551,11 +14800,11 @@ fn evaluation_lifecycle_uses_the_installed_theme() {
         "push_evaluation_actors",
         "sync_evaluation_result_dialog",
     ] {
-        assert!(app.contains(&format!("ActiveTheme::{call}(")), "missing {call}");
+        assert!(mounted.contains(&format!("T::{call}(")), "missing {call}");
     }
-    assert!(input.contains("ActiveTheme::evaluation_test_input_pane_active("));
+    assert!(input.contains("evaluation_state.test_input_pane_active()"));
     assert!(runtime.contains("chart_queries(self.state.screens.evaluation_stage.as_ref())"));
-    assert!(heart_rate.contains("ActiveTheme::sync_evaluation_heart_rate("));
+    assert!(heart_rate.contains("state.sync_heart_rate("));
     for member in [".sfx_paths", ".screen_elapsed", ".score_info"] {
         assert!(!app.contains(&format!("evaluation_state{member}")));
     }
@@ -14565,7 +14814,7 @@ fn evaluation_lifecycle_uses_the_installed_theme() {
 fn evaluation_media_uses_host_results_and_theme_capture_readiness() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let shell = root.join("crates/deadsync-shell/src");
-    let app = read_source(shell.join("app/mod.rs")).expect("Evaluation entry source");
+    let app = module_source(&shell.join("app/mod.rs"), false);
     let screenshot = production_source(&shell.join("app/screenshot.rs"));
     let lighting = production_source(&shell.join("lighting.rs"));
 
@@ -14575,10 +14824,10 @@ fn evaluation_media_uses_host_results_and_theme_capture_readiness() {
     ));
     assert!(contains_rust(
         &app,
-        "options::is_smx_config_view(&self.state.screens.options_state), self.state.screens.evaluation_stage.as_ref()",
+        "self.state.screens.options_state.is_smx_config_view(), self.state.screens.evaluation_stage.as_ref()",
     ));
-    assert!(screenshot.contains("ActiveTheme::evaluation_capture_ready("));
-    assert!(screenshot.contains("ActiveTheme::evaluation_capture_view("));
+    assert!(screenshot.contains("evaluation_state.capture_ready()"));
+    assert!(screenshot.contains("evaluation_state.capture_view()"));
     assert!(screenshot.contains(".evaluation_stage"));
     assert!(!screenshot.contains("deadsync_theme_simply_love"));
     assert!(!screenshot.contains(".score_info"));
@@ -14592,12 +14841,12 @@ fn gameplay_exit_routing_stays_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let policy = production_source(&root.join("crates/deadsync-gameplay/src/exit_route.rs"));
     let theme = production_source(&root.join("crates/deadsync-theme/src/app_requests.rs"));
-    let gameplay = production_source(
+    let gameplay = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     // Out-of-line test modules precede the app's production imports and methods.
-    let shell = read_source(&root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app source should be readable");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let shell_actions = production_source(
         &root.join("crates/deadsync-shell/src/app/gameplay_actions.rs"),
     );
@@ -14857,12 +15106,11 @@ fn transition_presentation_and_playback_timing_have_separate_owners() {
     assert!(!player_options.contains("ActiveTheme::in_transition"));
     assert!(!player_options.contains("ActiveTheme::out_transition"));
     let registry = production_source(&root.join("src/theme_registry.rs"));
-    assert!(registry.contains("transitions: FALLBACK_TRANSITIONS"));
+    assert!(registry.contains("transitions: SIMPLY_LOVE_TRANSITIONS"));
     assert!(registry.contains("entry: |screen| SimplyLoveTheme::in_transition(screen, None)"));
 
     // The endpoint still receives the final tick on the completion frame.
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell frame loop");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let tick_policy = app.find("let tick_gameplay = tick_gameplay_during_transition(")
         .expect("shell gameplay tick policy");
     let advance = app.find(".advance_frame(transition_dt)")
@@ -14882,8 +15130,7 @@ fn transition_audio_presentation_is_owned_by_the_theme() {
     let shell = production_source(&root.join("crates/deadsync-shell/src/transition_effects.rs"));
     let navigation = production_source(&root.join("crates/deadsync-shell/src/navigation.rs"));
     let screen_nav = production_source(&root.join("crates/deadsync-shell/src/app/screen_nav.rs"));
-    let app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     let fade = app
         .split_once("fn handle_audio_and_profile_on_fade(")
         .and_then(|(_, tail)| tail.split_once("fn begin_play_session("))
@@ -14986,8 +15233,7 @@ fn theme_screen_contract_has_explicit_owners() {
     for adapter in ["host_screen(", "openitg_transition(", "host_effect("] {
         assert!(!title.contains(adapter));
     }
-    let shell_app = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell app should be readable");
+    let shell_app = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(
         shell_app.contains("self.handle_gameplay_action(gameplay_action, event_loop)")
             && shell_app.contains("ThemeEffect::Batch(effects)")
@@ -15215,10 +15461,10 @@ fn public_api_paths_expose_owners_without_legacy_catalogs() {
 #[test]
 fn stage_results_are_independent_of_evaluation() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("evaluation source");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for forbidden in [
         "gameplay::State",
         "calculate_itg_score_percent_from_counts",
@@ -15258,8 +15504,7 @@ fn stage_results_are_independent_of_evaluation() {
             "results depend on presentation/runtime: {forbidden}"
         );
     }
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs"))
-        .expect("shell source");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     for source in ["session_results.rs", "course.rs"] {
         let adapter = production_source(&root.join("crates/deadsync-shell/src").join(source));
         assert!(!adapter.contains("deadsync_theme_simply_love"));
@@ -15355,7 +15600,7 @@ fn mp3_timeline_policy_is_selected_by_the_game() {
     assert!(replaygain.contains("compute_loudness(canonical, init_config().decode_options)"));
     let executable = production_source(&root.join("src/main.rs"));
     assert!(executable.contains("decode_options: deadsync_audio_stream::DECODE_OPTIONS"));
-    let shell = read_source(root.join("crates/deadsync-shell/src/app/mod.rs")).expect("shell startup");
+    let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);
     assert!(shell.contains("deadsync_audio_stream::music_length_seconds"));
 }
 

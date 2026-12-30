@@ -289,4 +289,21 @@ mod tests {
             Some(ThemeEffect::Navigate(Screen::Init))
         ));
     }
+
+    #[test]
+    fn openitg_mounts_native_session_end_without_post_song_fallback() {
+        let mount = crate::theme_registry::mount(deadsync_config::theme::ThemeFlag::OpenItg);
+        assert!(mount.post_song.is_none());
+        let mut runtime = SessionEndRuntime::new(
+            mount
+                .session_end
+                .expect("OpenItg should mount native SessionEndPresentation"),
+        );
+        runtime.enter_game_over();
+        assert!(runtime.advance(Screen::GameOver, 4.9).is_none());
+        assert!(matches!(
+            runtime.advance(Screen::GameOver, 0.2),
+            Some(ThemeEffect::Navigate(Screen::Init))
+        ));
+    }
 }

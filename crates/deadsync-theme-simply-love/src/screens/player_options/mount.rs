@@ -145,8 +145,4 @@ impl ThemePlayerOptions for crate::SimplyLoveTheme {
     ) {
         set_noteskin_preview(state, name, parts, skin);
     }
-
-    fn player_options_noteskin_textures(skin: &Noteskin, parts: u16) -> Vec<(Arc<str>, bool)> {
-        noteskin_preview_textures(skin, parts)
-    }
 }

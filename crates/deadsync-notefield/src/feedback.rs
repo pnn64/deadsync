@@ -227,7 +227,7 @@ pub(crate) fn column_cue_alpha_anchored(
 
 #[derive(Clone, Copy)]
 pub(crate) struct ColumnFeedbackRequest<'a> {
-    pub hud_style: NotefieldHudStyle,
+    pub hud_style: &'a NotefieldHudStyle,
     pub column_cues: Option<&'a [ColumnCue]>,
     // The runtime advances this cursor with the visible playhead so rendering
     // can select the latest regular cue without another binary search.
@@ -661,7 +661,7 @@ mod tests {
         ErrorBarLayers, ErrorBarPalette, ErrorBarStyle, JudgmentFeedbackStyle, MiniIndicatorStyle,
     };
 
-    fn style() -> NotefieldHudStyle {
+    const fn style() -> NotefieldHudStyle {
         NotefieldHudStyle {
             field_feedback: None,
             judgment_normal_y: -30.0,
@@ -868,8 +868,9 @@ mod tests {
         crossover_cues: Option<&'a [ColumnCue]>,
         column_flashes: Option<&'a [Option<ActiveColumnFlash>]>,
     ) -> ColumnFeedbackRequest<'a> {
+        const TEST_STYLE: NotefieldHudStyle = style();
         ColumnFeedbackRequest {
-            hud_style: style(),
+            hud_style: &TEST_STYLE,
             column_cues,
             column_cue_cursor: None,
             crossover_cues,

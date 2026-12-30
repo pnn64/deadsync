@@ -362,6 +362,15 @@ where
 }
 
 #[inline(always)]
+fn u64_diff_f64(lhs: u64, rhs: u64) -> f64 {
+    if lhs >= rhs {
+        (lhs - rhs) as f64
+    } else {
+        -((rhs - lhs) as f64)
+    }
+}
+
+#[inline(always)]
 fn stream_position_frames_from_callback(
     sample_rate: u32,
     start_frame: u64,
@@ -380,7 +389,7 @@ fn stream_position_frames_from_callback(
     let dt = ((at_nanos - cb_nanos) as f64) * 1e-9;
     // Guarded unsigned differences and integer rates produce finite, nonnegative frames.
     let frames_since_cb = (dt * f64::from(sample_rate)).min(buf_frames as f64);
-    let base_frames = (i128::from(base_frames) - i128::from(start_frame)) as f64;
+    let base_frames = u64_diff_f64(base_frames, start_frame);
     Some((base_frames + frames_since_cb).max(0.0))
 }
 
@@ -404,8 +413,8 @@ fn stream_position_frames_from_anchor_pair(
     // Ordered u64 anchors guarantee positive, finite spans and slope.
     let nanos_span = (later_nanos - earlier_nanos) as f64;
     let frames_per_ns = (later_base_frames - earlier_base_frames) as f64 / nanos_span;
-    let dt_ns = (i128::from(at_nanos) - i128::from(later_nanos)) as f64;
-    let base_frames = (i128::from(later_base_frames) - i128::from(start_frame)) as f64;
+    let dt_ns = u64_diff_f64(at_nanos, later_nanos);
+    let base_frames = u64_diff_f64(later_base_frames, start_frame);
     Some((base_frames + dt_ns * frames_per_ns).max(0.0))
 }
 
@@ -586,11 +595,40 @@ impl PlaybackPosMap {
             && let Some(seg) = self.queue.back()
         {
             let start = seg.stream_frame_start as f64;
-            if stream_frame >= start && stream_frame < start + seg.frames as f64 {
-                return Some((
-                    (stream_frame - start).mul_add(seg.music_sec_per_frame, seg.music_start_sec),
-                    seg.music_sec_per_frame,
-                ));
+            if stream_frame >= start {
+                let end = start + seg.frames as f64;
+                let diff = stream_frame - start;
+                if stream_frame < end {
+                    return Some((
+                        diff.mul_add(seg.music_sec_per_frame, seg.music_start_sec),
+                        seg.music_sec_per_frame,
+                    ));
+                }
+                // Extrapolate from the tail only if strictly closer. Rounded
+                // ties (including huge queries) still use the first match.
+                if stream_frame - end < diff {
+                    let music = seg
+                        .music_sec_per_frame
+                        .mul_add(seg.frames as f64, seg.music_start_sec);
+                    return Some((
+                        (stream_frame - end).mul_add(seg.music_sec_per_frame, music),
+                        seg.music_sec_per_frame,
+                    ));
+                }
+            } else if self.queue.len() > 8 {
+                // The audible sample can lag the newest block by many short
+                // rate segments. Search only disjoint, ordered intervals.
+                let index = self.queue.partition_point(|s| {
+                    s.stream_frame_start as f64 + s.frames as f64 <= stream_frame
+                });
+                let seg = &self.queue[index];
+                let start = seg.stream_frame_start as f64;
+                if stream_frame >= start {
+                    return Some((
+                        (stream_frame - start).mul_add(seg.music_sec_per_frame, seg.music_start_sec),
+                        seg.music_sec_per_frame,
+                    ));
+                }
             }
         }
         let mut closest = None;
@@ -645,10 +683,21 @@ impl PlaybackPosMap {
             && self.queue.len() > 1
             && let Some(seg) = self.queue.back()
         {
+            let tail = music_seconds >= seg.music_start_sec;
+            let seg = if !tail && self.queue.len() > 8 {
+                let index = self.queue.partition_point(|s| {
+                    s.music_sec_per_frame.mul_add(s.frames as f64, s.music_start_sec) <= music_seconds
+                });
+                &self.queue[index]
+            } else {
+                seg
+            };
             let slope = seg.music_sec_per_frame;
+            let end = slope.mul_add(seg.frames as f64, seg.music_start_sec);
             if slope != 0.0
                 && music_seconds >= seg.music_start_sec
-                && music_seconds < slope.mul_add(seg.frames as f64, seg.music_start_sec)
+                && (music_seconds < end
+                    || (tail && music_seconds - end < music_seconds - seg.music_start_sec))
             {
                 return Some(
                     seg.stream_frame_start as f64 + (music_seconds - seg.music_start_sec) / slope,
@@ -917,6 +966,42 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ordered_playback_lookups_match_first_nearest_scan_bit_for_bit() {
+        let mut map = PlaybackPosMap::default();
+        for i in 0..400 {
+            map.insert(MusicMapSeg {
+                stream_frame_start: 601 * i,
+                frames: 500,
+                music_start_sec: i as f64 * 0.25,
+                music_sec_per_frame: if i % 13 == 0 { 0.0 } else { 1.0 / 4096.0 },
+            });
+        }
+        assert!(map.ordered && map.music_ordered);
+        assert!(map.queue.front().unwrap().stream_frame_start > 0);
+        let reference = PlaybackPosMap {
+            queue: map.queue.clone(),
+            ordered: false,
+            music_ordered: false,
+            ..PlaybackPosMap::default()
+        };
+        let check = |frame, music| {
+            let bits = |(time, slope): (f64, f64)| (time.to_bits(), slope.to_bits());
+            assert_eq!(map.search(frame).map(bits), reference.search(frame).map(bits));
+            assert_eq!(
+                map.invert(music).map(f64::to_bits),
+                reference.invert(music).map(f64::to_bits)
+            );
+        };
+        for i in 230..405 {
+            for offset in [-1.0, 0.0, 0.5, 499.99, 500.0, 550.5, 600.0] {
+                check((601 * i) as f64 + offset, i as f64 * 0.25 + offset / 4096.0);
+            }
+        }
+        check(f64::MAX, f64::MAX);
+        check(f64::MIN, f64::MIN);
     }
 
     #[test]

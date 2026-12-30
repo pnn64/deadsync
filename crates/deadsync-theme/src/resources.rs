@@ -6,6 +6,11 @@ pub trait ThemeResources: Theme {
     const SOUNDS: ThemeSounds;
 
     fn asset_manifest() -> ThemeAssetManifest<impl Iterator<Item = TextureAssetSpec>>;
+
+    /// Bundled music tracks owned by this theme (for startup ReplayGain prewarm).
+    fn bundled_music_paths() -> impl Iterator<Item = &'static str> {
+        std::iter::empty()
+    }
 }
 
 /// Feedback for common interactions initiated by the shell.
@@ -24,10 +29,12 @@ pub enum UiCue {
     StageFailed,
     OpenPlayerOptions,
     TitleMove,
+    Invalid,
+    Unjoin,
 }
 
 impl UiCue {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Change,
         Self::Confirm,
         Self::Screenshot,
@@ -41,6 +48,8 @@ impl UiCue {
         Self::StageFailed,
         Self::OpenPlayerOptions,
         Self::TitleMove,
+        Self::Invalid,
+        Self::Unjoin,
     ];
 
     pub const fn index(self) -> usize {

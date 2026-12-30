@@ -2,7 +2,7 @@ use deadlib_render_core::{SamplerDesc, TextureHandle, Yuv420Image};
 use deadlib_image::RgbaImage;
 use deadlib_hash::FxHashMap;
 use std::{
-    collections::{VecDeque, hash_map::Entry},
+    collections::hash_map::Entry,
     sync::{Arc, mpsc::SyncSender},
 };
 
@@ -98,10 +98,19 @@ impl Drop for PendingTextureUpload {
     }
 }
 
+// Keep FIFO links with the uploads so cancelling a texture leaves no stale
+// work for the next frame, even when the same handle is immediately reused.
+struct QueuedUpload {
+    upload: PendingTextureUpload,
+    prev: Option<TextureHandle>,
+    next: Option<TextureHandle>,
+}
+
 #[derive(Default)]
 pub struct TextureUploadQueue {
-    order: VecDeque<TextureHandle>,
-    entries: FxHashMap<TextureHandle, PendingTextureUpload>,
+    first: Option<TextureHandle>,
+    last: Option<TextureHandle>,
+    entries: FxHashMap<TextureHandle, QueuedUpload>,
     queued_bytes: usize,
 }
 
@@ -114,7 +123,7 @@ impl TextureUploadQueue {
 
     #[inline(always)]
     pub(crate) fn dimensions(&self, handle: TextureHandle) -> Option<(u32, u32)> {
-        let image = self.entries.get(&handle)?.image();
+        let image = self.entries.get(&handle)?.upload.image();
         Some((image.width(), image.height()))
     }
 
@@ -195,12 +204,21 @@ impl TextureUploadQueue {
         };
         match self.entries.entry(handle) {
             Entry::Occupied(mut entry) => {
-                let old = entry.insert(upload);
+                let old = std::mem::replace(&mut entry.get_mut().upload, upload);
                 self.queued_bytes = self.queued_bytes.saturating_sub(old.bytes);
             }
             Entry::Vacant(entry) => {
-                self.order.push_back(*entry.key());
-                entry.insert(upload);
+                entry.insert(QueuedUpload {
+                    upload,
+                    prev: self.last,
+                    next: None,
+                });
+                if let Some(last) = self.last {
+                    self.entries.get_mut(&last).unwrap().next = Some(handle);
+                } else {
+                    self.first = Some(handle);
+                }
+                self.last = Some(handle);
             }
         }
         self.queued_bytes = self.queued_bytes.saturating_add(bytes);
@@ -208,7 +226,17 @@ impl TextureUploadQueue {
 
     pub fn remove(&mut self, handle: TextureHandle) {
         if let Some(old) = self.entries.remove(&handle) {
-            self.queued_bytes = self.queued_bytes.saturating_sub(old.bytes);
+            if let Some(prev) = old.prev {
+                self.entries.get_mut(&prev).unwrap().next = old.next;
+            } else {
+                self.first = old.next;
+            }
+            if let Some(next) = old.next {
+                self.entries.get_mut(&next).unwrap().prev = old.prev;
+            } else {
+                self.last = old.prev;
+            }
+            self.queued_bytes = self.queued_bytes.saturating_sub(old.upload.bytes);
         }
     }
 
@@ -219,26 +247,28 @@ impl TextureUploadQueue {
         drained_uploads: usize,
         drained_bytes: usize,
     ) -> Option<(TextureHandle, PendingTextureUpload)> {
-        while let Some(&handle) = self.order.front() {
-            let Entry::Occupied(entry) = self.entries.entry(handle) else {
-                self.order.pop_front();
-                continue;
-            };
-            let upload_bytes = entry.get().bytes;
-            let next_bytes = drained_bytes.saturating_add(upload_bytes);
-            let fits_budget =
-                drained_uploads < budget.max_uploads && next_bytes <= budget.max_bytes;
-            let allow_first =
-                drained_uploads == 0 && budget.max_uploads > 0 && budget.max_bytes > 0;
-            if !fits_budget && !allow_first {
-                return None;
-            }
-            let (_, upload) = entry.remove_entry();
-            self.order.pop_front();
-            self.queued_bytes = self.queued_bytes.saturating_sub(upload_bytes);
-            return Some((handle, upload));
+        let handle = self.first?;
+        if drained_uploads >= budget.max_uploads {
+            return None;
         }
-        None
+        let Entry::Occupied(entry) = self.entries.entry(handle) else {
+            unreachable!("first texture upload must be queued");
+        };
+        // One oversized upload must be allowed to make progress.
+        let bytes = entry.get().upload.bytes;
+        let allow_first = drained_uploads == 0 && budget.max_bytes > 0;
+        if !allow_first && drained_bytes.saturating_add(bytes) > budget.max_bytes {
+            return None;
+        }
+        let queued = entry.remove();
+        self.first = queued.next;
+        if let Some(next) = self.first {
+            self.entries.get_mut(&next).unwrap().prev = None;
+        } else {
+            self.last = None;
+        }
+        self.queued_bytes = self.queued_bytes.saturating_sub(bytes);
+        Some((handle, queued.upload))
     }
 
     #[cfg(test)]
@@ -283,6 +313,29 @@ mod tests {
 
     fn blank_rgba(width: u32, height: u32) -> RgbaImage {
         RgbaImage::from_pixel(width, height, deadlib_image::Rgba([0, 0, 0, 0]))
+    }
+
+    #[test]
+    fn cancelled_uploads_unlink_and_requeued_handles_go_to_the_back() {
+        let mut queue = TextureUploadQueue::default();
+        for handle in 1..=5 {
+            queue.push_owned(handle, blank_rgba(1, 1), SamplerDesc::default());
+        }
+        for handle in [3, 5, 1, 1] {
+            queue.remove(handle);
+        }
+        for _ in 0..1024 {
+            queue.push_owned(1, blank_rgba(1, 1), SamplerDesc::default());
+            queue.remove(1);
+        }
+        queue.push_owned(3, blank_rgba(1, 1), SamplerDesc::default());
+        assert_eq!(queue.queued_bytes(), 12);
+        let budget = TextureUploadBudget { max_uploads: 1, max_bytes: 4 };
+        for expected in [2, 4, 3] {
+            assert_eq!(queue.pop_next(budget, 0, 0).unwrap().0, expected);
+        }
+        assert_eq!(queue.queued_bytes(), 0);
+        assert!(queue.first.is_none() && queue.last.is_none());
     }
 
     #[test]

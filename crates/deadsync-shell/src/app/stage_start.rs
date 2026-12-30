@@ -1,7 +1,6 @@
 use super::{
     App, Arc, CurrentScreen, MAX_PLAYERS, SongData, StageOptions, TransitionState,
-    gameplay_play_style_from_profile, noteskin_catalog_view, profile, profile_data, select_course,
-    select_music,
+    gameplay_play_style_from_profile, noteskin_catalog_view, profile, profile_data,
 };
 use crate::player_options::PlayerOptionsState;
 use deadsync_gameplay::song_launch::{SongSelection, resolve_song_chart_slots};
@@ -130,9 +129,9 @@ impl App {
         let screens = &mut self.state.screens;
         let prompt = screens.stage_launch.prompt();
         if screens.current_screen == CurrentScreen::SelectMusic {
-            select_music::sync_song_launch_prompt(&mut screens.select_music_state, prompt);
+            screens.select_music_state.sync_song_launch_prompt(prompt);
         } else if screens.current_screen == CurrentScreen::SelectCourse {
-            select_course::sync_stage_launch_prompt(&mut screens.select_course_state, prompt);
+            screens.select_course_state.sync_stage_launch_prompt(prompt);
         }
     }
 
@@ -166,10 +165,10 @@ impl App {
         match target? {
             StageLaunchTarget::Gameplay => {
                 if song_selection {
-                    select_music::stop_song_launch_preview(
-                        &mut self.state.screens.select_music_state,
-                        &mut self.theme_effect_scratch,
-                    );
+                    self.state
+                        .screens
+                        .select_music_state
+                        .stop_song_launch_preview(&mut self.theme_effect_scratch);
                 }
                 Some(CurrentScreen::Gameplay)
             }
@@ -196,7 +195,7 @@ impl App {
             selection.song,
             steps,
             preferred,
-            self.state.screens.select_music_state.active_color_index,
+            self.state.screens.select_music_state.color_index(),
             CurrentScreen::SelectMusic,
             session,
             &crate::player_options::active_profiles(),
@@ -209,9 +208,7 @@ impl App {
         {
             return false;
         }
-        let Some(selection) =
-            select_music::selected_song_choice(&self.state.screens.select_music_state)
-        else {
+        let Some(selection) = self.state.screens.select_music_state.selected_song_choice() else {
             return false;
         };
         self.clear_stage_launch();
@@ -236,7 +233,7 @@ impl App {
         screen: Option<PlayerOptionsState>,
     ) {
         let mut screen = screen.unwrap_or_else(|| {
-            let mut view = crate::player_options::init_view();
+            let mut view = crate::player_options::init_view(self.theme_palette.judgment_preset);
             view.play_style = start.options.play_style;
             view.music_rate = start.options.music_rate;
             let StageOptions {
@@ -259,6 +256,7 @@ impl App {
                 player.heart_rate_device_id = monitor;
             }
             PlayerOptionsState::new(
+                self.state.screens.player_options_editor,
                 PlayerOptionsEntry {
                     song: start.song,
                     steps: chart_steps_index,
@@ -272,6 +270,7 @@ impl App {
                     view,
                     scroll_speeds: Some(scroll_speeds),
                 },
+                &self.frame_config,
                 self.state.screens.player_options_layout.as_ref(),
             )
         });
@@ -292,6 +291,7 @@ mod tests {
     use deadsync_gameplay::stage_launch::{OPTIONS_ENTRY_SECONDS, OPTIONS_WINDOW_SECONDS};
     use deadsync_score::ReplayEdge;
     use deadsync_theme::AudioRequest;
+    use deadsync_theme_simply_love::screens::select_music;
 
     fn confirm_test_song(app: &mut App, root: &std::path::Path) -> Arc<SongData> {
         let path = root.join("confirmed.sm");
@@ -306,7 +306,11 @@ mod tests {
             Arc::new(deadsync_simfile::app_runtime::parse_song_for_test(&path, 0.0).unwrap());
         app.state.screens.current_screen = CurrentScreen::SelectMusic;
         app.state.shell.transition = TransitionState::Idle;
-        let wheel = &mut app.state.screens.select_music_state;
+        let wheel = app
+            .state
+            .screens
+            .select_music_state
+            .downcast_mut::<select_music::State>();
         wheel.entries = vec![select_music::MusicWheelEntry::Song(Arc::clone(&song))];
         wheel.selected_index = 0;
         wheel.selected_steps_index = 3;
@@ -348,8 +352,13 @@ mod tests {
                     };
                     assert!(Arc::ptr_eq(&preload.song, &song));
                     assert_eq!(preload.steps[0], 3);
-                    app.state.screens.select_music_state.entries.clear();
-                    app.state.screens.select_music_state.selected_steps_index = 2;
+                    let wheel = app
+                        .state
+                        .screens
+                        .select_music_state
+                        .downcast_mut::<select_music::State>();
+                    wheel.entries.clear();
+                    wheel.selected_steps_index = 2;
 
                     assert_eq!(app.advance_stage_launch(OPTIONS_WINDOW_SECONDS / 2.0), None);
                     assert_eq!(
@@ -519,8 +528,13 @@ mod tests {
                     );
                     let (target, _) = app.prepare_global_fade_entry(CurrentScreen::PlayerOptions);
                     assert_eq!(target, CurrentScreen::PlayerOptions);
-                    let options = app.state.screens.player_options_state.as_mut().unwrap()
-                        .editor_mut();
+                    let options = app
+                        .state
+                        .screens
+                        .player_options_state
+                        .as_mut()
+                        .unwrap()
+                        .editor_mut::<deadsync_theme_simply_love::screens::player_options::State>();
                     assert_eq!(options.chart_steps_index, [2, 2]);
                     assert_eq!(options.chart_difficulty_index, [2, 2]);
 
@@ -555,7 +569,8 @@ mod tests {
                         StageLaunchRequest::PlayerOptions,
                     );
                     assert!(app.state.screens.stage_launch.preload_selection().is_none());
-                    app.state.screens.select_music_state = select_music::init_placeholder();
+                    app.state.screens.select_music_state =
+                        (app.state.screens.select_music_mount.init_placeholder)(&app.frame_config);
 
                     assert_eq!(app.advance_stage_launch(OPTIONS_ENTRY_SECONDS / 2.0), None);
                     app.request_stage_launch(
@@ -665,7 +680,6 @@ mod tests {
                         editor.push_actors(
                             &mut actors,
                             &app.asset_manager,
-                            Default::default(),
                             0.0,
                             &TransitionState::Idle,
                         );
@@ -716,7 +730,11 @@ mod tests {
                     );
                     app.state.screens.current_screen = CurrentScreen::SelectMusic;
                     app.state.shell.transition = TransitionState::Idle;
-                    let wheel = &mut app.state.screens.select_music_state;
+                    let wheel = app
+                        .state
+                        .screens
+                        .select_music_state
+                        .downcast_mut::<select_music::State>();
                     wheel.entries = vec![select_music::MusicWheelEntry::Song(Arc::clone(&song))];
                     wheel.selected_index = 0;
                     wheel.selected_steps_index = 3;
@@ -736,7 +754,12 @@ mod tests {
                             replay_beat0_time_ns: 1_000_000_000,
                         })
                     );
-                    app.state.screens.select_music_state.entries.clear();
+                    app.state
+                        .screens
+                        .select_music_state
+                        .downcast_mut::<select_music::State>()
+                        .entries
+                        .clear();
                     let (target, _) = app.prepare_global_fade_entry(CurrentScreen::Gameplay);
                     assert_eq!(target, CurrentScreen::Gameplay);
                     finish_pending_stage(&mut app);

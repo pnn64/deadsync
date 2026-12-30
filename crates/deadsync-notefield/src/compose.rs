@@ -80,7 +80,40 @@ pub fn resolve_notefield_motion<P: GameplayProfileData, O, C, D>(
     game: &GameplayRuntimeState<P, O, C, D>,
     player: usize,
     center_one_player: bool,
-    [screen_width, screen_height]: [f32; 2],
+    screen_size: [f32; 2],
+    scroll_override: Option<ScrollEffects>,
+    apply_attacks: bool,
+) -> (NotefieldGeometry, NotefieldVisualState) {
+    if apply_attacks
+        && let Some(settled) = game.settled_notefield_player_options(player)
+    {
+        return build_notefield_motion(
+            game,
+            player,
+            center_one_player,
+            screen_size,
+            scroll_override,
+            true,
+            settled,
+        );
+    }
+    resolve_notefield_motion_fallback(
+        game,
+        player,
+        center_one_player,
+        screen_size,
+        scroll_override,
+        apply_attacks,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_notefield_motion_fallback<P: GameplayProfileData, O, C, D>(
+    game: &GameplayRuntimeState<P, O, C, D>,
+    player: usize,
+    center_one_player: bool,
+    screen_size: [f32; 2],
     scroll_override: Option<ScrollEffects>,
     apply_attacks: bool,
 ) -> (NotefieldGeometry, NotefieldVisualState) {
@@ -98,6 +131,28 @@ pub fn resolve_notefield_motion<P: GameplayProfileData, O, C, D>(
             mini_percent: profile.mini_percent(),
         }
     };
+    build_notefield_motion(
+        game,
+        player,
+        center_one_player,
+        screen_size,
+        scroll_override,
+        apply_attacks,
+        &options,
+    )
+}
+
+#[inline(always)]
+fn build_notefield_motion<P: GameplayProfileData, O, C, D>(
+    game: &GameplayRuntimeState<P, O, C, D>,
+    player: usize,
+    center_one_player: bool,
+    [screen_width, screen_height]: [f32; 2],
+    scroll_override: Option<ScrollEffects>,
+    apply_attacks: bool,
+    options: &NotefieldPlayerOptions,
+) -> (NotefieldGeometry, NotefieldVisualState) {
+    let profile = &game.profiles()[player];
     let scroll = scroll_override.unwrap_or(options.scroll);
     let use_cached_scroll = apply_attacks && scroll_override.is_none();
     let cols_per_player = game.cols_per_player();
@@ -433,7 +488,7 @@ pub struct MeasureCounterOptions {
 
 /// Canonical inputs for one player notefield composition pass.
 pub struct NotefieldComposeRequest<'a, S> {
-    pub hud_style: NotefieldHudStyle,
+    pub hud_style: &'a NotefieldHudStyle,
     /// Empty in regular gameplay; Practice supplies annotations in both views.
     pub timing_labels: &'a [crate::TimingSegmentLabel],
     pub placement: FieldPlacement,
@@ -458,6 +513,21 @@ pub struct NotefieldComposeRequest<'a, S> {
     pub music_time_s: f32,
 }
 
+pub(crate) enum PreparedColumns<'a> {
+    Borrowed(&'a NoteColumns),
+    Owned(Box<NoteColumns>),
+}
+
+impl PreparedColumns<'_> {
+    #[inline(always)]
+    pub(crate) fn as_ref(&self) -> &NoteColumns {
+        match self {
+            Self::Borrowed(columns) => columns,
+            Self::Owned(columns) => columns,
+        }
+    }
+}
+
 /// Noteskin-dependent values shared by all note, hold, receptor, and cue passes.
 pub struct PreparedNotefieldNotes<'a, S> {
     pub base: &'a NoteskinRuntime<S>,
@@ -467,24 +537,19 @@ pub struct PreparedNotefieldNotes<'a, S> {
     pub target_arrow_px: f32,
     pub beat_factor: f32,
     pub(crate) beat_y_factor: f32,
-    pub col_offsets: [f32; MAX_COLS],
-    pub(crate) unzoomed_col_offsets: [f32; MAX_COLS],
-    /// ArrowEffects evaluates horizontal motion before NoteField's Mini scale.
-    pub invert_distances: [f32; MAX_COLS],
-    pub tornado_bounds: [TornadoBounds; MAX_COLS],
-    pub(crate) tornado_z_bounds: [TornadoBounds; MAX_COLS],
-    pub(crate) lane_transform_geometry: [LaneTransformGeometry; MAX_COLS],
-    pub(crate) tornado_lane_caches: [TornadoLaneCache; MAX_COLS],
-    pub(crate) move_x_offsets: [f32; MAX_COLS],
+    pub(crate) columns: PreparedColumns<'a>,
     pub(crate) note_x_params: NoteXParams,
-    /// Offsets before Mini scaling, shared by notes, holds, and receptors.
-    pub(crate) static_note_x_offsets: Option<[f32; MAX_COLS]>,
     pub(crate) note_depth_frame_cache: NoteDepthFrameCache,
-    pub(crate) tiny_spacing_scale: f32,
     pub(crate) part_phases: [NotePartPhase; NOTE_ANIM_PART_COUNT],
-    pub measure_column_xs: [f32; MAX_COLS],
     pub note_display_time_scale: f32,
     pub travel: ScrollTravel<'a>,
+}
+
+impl<S> PreparedNotefieldNotes<'_, S> {
+    #[inline(always)]
+    pub(crate) fn columns(&self) -> &NoteColumns {
+        self.columns.as_ref()
+    }
 }
 
 /// Native NoteField limits are measured before its outer zoom and Reverse.
@@ -633,6 +698,37 @@ impl PreparedColumnSplines<'_> {
     }
 }
 
+pub(crate) enum PreparedSplines<'a> {
+    Borrowed(&'a [PreparedColumnSplines<'a>; MAX_COLS]),
+    Owned(Box<[PreparedColumnSplines<'a>; MAX_COLS]>),
+}
+
+impl<'a> PreparedSplines<'a> {
+    #[inline(always)]
+    fn as_slice(&self) -> &[PreparedColumnSplines<'a>; MAX_COLS] {
+        match self {
+            Self::Borrowed(columns) => columns,
+            Self::Owned(columns) => columns,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owned_default() -> Self {
+        Self::Owned(Box::new([PreparedColumnSplines::default(); MAX_COLS]))
+    }
+
+    #[cfg(all(test, feature = "reference-tests"))]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [PreparedColumnSplines<'a>; MAX_COLS] {
+        if let Self::Borrowed(columns) = *self {
+            *self = Self::Owned(Box::new(*columns));
+        }
+        match self {
+            Self::Owned(columns) => columns,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+}
+
 /// Purely prepared composition state consumed by actor emission.
 pub struct PreparedNotefield<'a, S> {
     pub frame_plan: NotefieldFramePlan,
@@ -649,9 +745,10 @@ pub struct PreparedNotefield<'a, S> {
     pub receptor_alphas: [f32; MAX_COLS],
     pub blind_active: bool,
     pub column_x_offsets: [f32; MAX_COLS],
-    // Plain fields skip initialization of the inline storage. Fields with
-    // authored column state can still prepare and sample it without allocating.
-    pub(crate) splines: Option<[PreparedColumnSplines<'a>; MAX_COLS]>,
+    // Kept out-of-line so plain fields never pay 6 KB of stack storage or
+    // stack-probe traffic; live spline charts borrow cold stack storage with
+    // zero heap allocations.
+    pub(crate) splines: Option<PreparedSplines<'a>>,
     pub spline_origin_y: f32,
     pub column_zooms: [f32; MAX_COLS],
     pub column_rotations_deg: [f32; MAX_COLS],
@@ -661,7 +758,7 @@ pub struct PreparedNotefield<'a, S> {
 impl<S> PreparedNotefield<'_, S> {
     #[inline]
     pub(crate) fn column_splines(&self, col: usize) -> Option<&PreparedColumnSplines<'_>> {
-        self.splines.as_ref().map(|columns| &columns[col])
+        self.splines.as_ref().map(|columns| &columns.as_slice()[col])
     }
 
     #[cfg(test)]
@@ -784,21 +881,28 @@ pub fn prepare_notefield<'a, S>(
     request: &'a NotefieldComposeRequest<'a, S>,
 ) -> Option<PreparedNotefield<'a, S>> {
     let mut prepared = None;
-    prepare_notefield_cached(&mut prepared, request, None);
+    prepare_notefield_with_cache(&mut prepared, request, None, None);
     prepared
 }
 
-/// Fills the caller's slot. The result holds every lane table, so returning
-/// it by value would copy those tables several times per frame.
+/// Fills the caller's slot. Borrows cached lane tables from `cache` and cold
+/// spline storage from `spline_storage` when supplied so the hot path avoids
+/// both multi-kilobyte copies and heap allocations.
 pub(crate) fn prepare_notefield_cached<'a, 'p, S>(
     out: &'p mut Option<PreparedNotefield<'a, S>>,
     request: &'a NotefieldComposeRequest<'a, S>,
-    cache: Option<&mut NotefieldLayoutCache>,
+    cache: Option<&'a mut NotefieldLayoutCache>,
+) -> Option<&'p PreparedNotefield<'a, S>> {
+    prepare_notefield_with_cache(out, request, cache, None)
+}
+
+pub(crate) fn prepare_notefield_with_cache<'a, 'p, S>(
+    out: &'p mut Option<PreparedNotefield<'a, S>>,
+    request: &'a NotefieldComposeRequest<'a, S>,
+    mut cache: Option<&'a mut NotefieldLayoutCache>,
+    spline_storage: Option<&'a mut [PreparedColumnSplines<'a>; MAX_COLS]>,
 ) -> Option<&'p PreparedNotefield<'a, S>> {
     *out = None;
-    let (field_cache, column_cache) = cache.map_or((None, None), |cache| {
-        (Some(&mut cache.field), Some(&mut cache.columns))
-    });
     let frame_plan = notefield_frame_plan(NotefieldFramePlanRequest {
         placement: request.placement,
         num_players: request.geometry.num_players,
@@ -824,35 +928,61 @@ pub(crate) fn prepare_notefield_cached<'a, 'p, S>(
         .scroll_speed
         .unwrap_or(request.geometry.scroll_speed);
     let current_time_s = song_time_ns_to_seconds(request.chart.visible_music_time_ns);
-    let lane_tracks = (!request.song_lua.column_offsets.is_empty()
-        || !request.song_lua.column_splines.is_empty())
-    .then(|| prepare_column_splines(request, frame_plan.num_cols, current_time_s, field_zoom));
-    let [
-        column_x_offsets,
-        column_y_offsets,
-        column_zooms,
-        column_rotations_deg,
-    ] = lane_tracks.as_ref().map_or(
+    let has_splines = !request.song_lua.column_offsets.is_empty()
+        || !request.song_lua.column_splines.is_empty();
+    let (
         [
-            [0.0; MAX_COLS],
-            [0.0; MAX_COLS],
-            [1.0; MAX_COLS],
-            [0.0; MAX_COLS],
+            column_x_offsets,
+            column_y_offsets,
+            column_zooms,
+            column_rotations_deg,
         ],
-        |(transforms, _)| *transforms,
-    );
+        splines,
+    ) = if has_splines {
+        match spline_storage {
+            Some(storage) => {
+                let transforms = prepare_column_splines_into(
+                    storage,
+                    request,
+                    frame_plan.num_cols,
+                    current_time_s,
+                    field_zoom,
+                );
+                (transforms, Some(PreparedSplines::Borrowed(&*storage)))
+            }
+            None => {
+                let (transforms, columns) = prepare_column_splines_boxed(
+                    request,
+                    frame_plan.num_cols,
+                    current_time_s,
+                    field_zoom,
+                );
+                (transforms, Some(PreparedSplines::Owned(columns)))
+            }
+        }
+    } else {
+        (
+            [
+                [0.0; MAX_COLS],
+                [0.0; MAX_COLS],
+                [1.0; MAX_COLS],
+                [0.0; MAX_COLS],
+            ],
+            None,
+        )
+    };
     let mut field = prepare_field(
         request,
         &frame_plan,
         field_zoom,
         &column_y_offsets,
-        field_cache,
+        cache.as_deref_mut().map(|cache| &mut cache.field),
     );
     // Player::Load positions NoteField at the midpoint of the two native
     // receptor metrics. Absolute spline coordinates retain that local origin.
     let spline_origin_y = f32::midpoint(field.receptor_y_normal, field.receptor_y_reverse);
-    if let Some((_, columns)) = &lane_tracks {
-        for (col, splines) in columns.iter().enumerate().take(frame_plan.num_cols) {
+    if let Some(columns) = splines.as_ref() {
+        for (col, splines) in columns.as_slice().iter().enumerate().take(frame_plan.num_cols) {
             if splines.position.enabled && splines.position.absolute {
                 field.column_receptor_ys[col] = spline_origin_y + splines.receptor[1] * field_zoom;
             }
@@ -904,16 +1034,13 @@ pub(crate) fn prepare_notefield_cached<'a, 'p, S>(
             .map(|dark| (1.0 - request.visual.visibility.dark - dark).clamp(0.0, 1.0)),
         blind_active: request.visual.visibility.blind > f32::EPSILON,
         column_x_offsets,
-        splines: None,
+        splines,
         spline_origin_y,
         column_zooms,
         column_rotations_deg,
         notes: None,
     });
     let prepared = out.as_mut()?;
-    if let Some((_, columns)) = lane_tracks {
-        prepared.splines = Some(columns);
-    }
     if let Some((base, timing)) = note_inputs {
         prepare_notes(
             &mut prepared.notes,
@@ -927,18 +1054,40 @@ pub(crate) fn prepare_notefield_cached<'a, 'p, S>(
             draw_range,
             arrow_effect_time_s,
             tipsy_time_s,
-            column_cache,
+            cache,
         );
     }
     Some(prepared)
 }
 
-fn prepare_column_splines<'a, S>(
+#[cold]
+#[inline(never)]
+fn prepare_column_splines_boxed<'a, S>(
     request: &NotefieldComposeRequest<'a, S>,
     num_cols: usize,
     current_time_s: f32,
     field_zoom: f32,
-) -> ([[f32; MAX_COLS]; 4], [PreparedColumnSplines<'a>; MAX_COLS]) {
+) -> ([[f32; MAX_COLS]; 4], Box<[PreparedColumnSplines<'a>; MAX_COLS]>) {
+    let mut columns = Box::new([PreparedColumnSplines::default(); MAX_COLS]);
+    let transforms = prepare_column_splines_into(
+        &mut columns,
+        request,
+        num_cols,
+        current_time_s,
+        field_zoom,
+    );
+    (transforms, columns)
+}
+
+#[cold]
+#[inline(never)]
+fn prepare_column_splines_into<'a, S>(
+    columns: &mut [PreparedColumnSplines<'a>; MAX_COLS],
+    request: &NotefieldComposeRequest<'a, S>,
+    num_cols: usize,
+    current_time_s: f32,
+    field_zoom: f32,
+) -> [[f32; MAX_COLS]; 4] {
     let (
         [
             mut column_x_offsets,
@@ -952,10 +1101,12 @@ fn prepare_column_splines<'a, S>(
         num_cols,
         current_time_s,
     );
-    let mut columns = legacy_splines.map(|position| PreparedColumnSplines {
-        position,
-        ..PreparedColumnSplines::default()
-    });
+    for (column, position) in columns.iter_mut().zip(legacy_splines) {
+        *column = PreparedColumnSplines {
+            position,
+            ..PreparedColumnSplines::default()
+        };
+    }
     for track in request.song_lua.column_splines {
         if track.column >= num_cols {
             continue;
@@ -1073,10 +1224,7 @@ fn prepare_column_splines<'a, S>(
             column_y_offsets[col] += receptor[1];
         }
     }
-    (
-        [column_x_offsets, column_y_offsets, column_zooms, column_rotations_deg],
-        columns,
-    )
+    [column_x_offsets, column_y_offsets, column_zooms, column_rotations_deg]
 }
 
 // ArrowEffects::GetTime uses global GAMESTATE clocks, adds the offset first,
@@ -1160,6 +1308,7 @@ fn prepare_field<S>(
 pub(crate) struct NotefieldLayoutCache {
     field: Option<(FieldLayoutKey, FieldLayout)>,
     columns: Option<(NoteColumnsKey, NoteColumns)>,
+    uncached_columns: Option<NoteColumns>,
 }
 
 #[derive(PartialEq)]
@@ -1180,8 +1329,8 @@ struct FieldLayoutKey {
 }
 
 impl FieldLayoutKey {
-    fn new(layout: &FieldLayoutRequest, scroll: ScrollEffects) -> Self {
-        let style = &layout.hud_style;
+    fn new(layout: &FieldLayoutRequest<'_>, scroll: ScrollEffects) -> Self {
+        let style = layout.hud_style;
         let hud = &layout.hud_params;
         let offsets = &layout.hud_offsets;
         Self {
@@ -1248,18 +1397,18 @@ struct NoteColumnsKey {
 }
 
 #[derive(Clone, Copy)]
-struct NoteColumns {
-    col_offsets: [f32; MAX_COLS],
-    unzoomed_col_offsets: [f32; MAX_COLS],
-    invert_distances: [f32; MAX_COLS],
-    tornado_bounds: [TornadoBounds; MAX_COLS],
-    tornado_z_bounds: [TornadoBounds; MAX_COLS],
-    lane_transform_geometry: [LaneTransformGeometry; MAX_COLS],
-    tornado_lane_caches: [TornadoLaneCache; MAX_COLS],
-    move_x_offsets: [f32; MAX_COLS],
-    static_note_x_offsets: Option<[f32; MAX_COLS]>,
-    tiny_spacing_scale: f32,
-    measure_column_xs: [f32; MAX_COLS],
+pub(crate) struct NoteColumns {
+    pub(crate) col_offsets: [f32; MAX_COLS],
+    pub(crate) unzoomed_col_offsets: [f32; MAX_COLS],
+    pub(crate) invert_distances: [f32; MAX_COLS],
+    pub(crate) tornado_bounds: [TornadoBounds; MAX_COLS],
+    pub(crate) tornado_z_bounds: [TornadoBounds; MAX_COLS],
+    pub(crate) lane_transform_geometry: [LaneTransformGeometry; MAX_COLS],
+    pub(crate) tornado_lane_caches: [TornadoLaneCache; MAX_COLS],
+    pub(crate) move_x_offsets: [f32; MAX_COLS],
+    pub(crate) static_note_x_offsets: Option<[f32; MAX_COLS]>,
+    pub(crate) tiny_spacing_scale: f32,
+    pub(crate) measure_column_xs: [f32; MAX_COLS],
 }
 
 impl NoteColumnsKey {
@@ -1412,7 +1561,7 @@ fn prepare_notes<'a, S>(
     draw_range: NoteDrawRange,
     arrow_effect_time_s: f32,
     tipsy_time_s: f32,
-    cache: Option<&mut Option<(NoteColumnsKey, NoteColumns)>>,
+    cache: Option<&'a mut NotefieldLayoutCache>,
 ) {
     let note_x_params = NoteXParams::from_visual(
         &request.visual.visual,
@@ -1432,26 +1581,23 @@ fn prepare_notes<'a, S>(
             &note_x_params,
         )
     };
-    let cached = cache
-        .filter(|_| note_x_params.has_static_offsets())
-        .and_then(|cache| {
-            if !cache.as_ref().is_some_and(|(key, _)| {
-                key.matches(&base.column_xs, num_cols, field_zoom, spacing, visual)
-            }) {
-                *cache = Some((
-                    NoteColumnsKey::new(&base.column_xs, num_cols, field_zoom, spacing, visual),
-                    resolve_columns(),
-                ));
+    let columns = match cache {
+        Some(cache) => {
+            if note_x_params.has_static_offsets() {
+                if !cache.columns.as_ref().is_some_and(|(key, _)| {
+                    key.matches(&base.column_xs, num_cols, field_zoom, spacing, visual)
+                }) {
+                    cache.columns = Some((
+                        NoteColumnsKey::new(&base.column_xs, num_cols, field_zoom, spacing, visual),
+                        resolve_columns(),
+                    ));
+                }
+                PreparedColumns::Borrowed(&cache.columns.as_ref().expect("populated above").1)
+            } else {
+                PreparedColumns::Borrowed(cache.uncached_columns.insert(resolve_columns()))
             }
-            cache.as_ref().map(|(_, columns)| columns)
-        });
-    let uncached;
-    let columns = match cached {
-        Some(columns) => columns,
-        None => {
-            uncached = resolve_columns();
-            &uncached
         }
+        None => PreparedColumns::Owned(Box::new(resolve_columns())),
     };
     let note_depth_frame_cache = note_depth_frame_cache(
         request.visual.visual.bumpy_offset,
@@ -1522,20 +1668,10 @@ fn prepare_notes<'a, S>(
             request.visual.visual.beat_y_offset,
             request.visual.visual.beat_y_mult,
         ),
-        col_offsets: columns.col_offsets,
-        unzoomed_col_offsets: columns.unzoomed_col_offsets,
-        invert_distances: columns.invert_distances,
-        tornado_bounds: columns.tornado_bounds,
-        tornado_z_bounds: columns.tornado_z_bounds,
-        lane_transform_geometry: columns.lane_transform_geometry,
-        tornado_lane_caches: columns.tornado_lane_caches,
-        move_x_offsets: columns.move_x_offsets,
+        columns,
         note_x_params,
-        static_note_x_offsets: columns.static_note_x_offsets,
         note_depth_frame_cache,
-        tiny_spacing_scale: columns.tiny_spacing_scale,
         part_phases,
-        measure_column_xs: columns.measure_column_xs,
         note_display_time_scale: request.geometry.num_players as f32 + 1.0,
         travel,
     });

@@ -1,15 +1,97 @@
 //! Presentation interface for a completed stage or course.
 
-use crate::{ThemeEffect, ThemeTransitions, UiCue};
+use crate::{ThemeEffect, ThemeTransitions};
 use crate::select_music::SessionStyleView;
 use crate::views::{
     EvaluationOverview, EvaluationPlayerOverview, EvaluationScores, EvaluationStageView,
     HeartRateView,
 };
 use deadlib_assets::AssetView;
-use deadsync_core::{input::MAX_PLAYERS, session_flow::EvaluationOrigin};
+use deadsync_core::input::MAX_PLAYERS;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use crate::color::JudgmentPalette;
+use crate::views::ScoreboxSideView;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GrooveStatsService {
+    #[default]
+    GrooveStats,
+    BoogieStats,
+}
+
+/// One Evaluation footer/online-availability player prepared by the shell.
+#[derive(Clone, Debug)]
+pub struct EvaluationPlayerView {
+    pub joined: bool,
+    pub guest: bool,
+    pub avatar_texture_key: Option<String>,
+    pub display_name: String,
+    pub groovestats_linked: bool,
+    pub arrowcloud_linked: bool,
+    pub judgment_palette: JudgmentPalette,
+}
+
+impl EvaluationPlayerView {
+    #[must_use]
+    pub fn with_palette(judgment_palette: JudgmentPalette) -> Self {
+        Self {
+            joined: false,
+            guest: false,
+            avatar_texture_key: None,
+            display_name: String::new(),
+            groovestats_linked: false,
+            arrowcloud_linked: false,
+            judgment_palette,
+        }
+    }
+}
+
+/// Theme-neutral session and profile context supplied by the shell to Evaluation.
+#[derive(Clone, Debug)]
+pub struct EvaluationHostContext<Style, Side> {
+    pub play_style: Style,
+    pub player_side: Side,
+    pub players: [EvaluationPlayerView; MAX_PLAYERS],
+}
+
+/// One player's shell-prepared score-submission state for Evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct EvaluationSubmissionView {
+    pub groovestats_status: Option<deadsync_score::GrooveStatsSubmitUiStatus>,
+    pub arrowcloud_status: Option<deadsync_score::ArrowCloudSubmitUiStatus>,
+    pub event_progress: Vec<deadsync_score::EventProgress>,
+    pub record_banner: Option<deadsync_score::GrooveStatsSubmitRecordBanner>,
+    pub groovestats_next_retry_secs: Option<u32>,
+    pub arrowcloud_next_retry_secs: Option<u32>,
+    pub groovestats_next_retry_is_auto: bool,
+    pub arrowcloud_next_retry_is_auto: bool,
+}
+
+/// Theme-neutral shell-prepared runtime updates for Evaluation.
+#[derive(Clone, Debug)]
+pub struct EvaluationHostRuntime<Style, Side, Lobby> {
+    pub context: Option<EvaluationHostContext<Style, Side>>,
+    pub lobby: Option<Lobby>,
+    pub groovestats_service: Option<GrooveStatsService>,
+    pub submissions: Option<[EvaluationSubmissionView; MAX_PLAYERS]>,
+    pub scoreboxes: Option<[ScoreboxSideView; MAX_PLAYERS]>,
+    pub favorites: Option<[bool; MAX_PLAYERS]>,
+}
+
+impl<Style, Side, Lobby> Default for EvaluationHostRuntime<Style, Side, Lobby> {
+    fn default() -> Self {
+        Self {
+            context: None,
+            lobby: None,
+            groovestats_service: None,
+            submissions: None,
+            scoreboxes: None,
+            favorites: None,
+        }
+    }
+}
 
 pub struct EvaluationCaptureView {
     pub elapsed: f32,
@@ -189,10 +271,6 @@ pub trait ThemeEvaluation: ThemeTransitions {
         state: &mut Self::EvaluationState,
         input: &Self::EvaluationInput,
     ) -> ThemeEffect<Self::Screen, Self::RuntimeRequest>;
-    /// Cue for the theme's standard result departure.
-    fn evaluation_departure_cue(_origin: EvaluationOrigin) -> Option<UiCue> {
-        None
-    }
     fn handle_evaluation_raw_key(state: &mut Self::EvaluationState, key: &Self::EvaluationRawKey);
     fn handle_evaluation_raw_pad(state: &mut Self::EvaluationState, pad: &Self::EvaluationRawPad);
     fn evaluation_test_input_pane_active(state: &Self::EvaluationState) -> bool;

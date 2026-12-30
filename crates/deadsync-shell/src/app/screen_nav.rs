@@ -1,6 +1,5 @@
 use super::stage_start::{StageSelection, stage_launch_target};
-use super::{App, Command, CurrentScreen, select_color, select_course};
-use crate::ActiveTheme;
+use super::{App, Command, CurrentScreen};
 use crate::interaction::ProcessExitRequest;
 use crate::navigation::{
     FadeCompletionEffect, NavigationTransitionStart, ProcessExitNavigationEffect,
@@ -19,11 +18,9 @@ use deadsync_config as config;
 use deadsync_gameplay::course_progress::CourseRenewal;
 use deadsync_profile as profile_data;
 use deadsync_profile::compat as profile;
-use deadsync_theme::evaluation::ThemeEvaluation;
 use deadsync_theme::{TransitionKind, TransitionState};
-use deadsync_theme_simply_love::views::OverscanAdjustmentView;
 use deadsync_theme::app_requests::QrLoginService;
-use deadsync_theme_simply_love::screens;
+use deadsync_theme::service_screens::{OverscanAdjustmentView, PadFilter};
 use deadlib_log::{debug, info, warn};
 use deadlib_window::event_loop::ActiveEventLoop;
 
@@ -121,7 +118,7 @@ impl App {
         let confirmed = stage_launch_target(target).and_then(|target| stage_launch.ready_selection(target));
         let has_plan = match confirmed {
             Some(StageSelection::Course(selection)) => selection.can_start(),
-            _ => select_course::has_selected_course(&self.state.screens.select_course_state),
+            _ => self.state.screens.select_course_state.has_selected(),
         };
         if has_plan {
             return false;
@@ -141,14 +138,12 @@ impl App {
         let config = config::runtime::get();
         let color_index = self.state.screens.menu_state.color_index();
         let state = &mut self.state.screens.arrowcloud_login_state;
-        state.active_color_index = color_index;
+        state.set_color_index(color_index);
         let target = state
-            .target_profile
-            .as_ref()
+            .target_profile()
             .map(|target| (target.id.clone(), target.display_name.clone()));
         let request = crate::qr_login::request(QrLoginService::ArrowCloud, target);
-        screens::arrowcloud_login::on_enter(
-            state,
+        state.on_enter(
             request,
             config.three_key_navigation && config.only_dedicated_menu_buttons,
         );
@@ -158,10 +153,9 @@ impl App {
         let config = config::runtime::get();
         let color_index = self.state.screens.menu_state.color_index();
         let state = &mut self.state.screens.groovestats_login_state;
-        state.active_color_index = color_index;
+        state.set_color_index(color_index);
         let target = state
-            .target_profile
-            .as_ref()
+            .target_profile()
             .map(|target| (target.id.clone(), target.display_name.clone()));
         let show_arrowcloud_next = target.is_none()
             && crate::qr_login::should_auto_show_arrowcloud(
@@ -169,8 +163,7 @@ impl App {
                 config.arrowcloud_qr_login_when,
             );
         let request = crate::qr_login::request(QrLoginService::GrooveStats, target);
-        screens::groovestats_login::on_enter(
-            state,
+        state.on_enter(
             request,
             show_arrowcloud_next,
             config.three_key_navigation && config.only_dedicated_menu_buttons,
@@ -242,12 +235,16 @@ impl App {
         if prev != target {
             // Refresh the local-calendar rule on screen entry as well as on
             // config changes, so an arcade left running crosses months.
-            self.frame_policy.visual.holiday_cheer =
-                deadsync_theme_simply_love::holiday::active(&self.frame_config);
-            self.frame_policy.theme_background_video = self
-                .frame_policy
-                .visual
-                .background_video(self.frame_policy.show_video_backgrounds);
+            self.state
+                .screens
+                .refresh_visual_policies(&self.frame_config);
+            self.frame_policy.theme_background_video =
+                self.theme_overlays.and_then(|overlays| {
+                    (overlays.background_video)(
+                        &self.frame_config,
+                        self.frame_policy.show_video_backgrounds,
+                    )
+                });
             self.mark_screen_entry_runtime_dirty(target);
             if matches!(prev, CurrentScreen::SelectMusic | CurrentScreen::SelectCourse)
                 && let Some(backend) = self.backend.as_mut()
@@ -285,8 +282,8 @@ impl App {
         self.commit_screen_change(target_screen);
         if target_screen == CurrentScreen::SelectColor {
             let state = self.state.screens.select_color_mut();
-            select_color::sync_runtime_view(state, crate::select_flow::runtime_view());
-            select_color::on_enter(state);
+            state.sync_runtime(crate::select_flow::runtime_view());
+            state.on_enter();
         }
         if target_screen == CurrentScreen::ArrowCloudLogin {
             self.enter_arrowcloud_login();
@@ -312,9 +309,9 @@ impl App {
             // The full screen is reached only from Options (Song Select uses an
             // in-place overlay instead): return there and show all pads.
             let pad_state = &mut self.state.screens.pad_config_state;
-            screens::pad_config::set_return_screen(pad_state, CurrentScreen::Options);
-            screens::pad_config::set_filter(pad_state, screens::pad_config::PadFilter::All);
-            screens::pad_config::reset_modes(pad_state);
+            pad_state.set_return_screen(CurrentScreen::Options);
+            pad_state.set_filter(PadFilter::All);
+            pad_state.reset_modes();
         }
 
         if target_screen == CurrentScreen::Options {
@@ -337,7 +334,7 @@ impl App {
         {
             return;
         }
-        let view = ActiveTheme::evaluation_capture_view(&screens.evaluation_state);
+        let view = screens.evaluation_state.capture_view();
         let departure = if view.overview && screens.evaluation_overview.is_some() {
             screens.stage_presentation.evaluation_departure()
         } else {
@@ -348,7 +345,7 @@ impl App {
         }
         let origin = screens.evaluation_origin;
         let cue = departure.as_ref().map_or_else(
-            || ActiveTheme::evaluation_departure_cue(origin),
+            || screens.stage_presentation.evaluation_departure_cue(origin),
             |exit| exit.cue,
         );
         screens.evaluation_departure = departure;
@@ -627,8 +624,8 @@ impl App {
         }
         if target == CurrentScreen::SelectColor {
             let state = self.state.screens.select_color_mut();
-            select_color::sync_runtime_view(state, crate::select_flow::runtime_view());
-            select_color::on_enter(state);
+            state.sync_runtime(crate::select_flow::runtime_view());
+            state.on_enter();
         }
         if target == CurrentScreen::ArrowCloudLogin {
             self.enter_arrowcloud_login();

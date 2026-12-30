@@ -279,6 +279,17 @@ fn push_machine_record(
     actors.push(text);
 }
 
+pub(crate) fn push_grade(
+    actors: &mut Vec<Actor>,
+    layout: Layout,
+    position: [f32; 2],
+    scale: f32,
+    grade: Grade,
+    elapsed: f32,
+) {
+    grade::push_grade(actors, layout, position, scale, grade, elapsed);
+}
+
 pub(crate) fn push_arcade_backdrop(
     actors: &mut Vec<Actor>,
     [width, height]: [f32; 2],

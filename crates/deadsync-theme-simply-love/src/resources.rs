@@ -689,7 +689,7 @@ pub const SFX_PATHS: &[&str] = &[
 /// it is under a second long.
 pub const CONTENT_BROWSER_TEAR_SFX: &str = "assets/sounds/tear.wav";
 
-pub(crate) const UI_CUES: [(deadsync_theme::UiCue, deadsync_theme::UiSound); 10] = {
+pub(crate) const UI_CUES: [(deadsync_theme::UiCue, deadsync_theme::UiSound); 12] = {
     use deadsync_theme::{UiCue, UiSound::File};
     [
         (UiCue::Change, File("assets/sounds/change.ogg")),
@@ -702,6 +702,8 @@ pub(crate) const UI_CUES: [(deadsync_theme::UiCue, deadsync_theme::UiSound); 10]
         (UiCue::Easier, File("assets/sounds/easier.ogg")),
         (UiCue::Harder, File("assets/sounds/harder.ogg")),
         (UiCue::Expand, File("assets/sounds/expand.ogg")),
+        (UiCue::Invalid, File("assets/sounds/boom.ogg")),
+        (UiCue::Unjoin, File("assets/sounds/unjoin.ogg")),
     ]
 };
 

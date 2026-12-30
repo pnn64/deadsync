@@ -998,18 +998,18 @@ dependencies = [
 
 [[package]]
 name = "null-or-die-core"
-version = "0.2.0"
-source = "git+https://github.com/pnn64/null-or-die?branch=main#86083b2527379399152512bfa923739d3ef5353b"
+version = "0.2.1"
+source = "git+https://github.com/pnn64/null-or-die?branch=main#79aa21a32fd8be07dde2c01ed6fb23496e333bf0"
 
 [[package]]
 name = "rssp"
-version = "0.5.0"
-source = "git+https://github.com/pnn64/rssp?branch=main#af595d59d5db7011edaecfa27ed448c9ecfe7916"
+version = "0.5.6"
+source = "git+https://github.com/pnn64/rssp?branch=main#06b48c112c58a866f3ad94ea39758ef4f2fd7405"
 dependencies = [
  "rssp-core",
 ]
 
 [[package]]
 name = "rssp-core"
-version = "0.5.0"
-source = "git+https://github.com/pnn64/rssp?branch=main#af595d59d5db7011edaecfa27ed448c9ecfe7916"
+version = "0.5.6"
+source = "git+https://github.com/pnn64/rssp?branch=main#06b48c112c58a866f3ad94ea39758ef4f2fd7405"

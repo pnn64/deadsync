@@ -72,15 +72,7 @@ pub const fn menu_action(
     game: GameFlag,
     only_dedicated_menu_buttons: bool,
 ) -> VirtualAction {
-    match (game, only_dedicated_menu_buttons, action) {
-        (GameFlag::Pump, false, VirtualAction::p1_down) => VirtualAction::p1_menu_up,
-        (GameFlag::Pump, false, VirtualAction::p1_up) => VirtualAction::p1_menu_down,
-        (GameFlag::Pump, false, VirtualAction::p1_center) => VirtualAction::p1_start,
-        (GameFlag::Pump, false, VirtualAction::p2_down) => VirtualAction::p2_menu_up,
-        (GameFlag::Pump, false, VirtualAction::p2_up) => VirtualAction::p2_menu_down,
-        (GameFlag::Pump, false, VirtualAction::p2_center) => VirtualAction::p2_start,
-        _ => action,
-    }
+    deadsync_input::menu_action(action, game, only_dedicated_menu_buttons)
 }
 
 #[inline(always)]

@@ -25,6 +25,7 @@
 //! assert_eq!(s.tint, [1.0, 0.25, 0.25, 1.0]);
 //! ```
 use deadlib_collection::SmallVec;
+use deadlib_math::Fma;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq)] // <-- removed Eq
@@ -58,7 +59,7 @@ fn ease_apply(e: Ease, t: f32) -> f32 {
 
     #[inline(always)]
     fn ease_out_quad(u: f32) -> f32 {
-        (1.0 - u).mul_add(-(1.0 - u), 1.0)
+        (1.0 - u).fma(-(1.0 - u), 1.0)
     }
 
     #[inline(always)]
@@ -91,7 +92,7 @@ fn ease_apply(e: Ease, t: f32) -> f32 {
             0.5 * ease_in_quad(u)
         } else {
             let u = ((t - d1) / d2).clamp(0.0, 1.0);
-            0.5f32.mul_add(ease_out_quad(u), 0.5)
+            0.5f32.fma(ease_out_quad(u), 0.5)
         }
     }
 
@@ -118,19 +119,19 @@ fn ease_apply(e: Ease, t: f32) -> f32 {
 fn bezier_coeff(c1: f32, c2: f32, c3: f32, c4: f32) -> (f32, f32, f32, f32) {
     let d = c1;
     let c = 3.0 * (c2 - c1);
-    let b = 3.0f32.mul_add(c3 - c2, -c);
+    let b = 3.0f32.fma(c3 - c2, -c);
     let a = c4 - c1 - c - b;
     (a, b, c, d)
 }
 
 #[inline(always)]
 fn cubic_eval((a, b, c, d): (f32, f32, f32, f32), t: f32) -> f32 {
-    a.mul_add(t, b).mul_add(t, c).mul_add(t, d)
+    a.fma(t, b).fma(t, c).fma(t, d)
 }
 
 #[inline(always)]
 fn cubic_slope((a, b, c, _): (f32, f32, f32, f32), t: f32) -> f32 {
-    (2.0 * b).mul_add(t, 3.0 * a * t * t) + c
+    (2.0 * b).fma(t, 3.0 * a * t * t) + c
 }
 
 // ITGmania: RageBezier2D::EvaluateYFromX()
@@ -212,7 +213,7 @@ pub fn eval_ease_p_for_f_ease(x: f32, f_ease: f32) -> f32 {
     }
     if f == 100.0 {
         let u = x.clamp(0.0, 1.0);
-        return (1.0 - u).mul_add(-(1.0 - u), 1.0);
+        return (1.0 - u).fma(-(1.0 - u), 1.0);
     }
 
     // 1D Bezier: {0, x2, y3, 1}
@@ -336,7 +337,7 @@ pub fn effect_mix(effect: EffectState, time: f32, beat: f32) -> Option<f32> {
         0.5
     } else if x < rupath_plus_rdown {
         if t[2] > f32::EPSILON {
-            ((x - rup_plus_ath) / t[2]).mul_add(0.5, 0.5)
+            ((x - rup_plus_ath) / t[2]).fma(0.5, 0.5)
         } else {
             1.0
         }
@@ -353,7 +354,7 @@ pub fn effect_mix(effect: EffectState, time: f32, beat: f32) -> Option<f32> {
 pub fn glowshift_mix(through: f32) -> f32 {
     ((through + 0.25) * 2.0 * std::f32::consts::PI)
         .sin()
-        .mul_add(0.5, 0.5)
+        .fma(0.5, 0.5)
         .clamp(0.0, 1.0)
 }
 
@@ -514,40 +515,40 @@ impl OpPrepared {
     #[inline(always)]
     fn apply_lerp(&self, s: &mut TweenState, a: f32) {
         match self.kind {
-            PreparedKind::X { from, to } => s.x = (to - from).mul_add(a, from),
-            PreparedKind::Y { from, to } => s.y = (to - from).mul_add(a, from),
-            PreparedKind::Z { from, to } => s.z = (to - from).mul_add(a, from),
+            PreparedKind::X { from, to } => s.x = (to - from).fma(a, from),
+            PreparedKind::Y { from, to } => s.y = (to - from).fma(a, from),
+            PreparedKind::Z { from, to } => s.z = (to - from).fma(a, from),
             PreparedKind::XY { from, to } => {
-                s.x = (to[0] - from[0]).mul_add(a, from[0]);
-                s.y = (to[1] - from[1]).mul_add(a, from[1]);
+                s.x = (to[0] - from[0]).fma(a, from[0]);
+                s.y = (to[1] - from[1]).fma(a, from[1]);
             }
             PreparedKind::WH { from, to } => {
-                s.w = (to[0] - from[0]).mul_add(a, from[0]);
-                s.h = (to[1] - from[1]).mul_add(a, from[1]);
+                s.w = (to[0] - from[0]).fma(a, from[0]);
+                s.h = (to[1] - from[1]).fma(a, from[1]);
             }
-            PreparedKind::ScaleX { from, to } => s.scale[0] = (to - from).mul_add(a, from),
-            PreparedKind::ScaleY { from, to } => s.scale[1] = (to - from).mul_add(a, from),
+            PreparedKind::ScaleX { from, to } => s.scale[0] = (to - from).fma(a, from),
+            PreparedKind::ScaleY { from, to } => s.scale[1] = (to - from).fma(a, from),
             PreparedKind::ScaleBoth { from, to } => {
-                s.scale[0] = (to - from[0]).mul_add(a, from[0]);
-                s.scale[1] = (to - from[1]).mul_add(a, from[1]);
+                s.scale[0] = (to - from[0]).fma(a, from[0]);
+                s.scale[1] = (to - from[1]).fma(a, from[1]);
             }
             PreparedKind::ScaleXY { from, to } => {
-                s.scale[0] = (to[0] - from[0]).mul_add(a, from[0]);
-                s.scale[1] = (to[1] - from[1]).mul_add(a, from[1]);
+                s.scale[0] = (to[0] - from[0]).fma(a, from[0]);
+                s.scale[1] = (to[1] - from[1]).fma(a, from[1]);
             }
             PreparedKind::Tint { from, to } => {
                 for i in 0..4 {
-                    s.tint[i] = (to[i] - from[i]).mul_add(a, from[i]);
+                    s.tint[i] = (to[i] - from[i]).fma(a, from[i]);
                 }
             }
             PreparedKind::TintRgb { from, to } => {
                 for i in 0..3 {
-                    s.tint[i] = (to[i] - from[i]).mul_add(a, from[i]);
+                    s.tint[i] = (to[i] - from[i]).fma(a, from[i]);
                 }
                 s.tint[3] = if a.is_finite() {
                     from[3]
                 } else {
-                    0.0_f32.mul_add(a, from[3])
+                    0.0_f32.fma(a, from[3])
                 };
             }
             PreparedKind::TintAlpha { from, to } => {
@@ -557,42 +558,42 @@ impl OpPrepared {
                     s.tint[2] = from[2];
                 } else {
                     for (output, input) in s.tint[..3].iter_mut().zip(from) {
-                        *output = 0.0_f32.mul_add(a, input);
+                        *output = 0.0_f32.fma(a, input);
                     }
                 }
-                s.tint[3] = (to - from[3]).mul_add(a, from[3]);
+                s.tint[3] = (to - from[3]).fma(a, from[3]);
             }
             PreparedKind::Glow { from, to } => {
                 for i in 0..4 {
-                    s.glow[i] = (to[i] - from[i]).mul_add(a, from[i]);
+                    s.glow[i] = (to[i] - from[i]).fma(a, from[i]);
                 }
             }
             PreparedKind::GlowRgb { from, to } => {
                 for i in 0..3 {
-                    s.glow[i] = (to[i] - from[i]).mul_add(a, from[i]);
+                    s.glow[i] = (to[i] - from[i]).fma(a, from[i]);
                 }
                 s.glow[3] = if a.is_finite() {
                     from[3]
                 } else {
-                    0.0_f32.mul_add(a, from[3])
+                    0.0_f32.fma(a, from[3])
                 };
             }
             PreparedKind::Visible(v) => s.visible = v,
             PreparedKind::FlipX(v) => s.flip_x = v,
             PreparedKind::FlipY(v) => s.flip_y = v,
-            PreparedKind::RotX { from, to } => s.rot_x = (to - from).mul_add(a, from),
-            PreparedKind::RotY { from, to } => s.rot_y = (to - from).mul_add(a, from),
-            PreparedKind::RotZ { from, to } => s.rot_z = (to - from).mul_add(a, from),
-            PreparedKind::SkewX { from, to } => s.skew_x = (to - from).mul_add(a, from),
-            PreparedKind::SkewY { from, to } => s.skew_y = (to - from).mul_add(a, from),
-            PreparedKind::CropL { from, to } => s.crop_l = (to - from).mul_add(a, from),
-            PreparedKind::CropR { from, to } => s.crop_r = (to - from).mul_add(a, from),
-            PreparedKind::CropT { from, to } => s.crop_t = (to - from).mul_add(a, from),
-            PreparedKind::CropB { from, to } => s.crop_b = (to - from).mul_add(a, from),
-            PreparedKind::FadeL { from, to } => s.fade_l = (to - from).mul_add(a, from),
-            PreparedKind::FadeR { from, to } => s.fade_r = (to - from).mul_add(a, from),
-            PreparedKind::FadeT { from, to } => s.fade_t = (to - from).mul_add(a, from),
-            PreparedKind::FadeB { from, to } => s.fade_b = (to - from).mul_add(a, from),
+            PreparedKind::RotX { from, to } => s.rot_x = (to - from).fma(a, from),
+            PreparedKind::RotY { from, to } => s.rot_y = (to - from).fma(a, from),
+            PreparedKind::RotZ { from, to } => s.rot_z = (to - from).fma(a, from),
+            PreparedKind::SkewX { from, to } => s.skew_x = (to - from).fma(a, from),
+            PreparedKind::SkewY { from, to } => s.skew_y = (to - from).fma(a, from),
+            PreparedKind::CropL { from, to } => s.crop_l = (to - from).fma(a, from),
+            PreparedKind::CropR { from, to } => s.crop_r = (to - from).fma(a, from),
+            PreparedKind::CropT { from, to } => s.crop_t = (to - from).fma(a, from),
+            PreparedKind::CropB { from, to } => s.crop_b = (to - from).fma(a, from),
+            PreparedKind::FadeL { from, to } => s.fade_l = (to - from).fma(a, from),
+            PreparedKind::FadeR { from, to } => s.fade_r = (to - from).fma(a, from),
+            PreparedKind::FadeT { from, to } => s.fade_t = (to - from).fma(a, from),
+            PreparedKind::FadeB { from, to } => s.fade_b = (to - from).fma(a, from),
         }
     }
 

@@ -36,7 +36,7 @@ pub(crate) struct ErrorBarState<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ErrorBarComposeRequest<'a> {
-    pub style: ErrorBarStyle,
+    pub style: &'a ErrorBarStyle,
     pub modes: ErrorBarModes,
     pub state: ErrorBarState<'a>,
     pub visible: bool,
@@ -545,7 +545,7 @@ const fn layers(request: &ErrorBarComposeRequest<'_>) -> ErrorBarLayers {
     }
 }
 
-fn monochrome_line_alpha(style: ErrorBarStyle, elapsed_s: f32) -> f32 {
+fn monochrome_line_alpha(style: &ErrorBarStyle, elapsed_s: f32) -> f32 {
     if elapsed_s < style.lines_fade_start {
         0.0
     } else if elapsed_s < style.lines_fade_start + style.lines_fade_duration {
@@ -556,7 +556,7 @@ fn monochrome_line_alpha(style: ErrorBarStyle, elapsed_s: f32) -> f32 {
     }
 }
 
-fn monochrome_label_alpha(style: ErrorBarStyle, elapsed_s: f32) -> f32 {
+fn monochrome_label_alpha(style: &ErrorBarStyle, elapsed_s: f32) -> f32 {
     let fade_out_start = style.label_fade_duration + style.label_hold;
     if elapsed_s < style.label_fade_duration {
         smoothstep01(elapsed_s / style.label_fade_duration)
@@ -788,7 +788,7 @@ mod tests {
     const NO_TICKS: [Option<ErrorBarTick>; 0] = [];
     const NO_FLASHES: [Option<f32>; 6] = [None; 6];
 
-    fn style() -> ErrorBarStyle {
+    const fn style() -> ErrorBarStyle {
         ErrorBarStyle {
             colorful_width: 160.0,
             colorful_height: 10.0,
@@ -893,9 +893,11 @@ mod tests {
         }
     }
 
+    const TEST_STYLE: ErrorBarStyle = style();
+
     fn request(modes: ErrorBarModes, state: ErrorBarState<'_>) -> ErrorBarComposeRequest<'_> {
         ErrorBarComposeRequest {
-            style: style(),
+            style: &TEST_STYLE,
             modes,
             state,
             visible: true,

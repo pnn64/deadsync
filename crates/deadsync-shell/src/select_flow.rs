@@ -1,6 +1,7 @@
+use crate::mounted_selection_flow::SelectFlowHostRuntime;
 use deadsync_config as config;
 use deadsync_profile::{PlayerSide, compat as profile};
-use deadsync_theme_simply_love::views::{SelectFlowPlayerView, SelectFlowRuntimeView};
+use deadsync_theme::selection::SelectFlowPlayerView;
 
 fn player_view(side: PlayerSide) -> SelectFlowPlayerView {
     let player = profile::get_for_side(side);
@@ -16,10 +17,10 @@ pub(crate) fn players_view() -> [SelectFlowPlayerView; 2] {
     [player_view(PlayerSide::P1), player_view(PlayerSide::P2)]
 }
 
-pub(crate) fn runtime_view() -> SelectFlowRuntimeView {
+pub(crate) fn runtime_view() -> SelectFlowHostRuntime {
     let cfg = config::runtime::get();
     let session = profile::get_session_snapshot();
-    SelectFlowRuntimeView {
+    SelectFlowHostRuntime {
         primary_side: deadsync_profile::player_side_index(session.player_side),
         players: players_view(),
         game: cfg.game_flag,

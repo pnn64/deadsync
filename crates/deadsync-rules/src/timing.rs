@@ -35,7 +35,17 @@ fn timing_ns_to_seconds(time_ns: TimingNs) -> f32 {
 
 #[inline(always)]
 fn timing_ns_delta_seconds(lhs: TimingNs, rhs: TimingNs) -> f32 {
-    ((i128::from(lhs) - i128::from(rhs)) as f64 * 1.0e-9) as f32
+    let delta = match lhs.checked_sub(rhs) {
+        Some(delta) => delta as f64,
+        None => wide_timing_ns_delta_f64(lhs, rhs),
+    };
+    (delta * 1.0e-9) as f32
+}
+
+#[cold]
+#[inline(never)]
+fn wide_timing_ns_delta_f64(lhs: TimingNs, rhs: TimingNs) -> f64 {
+    (i128::from(lhs) - i128::from(rhs)) as f64
 }
 
 #[inline(always)]

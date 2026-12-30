@@ -333,6 +333,7 @@ pub struct FrameWaitPlan {
 pub struct FrameLoopState {
     frame_interval: Option<Duration>,
     next_redraw_at: Instant,
+    scheduled_interval: Option<Duration>,
     redraw_request: RedrawRequestState,
     mode: FrameLoopModeTracker,
     window_focused: bool,
@@ -346,6 +347,7 @@ impl FrameLoopState {
         Self {
             frame_interval: frame_interval_for_max_fps(max_fps),
             next_redraw_at: now,
+            scheduled_interval: None,
             redraw_request: RedrawRequestState::new(),
             mode: FrameLoopModeTracker::new(),
             window_focused: false,
@@ -363,6 +365,7 @@ impl FrameLoopState {
     /// Makes the next redraw due now and clears request and mode tracking.
     pub const fn reset_schedule(&mut self, now: Instant) {
         self.next_redraw_at = now;
+        self.scheduled_interval = None;
         self.redraw_request.reset();
         self.mode.reset();
     }
@@ -442,6 +445,7 @@ impl FrameLoopState {
             return false;
         }
         self.next_redraw_at = advance_redraw_deadline(self.next_redraw_at, now, interval);
+        self.scheduled_interval = Some(interval);
         true
     }
 
@@ -451,6 +455,9 @@ impl FrameLoopState {
     /// cadence even with a pending request; callers coalesce actual redraw requests.
     pub fn plan_wait(&mut self, now: Instant, interval_state: FrameIntervalState) -> FrameWaitPlan {
         let Some(interval) = interval_state.interval else {
+            if self.scheduled_interval.take().is_some() {
+                self.next_redraw_at = now;
+            }
             return if self.redraw_pending() {
                 FrameWaitPlan {
                     mode: FrameLoopMode::WaitPending,
@@ -466,6 +473,19 @@ impl FrameLoopState {
             };
         };
 
+        // An unfocused menu can transition to gameplay without a focus
+        // event. Do not carry the remaining 67 ms background wait into play.
+        // Anchor the faster cadence to the last scheduled tick, preserving
+        // any outstanding request and the foreground cap.
+        if let Some(previous) = self.scheduled_interval
+            && previous > interval
+        {
+            self.next_redraw_at = self
+                .next_redraw_at
+                .checked_sub(previous - interval)
+                .unwrap_or(now);
+            self.scheduled_interval = Some(interval);
+        }
         let redraw_reason = self
             .advance_if_due(now, interval)
             .then(|| interval_state.reason.redraw_reason());

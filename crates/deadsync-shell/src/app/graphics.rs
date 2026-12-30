@@ -11,7 +11,7 @@ use crate::graphics::{
     renderer_switch_success_plan, restore_display_sync, runtime_display_mode_sync,
     start_renderer_runtime, startup_display_sync, sync_renderer_window_size,
 };
-use crate::{ActiveTheme, Command};
+use crate::Command;
 use deadlib_log::{debug, error, info};
 use deadlib_platform::display::FullscreenType;
 use deadlib_render_core::{BackendType, PresentModePolicy};
@@ -22,9 +22,7 @@ use deadsync_theme::select_music::DensityGraphSlot;
 use deadsync_theme::views::{GraphicsMonitorView, GraphicsOptionsView, GraphicsVideoModeView};
 use deadsync_theme::{
     DisplayModeChoice, FullscreenChoice, GraphicsRequest, PresentPolicyChoice, RendererChoice,
-    ThemeResources,
 };
-use deadsync_theme_simply_love::screens::{options, select_music};
 use std::error::Error;
 use std::time::Instant;
 
@@ -278,7 +276,7 @@ impl App {
                 software_renderer_threads: self.software_renderer_threads,
             },
         );
-        let mut manifest = ActiveTheme::asset_manifest();
+        let mut manifest = (self.theme_resources.base_manifest)();
         let supplemental = &self.theme_resources;
         if !supplemental.embedded_pngs.is_empty() {
             manifest.embedded_pngs = supplemental.embedded_pngs;
@@ -376,19 +374,20 @@ impl App {
                     config::runtime_update::update_video_renderer(success.target);
                 }
                 if success.sync_options_renderer {
-                    options::sync_video_renderer(
-                        &mut self.state.screens.options_state,
-                        theme_renderer_choice(success.target),
-                    );
+                    self.state
+                        .screens
+                        .options_state
+                        .sync_video_renderer(theme_renderer_choice(success.target));
                 }
                 if success.clear_present_runtime {
                     deadlib_present::runtime::clear_all();
                 }
                 if success.reset_dynamic_assets {
                     self.run_commands(renderer_switch_resource_reset_commands(), event_loop);
-                    select_music::trigger_immediate_refresh(
-                        &mut self.state.screens.select_music_state,
-                    );
+                    self.state
+                        .screens
+                        .select_music_state
+                        .trigger_immediate_refresh();
                 }
                 if success.request_redraw
                     && let Some(window) = self.window.clone()
@@ -409,10 +408,10 @@ impl App {
                     );
                 }
                 if failure.sync_options_renderer {
-                    options::sync_video_renderer(
-                        &mut self.state.screens.options_state,
-                        theme_renderer_choice(failure.previous),
-                    );
+                    self.state
+                        .screens
+                        .options_state
+                        .sync_video_renderer(theme_renderer_choice(failure.previous));
                 }
                 if failure.restore_display {
                     let display = apply_renderer_switch_restore_display(
@@ -443,11 +442,10 @@ impl App {
             self.state.shell.display_width = mode.width;
             self.state.shell.display_height = mode.height;
             config::runtime_update::update_display_resolution(mode.width, mode.height);
-            options::sync_display_resolution(
-                &mut self.state.screens.options_state,
-                mode.width,
-                mode.height,
-            );
+            self.state
+                .screens
+                .options_state
+                .sync_display_resolution(mode.width, mode.height);
         }
         // Keep Default as a preference. An explicit request that fell back should
         // record the rate Windows actually accepted, as ITGmania does.
@@ -456,10 +454,10 @@ impl App {
         {
             self.state.shell.refresh_rate_millihertz = mode.refresh_rate_millihertz;
             config::runtime_update::update_refresh_rate(mode.refresh_rate_millihertz);
-            options::sync_refresh_rate(
-                &mut self.state.screens.options_state,
-                mode.refresh_rate_millihertz,
-            );
+            self.state
+                .screens
+                .options_state
+                .sync_refresh_rate(mode.refresh_rate_millihertz);
         }
     }
 
@@ -520,10 +518,10 @@ impl App {
     }
 
     pub(super) fn update_options_monitor_specs(&mut self, event_loop: &ActiveEventLoop) {
-        options::update_monitor_specs(
-            &mut self.state.screens.options_state,
-            theme_monitor_views(event_loop),
-        );
+        self.state
+            .screens
+            .options_state
+            .update_monitor_specs(theme_monitor_views(event_loop));
     }
 
     fn graphics_change_context(
@@ -545,30 +543,30 @@ impl App {
             match update {
                 RuntimeUpdate::RefreshRate(rate) => {
                     config::runtime_update::update_refresh_rate(rate);
-                    options::sync_refresh_rate(&mut self.state.screens.options_state, rate);
+                    self.state.screens.options_state.sync_refresh_rate(rate);
                 }
                 RuntimeUpdate::Vsync(vsync) => {
                     debug!("Graphics setting changed: vsync={vsync}");
                     config::runtime_update::update_vsync(vsync);
-                    options::sync_vsync(&mut self.state.screens.options_state, vsync);
+                    self.state.screens.options_state.sync_vsync(vsync);
                 }
                 RuntimeUpdate::MaxFps(max_fps) => {
                     debug!("Graphics setting changed: max_fps={max_fps}");
                     config::runtime_update::update_max_fps(max_fps);
-                    options::sync_max_fps(&mut self.state.screens.options_state, max_fps);
+                    self.state.screens.options_state.sync_max_fps(max_fps);
                 }
                 RuntimeUpdate::PresentModePolicy(policy) => {
                     debug!("Graphics setting changed: present_mode_policy={policy}");
                     config::runtime_update::update_present_mode_policy(policy);
-                    options::sync_present_mode_policy(
-                        &mut self.state.screens.options_state,
-                        theme_present_policy(policy),
-                    );
+                    self.state
+                        .screens
+                        .options_state
+                        .sync_present_mode_policy(theme_present_policy(policy));
                 }
                 RuntimeUpdate::HighDpi(enabled) => {
                     debug!("Graphics setting changed: high_dpi={enabled}");
                     config::runtime_update::update_high_dpi(enabled);
-                    options::sync_high_dpi(&mut self.state.screens.options_state, enabled);
+                    self.state.screens.options_state.sync_high_dpi(enabled);
                 }
                 RuntimeUpdate::AspectRatio(aspect_ratio) => {
                     debug!("Graphics setting changed: display_aspect_ratio={aspect_ratio}");
@@ -578,14 +576,17 @@ impl App {
                         &mut self.backend,
                         aspect_ratio,
                     );
-                    options::sync_display_aspect_ratio(
-                        &mut self.state.screens.options_state,
-                        aspect_ratio,
-                    );
+                    self.state
+                        .screens
+                        .options_state
+                        .sync_display_aspect_ratio(aspect_ratio);
                 }
                 RuntimeUpdate::Resolution(w, h) => {
                     config::runtime_update::update_display_resolution(w, h);
-                    options::sync_display_resolution(&mut self.state.screens.options_state, w, h);
+                    self.state
+                        .screens
+                        .options_state
+                        .sync_display_resolution(w, h);
                 }
             }
         }
@@ -598,8 +599,7 @@ impl App {
         if sync.persist_monitor {
             config::runtime_update::update_display_monitor(sync.monitor);
         }
-        options::sync_display_mode(
-            &mut self.state.screens.options_state,
+        self.state.screens.options_state.sync_display_mode(
             theme_display_mode(sync.mode),
             theme_fullscreen_choice(sync.fullscreen_type),
             sync.monitor,

@@ -1,9 +1,10 @@
 use crate::workshop;
 use deadsync_theme::app_requests::UpdaterRequest;
-use deadsync_theme_simply_love::views::{
-    SimplyLoveFfmpegPhase, SimplyLoveReleaseAssetView, SimplyLoveReleaseView,
-    SimplyLoveUpdateErrorKind, SimplyLoveUpdatePhase, SimplyLoveUpdaterCapabilities,
-    SimplyLoveUpdaterView,
+use deadsync_theme::system_options::{
+    FfmpegPhase as SimplyLoveFfmpegPhase, ReleaseAssetView as SimplyLoveReleaseAssetView,
+    ReleaseView as SimplyLoveReleaseView, UpdateErrorKind as SimplyLoveUpdateErrorKind,
+    UpdatePhase as SimplyLoveUpdatePhase, UpdaterCapabilities as SimplyLoveUpdaterCapabilities,
+    UpdaterView as SimplyLoveUpdaterView, WorkshopPhase as SimplyLoveWorkshopPhase,
 };
 use deadsync_updater::action::{self, ActionErrorKind, ActionPhase};
 use deadsync_updater::ffmpeg::{self, FfmpegPhase};
@@ -275,11 +276,9 @@ mod tests {
     }
 }
 
-fn workshop_phase(
-    phase: workshop::Phase,
-) -> deadsync_theme_simply_love::views::SimplyLoveWorkshopPhase {
+fn workshop_phase(phase: workshop::Phase) -> SimplyLoveWorkshopPhase {
     use crate::workshop::Phase;
-    use deadsync_theme_simply_love::views::SimplyLoveWorkshopPhase as View;
+    use SimplyLoveWorkshopPhase as View;
     match phase {
         Phase::Idle => View::Idle,
         Phase::Downloading { written, total } => View::Downloading { written, total },

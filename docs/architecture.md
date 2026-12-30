@@ -11,17 +11,47 @@ scoring, failure, input semantics, and chart behavior belong to the game.
 | Themes | `deadsync-theme`, `deadsync-theme-*` | Screen presentation, layout, fonts, colors, menus, evaluation, and HUD appearance. Consume game data and translate user actions into requests. |
 
 Production dependencies point downward. Themes can use game and engine crates.
-Game crates can use engine crates. The `deadsync` executable selects the
-installed theme in `src/theme_registry.rs` and passes its presentation to
-`deadsync-shell`. Neither crate is a dependency of engine, game, or theme crates.
+Game crates can use engine crates. `deadsync-shell` depends only on the shared
+`deadsync-theme` contract crate in production — never on any concrete
+`deadsync-theme-*` crate. The `deadsync` executable is the sole composition
+root: it selects the installed theme in `src/theme_registry.rs` and passes its
+`ThemeMount` to `deadsync-shell`. Neither `deadsync` nor `deadsync-shell` is a
+dependency of engine, game, or theme crates.
 
-The mount supplies title, stage, selection, System Options, Player Options,
-attract, and chat presentations and their supplemental assets. The shell
-passes game state, elapsed time, input intent, and ready media through
-contracts in `deadsync-theme`. Themes own the layout, animation, resource
-choices, and presentation state. OpenITG is a production dependency of
-the executable. Shell integration tests exercise the same
-registry as the executable.
+The mount supplies theme resources (including per-theme `bundled_music_paths()`
+for startup ReplayGain prewarm with no cross-theme chaining), per-theme palettes
+(`ThemePalette`), per-theme transitions and transition audio (`ThemeTransitions`
+and `ThemeTransitionAudio`, mounted natively on `StepMania395`, `OpenItg`, and
+`SimplyLove`), locale update hooks, optional theme-specific overlays (`Option<ThemeOverlaysMount>`,
+omitted by `StepMania395` and `OpenItg`), startup loading, title, utility,
+flow, stage, optional post-song fallbacks (`Option<PostSongMount>`, omitted
+when a theme provides a native `SessionEndPresentation` such as StepMania
+3.95's `StepManiaSessionEnd` or OpenITG's `OpenItgSessionEnd`), Practice, Options, Player Options, Select Course, Select Music,
+Evaluation, attract, and chat presentations. `OpenItgTheme` and
+`StepManiaTheme` each supply their own native startup loading screen
+(`OpenItgStartup`, `StepManiaStartup`). Shared Pump/Dance menu-action mapping
+lives in `deadsync-input::menu_action` rather than in theme service-screen
+mounts, shared course stepchart label formatting lives in
+`deadsync-theme::select_music::course_stepchart_label`, and canonical preview
+noteskin inspection (`PreviewSkinModels`,
+`preview_skin_models`, `preview_skin_textures`, `preview_arrows`,
+`preview_part_textures`, `player_options_preview_textures`) lives in
+`deadsync-assets::noteskin_preview` so the shell's chart-preview and
+Player Options preview loaders work directly without theme callbacks or type
+erasure. Host diagnostic and system
+overlays (FPS/timing stats, frame-stats histogram, build-version watermark,
+and system message toast), host language lookup (`Arc<LanguageBundle>`), and
+the theme-neutral pre-song selection flow and profile picker controllers
+(`STANDARD_SELECTION_FLOW`, `standard_profile_picker`) live in `deadsync-shell`
+directly so alternate themes (`OpenItgTheme`, `StepManiaTheme`, and future
+themes rendering via `SelectionPresentation`) run `SelectProfile`,
+`SelectStyle`, `SelectPlayMode`, and `ProfileLoad` without borrowing Simply
+Love's screen controllers. `src/main.rs` has no direct concrete theme imports;
+all concrete theme crates (`deadsync-theme-simply-love`,
+`deadsync-theme-openitg`, and `deadsync-theme-stepmania-395`) are composed
+solely in `src/theme_registry.rs` and are production dependencies of the
+`deadsync` executable alone. Shell integration tests exercise the same registry
+as the executable.
 
 The transition mount also supplies screen opacity and optional fixed entry/exit
 effects. Effects are prepared with the theme's resource manifest and played once
@@ -54,7 +84,8 @@ completion and reload still go through the game-owned lifecycle.
 Evaluation input emits a departure intent. The game selects the song or
 course return from the recorded origin. The mounted overview can supply
 its departure cue, readiness time, duration, and overlay through
-`StagePresentation`. The shell advances its existing transition clock.
+`StagePresentation` (which also supplies the fallback departure cue via
+`evaluation_departure_cue`). The shell advances its existing transition clock.
 The result view borrows that elapsed time for animation while the visit
 clock holds its original value.
 
@@ -145,13 +176,16 @@ Shell services accept runtime requests and publish events through
 and ranking in `deadsync-simfile`. Each theme owns any search overlay and
 passes the current chart type in its request.
 
-The shell still depends on the default theme for the Player Options editor,
-parts of Select Music, System Options, and Evaluation. The executable mounts
-gameplay presenters through the shell. `deadsync-assets` shares the asset-backed
-background drawing, profile-selected field feedback, and text prewarming.
-OpenITG and StepMania 3.95 each mount the shared gameplay presenter with their
-own HUD artwork, labels, and layouts. Practice uses the Simply Love gameplay
-adapter with the existing editor. All presenters use the same prepared stage.
+The shell no longer depends on any concrete theme crate in production. The
+executable mounts all screens, gameplay presenters, and shared base
+controllers (Options, Player Options, Select Course, Select Music, Practice,
+Evaluation, and utility/flow screens) into `deadsync-shell` through
+`src/theme_registry.rs`. `deadsync-assets` shares the asset-backed background
+drawing, profile-selected field feedback, and text prewarming. OpenITG and
+StepMania 3.95 each mount the shared gameplay presenter with their own HUD
+artwork, labels, and layouts, and share mounted base controllers where they do
+not supply a custom screen controller. All presenters use the same prepared
+stage.
 The standard gameplay HUD reads its lobby code through a shell-supplied
 accessor to the live session. OpenITG and StepMania 3.95 draw their own labels.
 The shell prepares the standard presenter's display settings. Both title
@@ -773,7 +807,10 @@ including newly added crates. It checks transitive workspace paths and uses
 package names, so renamed dependencies do not hide upward edges. Optional,
 target-specific, and build dependencies are included. Development dependencies
 are excluded because tests may exercise multiple layers together. Third-party
-dependency internals are not traversed.
+dependency internals are not traversed. It also enforces that `deadsync-shell`
+has no production dependency on any `deadsync-theme-*` crate and that every
+concrete `deadsync-theme-*` crate is registered solely by the `deadsync`
+executable.
 
 The game asset and simfile crates, and the gameplay, online, and song-Lua
 controller crates, additionally have a test-build guard: their direct development
@@ -1025,17 +1062,15 @@ tap range, and held-miss indicators use their own style. See
 [the OpenITG progress record](openitg-theme.md) for the
 reference, implemented behavior, and fidelity checks.
 
-Select Style and Select Play Mode use their existing input and confirmation
-controllers for both themes. The shell passes a borrowed `PlaySelectionView`
-to the OpenITG carousel. The theme owns the carousel animation, projection,
-and presentation assets. The controllers supply the available choices,
-selected index, and joined players.
-
-`deadsync-profile::picker` owns the per-side join and confirmation state,
-including duplicate local-profile validation and late join. The standalone
-picker and the Select Music overlay share that flow and the shell's profile
-requests. OpenITG borrows a visible profile window and status through
-`ProfilePickerScreenView` for both surfaces.
+Select Style, Select Play Mode, Profile Load, and Select Profile now have
+host-owned theme-neutral controllers (`STANDARD_SELECTION_FLOW` and
+`standard_profile_picker` in `deadsync-shell`) backed by
+`deadsync-profile::picker`, `deadsync-assets::language::LanguageBundle`, and
+`UiCue` audio feedback. `OpenItgTheme` and `StepManiaTheme` mount those host
+controllers directly and render through `SelectionPresentation`
+(`PlaySelectionView`, `ProfilePickerScreenView`, `push_profile_load`), with
+`init_color` optional (`None` for themes that do not expose Select Color).
+`SimplyLoveTheme` continues to mount its own Simply Love flow presentations.
 
 The evaluation visit receives completed stages before the shell chooses the
 overview renderer. The overview view borrows prepared artwork and exposes the
@@ -1076,9 +1111,14 @@ completed stage's song, chart, and grade. The shell captures the automatic
 screenshot criteria before giving the result to the theme, and the theme
 reports when it has finished showing animations and dialogs.
 
-Several screens and runtime requests still use concrete Simply Love types.
-The Evaluation mount still uses Simply Love's presentation context, runtime
-views, and auxiliary pane controller.
-Both title menus emit shared navigation effects and semantic UI cues directly.
-Several screen controllers and their service requests still come from Simply
-Love through `ActiveTheme`.
+The production crate divide between `deadsync-shell` and concrete themes is
+complete and compiler-enforced: `deadsync-shell` interacts with all installed
+themes through `deadsync-theme` contracts and opaque `ThemeMount` handles wired
+in `src/theme_registry.rs`. `OpenItgTheme` and `StepManiaTheme` run their
+startup/title, pre-song selection flow (`SelectProfile`, `SelectStyle`,
+`SelectPlayMode`, `ProfileLoad`), gameplay HUD, and (for StepMania 3.95)
+session-end screens without borrowing Simply Love controllers. Within
+`src/theme_registry.rs`, they still share Simply Love's base controllers for
+Options, Player Options, Select Music, Select Course, Practice, and Evaluation
+auxiliary panes until alternate themes provide standalone replacements or those
+controllers are generalized further.

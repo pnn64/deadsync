@@ -47,6 +47,8 @@ pub const SENSOR_TEST_TIMEOUT_SECONDS: f64 = 2.0;
 pub const SENSOR_TEST_REQUEST_INTERVAL_SECONDS: f64 = 1.0 / 30.0;
 pub const PANEL_TEST_REFRESH_SECONDS: f64 = 1.0;
 pub const ENUMERATION_INTERVAL_SECONDS: f64 = 1.0;
+/// How long to wait before trying again to open a device that failed to open.
+pub const OPEN_RETRY_SECONDS: f64 = 2.0;
 pub const LIGHTS_FRAME_INTERVAL: f64 = 1.0 / 30.0;
 pub const LIGHTS_LEGACY_COMMAND_DELAY: f64 = 1.0 / 60.0;
 pub const ANIMATION_PAUSE_DURATION: f64 = 0.1;

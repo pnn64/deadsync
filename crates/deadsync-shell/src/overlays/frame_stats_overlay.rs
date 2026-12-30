@@ -1,5 +1,4 @@
-use crate::act;
-use crate::views::{HISTOGRAM_BINS, frame_histogram as histogram};
+use super::{HISTOGRAM_BINS, act, frame_histogram as histogram};
 use deadlib_present::actors::{Actor, TextContent};
 use deadlib_present::cache::{TextCache, text_cache_with_capacity};
 use deadsync_theme::views::{FrameStatsSample, FrameStatsSummary, OverlayAnchor, OverlayStyle};

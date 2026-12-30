@@ -505,7 +505,7 @@ fn compose_error<S>(
     compose_error_bar(
         draws,
         ErrorBarComposeRequest {
-            style: request.hud_style.error_bar,
+            style: &request.hud_style.error_bar,
             modes: request.options.error_bar_modes,
             state: ErrorBarState {
                 mono_ticks: frame.mono_ticks,
@@ -653,14 +653,17 @@ fn compose_judgment<S>(
             current_beat: prepared.current_beat,
             arrow_effect_time: prepared.arrow_effect_time_s,
             mini: prepared.mini,
-            visual: request.visual.visual,
+            visual: &request.visual.visual,
             noteskin_column_xs,
-            prepared_geometry: prepared.notes.as_ref().map(|notes| HoldIndicatorGeometry {
-                col_offsets: &notes.unzoomed_col_offsets[..prepared.frame_plan.num_cols],
-                invert: &notes.invert_distances[..prepared.frame_plan.num_cols],
-                tornado: &notes.tornado_bounds[..prepared.frame_plan.num_cols],
-                beat_factor: notes.beat_factor,
-                field_zoom: prepared.field_zoom,
+            prepared_geometry: prepared.notes.as_ref().map(|notes| {
+                let columns = notes.columns();
+                HoldIndicatorGeometry {
+                    col_offsets: &columns.unzoomed_col_offsets[..prepared.frame_plan.num_cols],
+                    invert: &columns.invert_distances[..prepared.frame_plan.num_cols],
+                    tornado: &columns.tornado_bounds[..prepared.frame_plan.num_cols],
+                    beat_factor: notes.beat_factor,
+                    field_zoom: prepared.field_zoom,
+                }
             }),
             num_cols: prepared.frame_plan.num_cols,
             spacing_multiplier: request.visual.spacing_multiplier,

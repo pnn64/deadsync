@@ -93,6 +93,12 @@ where
         }
         self.control.input_state.input_age_seconds.fill(0.0);
         for action in deadsync_input::ALL_VIRTUAL_ACTIONS {
+            // Missing bindings have zero age and cannot increase the maximum
+            // for any lane, including the mirrored Routine inputs.
+            let age = ages[action.ix()];
+            if age == 0.0 {
+                continue;
+            }
             let Some(lane) = lane_from_action(action).and_then(|lane| {
                 remap_live_input_lane(
                     self.setup.session.play_style,
@@ -106,7 +112,6 @@ where
             if col >= self.setup.num_cols.min(MAX_COLS) {
                 continue;
             }
-            let age = ages[action.ix()];
             self.control.input_state.input_age_seconds[col] =
                 self.control.input_state.input_age_seconds[col].max(age);
             let width = self.setup.cols_per_player;

@@ -15,8 +15,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use deadlib_present::actors::Actor;
-use deadsync_assets::noteskin::{Noteskin, SpriteSlot, SpriteSource};
-use deadsync_notefield::ModelMeshCache;
+use deadsync_assets::noteskin::Noteskin;
+#[cfg(test)]
+use deadsync_assets::noteskin::SpriteSlot;
 use deadsync_online::smo_songs::{PreviewChart, PreviewPhase};
 
 use super::preview::{self, ARROW_PX, MAX_LANES, PX_PER_SECOND, Preview};
@@ -62,37 +63,13 @@ const Z_MENU_TEXT: i16 = 90;
 
 // --- the skin, made ready off the game thread ----------------------------------
 
-/// A noteskin's model geometry for the window, built where the skin is loaded
-/// rather than on the game thread: only the model slots the window draws,
-/// registered and then sealed, the way gameplay's notefield cache is. Opaque:
-/// the shell only carries it from its worker to [`super::set_preview_skin`].
-pub struct PreviewSkinModels(ModelMeshCache);
-
-impl PreviewSkinModels {
-    pub(super) fn into_cache(self) -> ModelMeshCache {
-        self.0
-    }
-}
+pub use deadsync_assets::noteskin_preview::PreviewSkinModels;
 
 /// Build a skin's [`PreviewSkinModels`]. For the skin loader's worker: a
 /// model skin's geometry is real work, and nothing here touches the GPU.
 #[must_use]
 pub fn preview_skin_models(skin: &Noteskin) -> PreviewSkinModels {
-    let mut slots: Vec<&SpriteSlot> = Vec::new();
-    noteskin_draw::for_each_field_slot(skin, SKIN_COLS, |slot| {
-        if slot.model.is_some() && !slots.iter().any(|known| std::ptr::eq(*known, slot)) {
-            slots.push(slot);
-        }
-    });
-    // Each SpriteSlot (including a clone) owns a unique stable ID.
-    // Borrowed identity therefore deduplicates exactly the cache's keys.
-    let mut cache = ModelMeshCache::with_capacity(slots.len());
-    for slot in slots {
-        let _ = cache.prewarm_slot(slot);
-    }
-    cache.seal();
-    cache.reset_stats();
-    PreviewSkinModels(cache)
+    deadsync_assets::noteskin_preview::preview_skin_models(skin, SKIN_COLS)
 }
 
 /// Every texture the window draws a skin with, once each, and whether a model
@@ -102,22 +79,7 @@ pub fn preview_skin_models(skin: &Noteskin) -> PreviewSkinModels {
 /// the window never shows.
 #[must_use]
 pub fn preview_skin_textures(skin: &Noteskin) -> Vec<(Arc<str>, bool)> {
-    let mut textures: Vec<(Arc<str>, bool)> = Vec::new();
-    noteskin_draw::for_each_field_slot(skin, SKIN_COLS, |slot: &SpriteSlot| {
-        for texture_slot in std::iter::once(slot).chain(slot.model_additive.as_deref()) {
-            let primary = match texture_slot.source.as_ref() {
-                SpriteSource::Atlas { texture_key, .. }
-                | SpriteSource::Animated { texture_key, .. } => texture_key,
-            };
-            for key in std::iter::once(primary).chain(texture_slot.model_texture_keys.iter()) {
-                match textures.iter_mut().find(|(known, _)| *known == *key) {
-                    Some((_, model)) => *model |= slot.model.is_some(),
-                    None => textures.push((Arc::clone(key), slot.model.is_some())),
-                }
-            }
-        }
-    });
-    textures
+    deadsync_assets::noteskin_preview::preview_skin_textures(skin, SKIN_COLS)
 }
 
 // --- the window ----------------------------------------------------------------

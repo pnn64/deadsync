@@ -1,14 +1,13 @@
+use crate::mounted_service_screens::MappingsHostRuntime;
 use deadsync_config as config;
 use deadsync_input::{any_player_has_dedicated_menu_buttons_for_mode, get_keymap};
 use deadsync_theme::app_requests::MappingsConfigRequest;
-use deadsync_theme_simply_love::views::MappingsRuntimeView;
 
-pub(crate) fn runtime_view() -> MappingsRuntimeView {
+pub(crate) fn runtime_view() -> MappingsHostRuntime {
     let cfg = config::runtime::get();
-    MappingsRuntimeView {
+    MappingsHostRuntime {
         keymap: get_keymap(),
         game: cfg.game_flag,
-        machine_font: cfg.machine_font,
         input_debounce_seconds: cfg.input_debounce_seconds,
         dedicated_three_key_nav: cfg.three_key_navigation && cfg.only_dedicated_menu_buttons,
     }

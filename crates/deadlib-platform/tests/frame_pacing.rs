@@ -205,6 +205,44 @@ fn uncapped_loop_waits_for_pending_redraw_or_polls_for_a_new_one() {
 }
 
 #[test]
+fn leaving_background_recovers_the_foreground_cadence_without_a_focus_event() {
+    let start = Instant::now();
+    for elapsed in [3, 10, 34] {
+        let mut state = FrameLoopState::new(100, true, start);
+        let menu = state.interval_state(false, true);
+        let play = state.interval_state(false, false);
+        state.plan_wait(start, menu);
+        state.note_redraw_requested(start, "menu");
+        let now = start + Duration::from_millis(elapsed);
+        let plan = state.plan_wait(now, play);
+        assert_eq!(plan.redraw_reason.is_some(), elapsed >= 10);
+        let next_ms = (elapsed / 10 + 1) * 10;
+        assert_eq!(
+            plan.control,
+            FrameWaitControl::WaitUntil(start + Duration::from_millis(next_ms - 1))
+        );
+        assert_eq!(state.take_redraw_request_timing(now).1, "menu");
+        assert_eq!(state.plan_wait(now, play).redraw_reason, None);
+    }
+}
+
+#[test]
+fn short_focus_changes_do_not_move_a_pending_foreground_deadline() {
+    let start = Instant::now();
+    let mut state = FrameLoopState::new(100, true, start);
+    let menu = state.interval_state(false, true);
+    let play = state.interval_state(false, false);
+    state.plan_wait(start, play);
+    state.plan_wait(start + Duration::from_millis(2), menu);
+    let plan = state.plan_wait(start + Duration::from_millis(4), play);
+    assert_eq!(plan.redraw_reason, None);
+    assert_eq!(
+        plan.control,
+        FrameWaitControl::WaitUntil(start + Duration::from_millis(9))
+    );
+}
+
+#[test]
 fn missed_frames_keep_cadence_and_the_first_pending_request() {
     let start = Instant::now();
     let mut state = FrameLoopState::new(50, true, start);

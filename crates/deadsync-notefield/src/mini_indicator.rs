@@ -1,3 +1,5 @@
+use crate::hud::fast_floor_to_i32;
+use deadlib_math::Fma;
 use deadsync_gameplay::partition_point_from_hint;
 use deadsync_rules::judgment::JudgeGrade;
 use deadsync_rules::stream::StreamSegment;
@@ -469,12 +471,12 @@ pub(crate) fn zmod_measure_counter_text(
         if !is_lookahead {
             let first = segs[0];
             if !first.is_break() {
-                let value = 1.0f32.mul_add(multiplier, -beat_div4).floor() as i32;
+                let value = fast_floor_to_i32(1.0f32.fma(multiplier, -beat_div4));
                 return Some(ZmodMeasureCounterText::Break(value));
             }
             let len = (first.end() - first.start()) as i32;
-            let value_unscaled = (-beat_div4).floor() as i32 + 1 + len;
-            let value = ((value_unscaled as f32) * multiplier).floor() as i32;
+            let value_unscaled = fast_floor_to_i32(-beat_div4) + 1 + len;
+            let value = fast_floor_to_i32((value_unscaled as f32) * multiplier);
             return Some(ZmodMeasureCounterText::Break(value));
         }
         if !segs[0].is_break() {
@@ -489,8 +491,8 @@ pub(crate) fn zmod_measure_counter_text(
 
     let segment_start = seg.start() as f32;
     let segment_end = seg.end() as f32;
-    let seg_len = ((segment_end - segment_start) * multiplier).floor() as i32;
-    let curr_count = (((beat_div4 - segment_start) * multiplier).floor() as i32) + 1;
+    let seg_len = fast_floor_to_i32((segment_end - segment_start) * multiplier);
+    let curr_count = fast_floor_to_i32((beat_div4 - segment_start) * multiplier) + 1;
 
     if seg.is_break() {
         if lookahead == 0 {
@@ -525,14 +527,14 @@ pub(crate) fn zmod_broken_run_counter_text(
         let first = segs[0];
         if first.is_break() {
             let first_len = (first.end() - first.start()) as i32;
-            let value = (-curr_measure).floor() as i32 + 1 + first_len;
+            let value = fast_floor_to_i32(-curr_measure) + 1 + first_len;
             return Some(ZmodMeasureCounterText::Break(value));
         }
-        let value = (-curr_measure).floor() as i32 + 1;
+        let value = fast_floor_to_i32(-curr_measure) + 1;
         return Some(ZmodMeasureCounterText::Break(value));
     }
 
-    let curr_count = (curr_measure - seg.start() as f32).floor() as i32 + 1;
+    let curr_count = fast_floor_to_i32(curr_measure - seg.start() as f32) + 1;
     let len = end - seg.start() as i32;
     if curr_count != 0 {
         Some(ZmodMeasureCounterText::Ratio {
@@ -785,9 +787,9 @@ pub(crate) fn zmod_combo_glow_color(color1: [f32; 4], color2: [f32; 4], elapsed:
     let through = (elapsed / effect_period).fract();
     let t = f32::midpoint((through * std::f32::consts::TAU).sin(), 1.0);
     [
-        (color2[0] - color1[0]).mul_add(t, color1[0]),
-        (color2[1] - color1[1]).mul_add(t, color1[1]),
-        (color2[2] - color1[2]).mul_add(t, color1[2]),
+        (color2[0] - color1[0]).fma(t, color1[0]),
+        (color2[1] - color1[1]).fma(t, color1[1]),
+        (color2[2] - color1[2]).fma(t, color1[2]),
         1.0,
     ]
 }
@@ -851,9 +853,9 @@ pub(crate) fn zmod_indicator_detailed_color(score_percent: f64) -> [f32; 4] {
 pub(crate) fn zmod_combo_rainbow_color(elapsed: f32, scroll: bool, combo: u32) -> [f32; 4] {
     let speed = if scroll { 0.45 } else { 0.35 };
     let offset = if scroll { combo as f32 * 0.013 } else { 0.0 };
-    let hue = elapsed.mul_add(speed, offset).fract();
+    let hue = elapsed.fma(speed, offset).fract();
     let h6 = hue * 6.0;
-    let i = h6.floor() as i32;
+    let i = crate::hud::fast_floor_to_i32(h6);
     let f = h6 - i as f32;
     let q = 1.0 - f;
     // A finite fractional hue puts i in -6..=5; a NaN casts to zero.

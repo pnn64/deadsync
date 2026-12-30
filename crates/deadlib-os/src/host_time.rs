@@ -44,7 +44,14 @@ pub use platform::CLOCK_ID;
 
 #[cfg(windows)]
 mod platform {
-    use std::sync::LazyLock;
+    use std::sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    const NANOS_PER_SECOND: u64 = 1_000_000_000;
+    const QPC_SCALE_UNINIT: u64 = 0;
+    const QPC_SCALE_GENERAL: u64 = u64::MAX;
 
     #[cfg_attr(
         target_arch = "x86",
@@ -71,14 +78,51 @@ mod platform {
         u64::try_from(hz).ok().filter(|hz| ok && *hz > 0)
     });
 
+    /// Cached exact integer multiplier (`1_000_000_000 / hz`) when QPC
+    /// frequency evenly divides one billion (e.g. Windows' standard 10 MHz
+    /// frequency gives `100`), `QPC_SCALE_GENERAL` otherwise, or
+    /// `QPC_SCALE_UNINIT` before first query.
+    static QPC_EXACT_MUL: AtomicU64 = AtomicU64::new(QPC_SCALE_UNINIT);
+
+    #[inline(always)]
+    pub(super) const fn exact_mul_for_hz(hz: u64) -> Option<u64> {
+        if hz != 0 && NANOS_PER_SECOND % hz == 0 {
+            Some(NANOS_PER_SECOND / hz)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn qpc_ticks_to_nanos_for_hz(ticks: u64, hz: u64) -> Option<u64> {
+        if let Some(mul) = exact_mul_for_hz(hz) {
+            return ticks.checked_mul(mul);
+        }
+        ((u128::from(ticks) * u128::from(NANOS_PER_SECOND)) / u128::from(hz))
+            .try_into()
+            .ok()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn qpc_ticks_to_nanos_slow(ticks: u64, scale: u64) -> Option<u64> {
+        let hz = (*FREQUENCY_HZ)?;
+        if scale == QPC_SCALE_UNINIT {
+            let next = exact_mul_for_hz(hz).unwrap_or(QPC_SCALE_GENERAL);
+            QPC_EXACT_MUL.store(next, Ordering::Relaxed);
+        }
+        qpc_ticks_to_nanos_for_hz(ticks, hz)
+    }
+
     /// Nanoseconds for a QPC tick count, or `None` when QPC is unavailable.
     #[inline(always)]
     #[must_use]
     pub fn qpc_ticks_to_nanos(ticks: u64) -> Option<u64> {
-        let hz = (*FREQUENCY_HZ)?;
-        ((u128::from(ticks) * 1_000_000_000) / u128::from(hz))
-            .try_into()
-            .ok()
+        let scale = QPC_EXACT_MUL.load(Ordering::Relaxed);
+        if scale.wrapping_sub(1) < NANOS_PER_SECOND {
+            return ticks.checked_mul(scale);
+        }
+        qpc_ticks_to_nanos_slow(ticks, scale)
     }
 
     /// The current QPC time in nanoseconds.
@@ -345,9 +389,50 @@ mod tests {
     #[test]
     fn qpc_conversion_matches_wide_arithmetic() {
         let hz = (*super::platform::FREQUENCY_HZ).expect("QPC frequency");
-        for ticks in [0, 1, hz - 1, hz, hz + 1, u64::MAX / 1_000_000_000] {
+        for ticks in [
+            0,
+            1,
+            hz - 1,
+            hz,
+            hz + 1,
+            u64::MAX / 1_000_000_000,
+            u64::MAX / 100,
+            u64::MAX / 100 + 1,
+            u64::MAX,
+        ] {
             let expected = u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(hz)).ok();
             assert_eq!(super::qpc_ticks_to_nanos(ticks), expected);
+        }
+        for test_hz in [
+            1,
+            1_000_000,
+            3_579_545,
+            10_000_000,
+            14_318_180,
+            25_000_000,
+            1_000_000_000,
+            2_400_000_000,
+            u64::MAX,
+        ] {
+            for ticks in [
+                0,
+                1,
+                test_hz.saturating_sub(1),
+                test_hz,
+                test_hz.saturating_add(1),
+                u64::MAX / 1_000_000_000,
+                u64::MAX / 100,
+                u64::MAX / 100 + 1,
+                u64::MAX,
+            ] {
+                let expected =
+                    u64::try_from(u128::from(ticks) * 1_000_000_000 / u128::from(test_hz)).ok();
+                assert_eq!(
+                    super::platform::qpc_ticks_to_nanos_for_hz(ticks, test_hz),
+                    expected,
+                    "hz={test_hz} ticks={ticks}"
+                );
+            }
         }
         assert!(super::current_qpc_nanos().is_some());
     }

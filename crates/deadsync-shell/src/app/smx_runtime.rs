@@ -12,7 +12,6 @@ use crate::smx_config::{
 use deadsync_config as config;
 use deadsync_profile::{compat as profile, pad_config as pad_profile_data, pad_config_sync};
 use deadsync_theme::Screen as CurrentScreen;
-use deadsync_theme_simply_love::screens::{self, options};
 
 pub(super) const PAD_CONFIG_FSR: u8 = 1 << 0;
 pub(super) const OPTIONS_LIGHTS: u8 = 1 << 1;
@@ -49,12 +48,13 @@ impl App {
     /// Deliver the last queued edit even if the user closes the overlay or
     /// application before the next configuration-screen refresh.
     pub(super) fn apply_pending_pad_config_commands(&mut self) {
-        use screens::pad_config;
-        let commands = pad_config::take_commands(&mut self.state.screens.pad_config_state);
+        let commands = self.state.screens.pad_config_state.take_commands();
         apply_pad_commands(&mut self.fsr_monitor, &mut self.pad_config_sync, commands);
-        let commands = pad_config::take_commands(
-            &mut self.state.screens.select_music_state.pad_config_overlay,
-        );
+        let commands = self
+            .state
+            .screens
+            .select_music_state
+            .take_pad_config_commands();
         apply_pad_commands(&mut self.fsr_monitor, &mut self.pad_config_sync, commands);
     }
 
@@ -62,22 +62,21 @@ impl App {
     /// apply queued threshold edits, and refresh the pad snapshot.
     #[inline(always)]
     pub(super) fn sync_pad_config_fsr(&mut self, policy: SmxFramePolicy) {
-        use screens::pad_config;
         self.fsr_monitor.set_enabled(policy.use_fsrs);
         let editor_enabled = policy.use_fsrs || deadsync_reflex::connected();
         let screen = self.state.screens.current_screen;
-        pad_config::set_fsr_enabled(&mut self.state.screens.pad_config_state, editor_enabled);
-        pad_config::set_fsr_enabled(
-            &mut self.state.screens.select_music_state.pad_config_overlay,
-            editor_enabled,
-        );
+        self.state
+            .screens
+            .pad_config_state
+            .set_fsr_enabled(editor_enabled);
+        self.state
+            .screens
+            .select_music_state
+            .set_pad_config_fsr_enabled(editor_enabled);
         let Some(plan) = pad_config_fsr_plan(
             screen,
             editor_enabled,
-            self.state
-                .screens
-                .select_music_state
-                .pad_config_overlay_visible,
+            self.state.screens.select_music_state.pad_config_visible(),
             self.fsr_pads_active,
             policy.manages_pad_config,
         ) else {
@@ -99,35 +98,42 @@ impl App {
             return;
         };
 
-        // `target` is the screen state we're driving: the standalone Configure
-        // Pads screen, or the Song Select overlay. A macro (not a method) so each
-        // use re-borrows inline — the borrow has to release between phases so the
-        // disjoint `self.pad_config_sync` access in between is allowed.
-        macro_rules! target {
-            () => {
-                if target_kind == PadConfigFsrTarget::Screen {
-                    &mut self.state.screens.pad_config_state
-                } else {
-                    &mut self.state.screens.select_music_state.pad_config_overlay
-                }
-            };
-        }
-
         {
-            let mut pads = pad_config::take_pads(target!());
+            let mut pads = if target_kind == PadConfigFsrTarget::Screen {
+                self.state.screens.pad_config_state.take_pads()
+            } else {
+                self.state.screens.select_music_state.take_pad_config_pads()
+            };
             self.fsr_monitor.poll_pads_into(&mut pads);
             self.apply_pending_pad_config_commands();
-            let target = target!();
-            pad_config::set_pads(target, pads);
-            pad_config::set_managed_active(target, plan.managed_active);
+            let selected_device = if target_kind == PadConfigFsrTarget::Screen {
+                let target = &mut self.state.screens.pad_config_state;
+                target.set_pads(pads);
+                target.set_managed_active(plan.managed_active);
+                target.selected_device()
+            } else {
+                let target = &mut self.state.screens.select_music_state;
+                target.set_pad_config_pads(pads);
+                target.set_pad_config_managed_active(plan.managed_active);
+                target.pad_config_selected_device()
+            };
 
             // Saving / profile management is only offered in-session, for a
             // cursor pad that is an SMX pad (the machine-global store needs no
             // joined profile). Capture the cursor device (Copy) so the later
             // `smx_applied` read doesn't alias the `target` borrow.
-            let cursor_dev =
-                pad_config_profile_cursor(target_kind, pad_config::selected_device(target));
-            pad_config::set_save_available(target, cursor_dev.is_some());
+            let cursor_dev = pad_config_profile_cursor(target_kind, selected_device);
+            if target_kind == PadConfigFsrTarget::Screen {
+                self.state
+                    .screens
+                    .pad_config_state
+                    .set_save_available(cursor_dev.is_some());
+            } else {
+                self.state
+                    .screens
+                    .select_music_state
+                    .set_pad_config_save_available(cursor_dev.is_some());
+            }
             // Mark the config currently applied to the cursor pad's slot, read
             // straight from the authoritative controller (no screen-state alias).
             let active_name = cursor_dev.and_then(|dev| {
@@ -180,9 +186,14 @@ impl App {
                 ),
                 None => Vec::new(),
             };
-            // Re-borrow target (released for the controller access above).
-            let target = target!();
-            pad_config::set_profiles(target, profiles);
+            if target_kind == PadConfigFsrTarget::Screen {
+                self.state.screens.pad_config_state.set_profiles(profiles);
+            } else {
+                self.state
+                    .screens
+                    .select_music_state
+                    .set_pad_config_profiles(profiles);
+            }
         }
     }
 
@@ -277,7 +288,7 @@ impl App {
         let active = smx_options_light_preview_active(
             screen,
             policy.input,
-            options::is_smx_config_view(&self.state.screens.options_state),
+            self.state.screens.options_state.is_smx_config_view(),
         );
 
         let colors = if active {
@@ -296,7 +307,7 @@ impl App {
         // Put the strips back on the theme colour (no-op when underglow is off;
         // auto-lighting above restores the firmware default there).
         if restore_underglow {
-            crate::smx_config::apply_smx_underglow();
+            crate::smx_config::apply_smx_underglow(self.theme_palette.underglow_rgba);
         }
     }
 
@@ -343,7 +354,11 @@ impl App {
 
         // Drain UI requests (manual recall/apply/save → Override; default edit /
         // overwrite / delete / style switch → Invalidate) into the controller.
-        let intents = std::mem::take(&mut self.state.screens.select_music_state.pad_config_intents);
+        let intents = self
+            .state
+            .screens
+            .select_music_state
+            .take_pad_config_intents();
         for intent in intents {
             self.pad_config_sync.apply_intent(intent);
         }
@@ -414,8 +429,11 @@ impl App {
         // but only cloned when they actually differ — the equality check is a couple of
         // small string compares, whereas the clone heap-allocates the config name(s)
         // every frame an SMX pad is connected. Steady state: compare, no allocation.
-        if self.state.screens.select_music_state.smx_applied != self.pad_config_sync.applied {
-            self.state.screens.select_music_state.smx_applied = self.pad_config_sync.snapshot();
+        if self.state.screens.select_music_state.smx_applied() != &self.pad_config_sync.applied {
+            self.state
+                .screens
+                .select_music_state
+                .set_smx_applied(self.pad_config_sync.snapshot());
         }
     }
 

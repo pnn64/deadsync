@@ -10,6 +10,7 @@ use crate::player_options::PlayerOptionsState;
 use deadlib_render::Backend;
 use deadlib_render_core::SamplerDesc;
 use deadsync_assets::noteskin::{self, Noteskin, Style};
+use deadsync_assets::noteskin_preview;
 use deadsync_noteskin::pack::InstalledPack;
 use deadsync_theme::player_options::{
     NoteskinPreviewPriority, NoteskinPreviewRequest,
@@ -41,14 +42,14 @@ impl Runtime {
             return;
         }
         self.parts = parts;
-        self.textures = PlayerOptionsState::noteskin_preview_textures(&self.skin, parts);
+        self.textures = noteskin_preview::player_options_preview_textures(&self.skin, parts);
         self.components.clear();
         for part in 0..11 {
             let bit = 1 << part;
             if parts & bit != 0 {
                 self.components.push((
                     bit,
-                    PlayerOptionsState::noteskin_preview_textures(&self.skin, bit)
+                    noteskin_preview::player_options_preview_textures(&self.skin, bit)
                         .into_iter()
                         .map(|(key, _)| key)
                         .collect(),
@@ -145,7 +146,12 @@ impl Service {
         }
     }
 
-    fn update_cache(&mut self, cols: usize, assets: &mut RenderAssets, backend: &mut Backend) {
+    fn update_cache(
+        &mut self,
+        cols: usize,
+        assets: &mut RenderAssets,
+        backend: &mut Backend,
+    ) {
         let catalog = noteskin::pack_catalog();
         let changed = self.cols != cols
             || self
@@ -214,7 +220,10 @@ impl Service {
         }
     }
 
-    fn next_work(&mut self, assets: &RenderAssets) -> Option<Work> {
+    fn next_work(
+        &mut self,
+        assets: &RenderAssets,
+    ) -> Option<Work> {
         for request in &self.requests {
             let runtime = self.runtimes.get_mut(&request.name);
             let loaded = runtime.as_ref().map_or(0, |runtime| runtime.loaded_parts);
@@ -297,7 +306,11 @@ impl Service {
         }
     }
 
-    fn poll(&mut self, assets: &mut RenderAssets, backend: &mut Backend) {
+    fn poll(
+        &mut self,
+        assets: &mut RenderAssets,
+        backend: &mut Backend,
+    ) {
         // Poll every slot so a slow background choice cannot hold up a ready
         // focused choice. Consume at most one result/upload per frame.
         let Some((index, result)) = self

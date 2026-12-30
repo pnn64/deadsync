@@ -1,12 +1,12 @@
+use crate::mounted_theme::{
+    MusicWheelScoreRuntime, SelectMusicInitHostRuntime, SelectMusicSessionRuntime,
+};
 use deadsync_config as config;
 use deadsync_online::score_compat as scores;
 use deadsync_profile::{PlayerSide, compat as profile};
-use deadsync_profile_gameplay::stage_scores::scorebox_pane_filter;
-use deadsync_theme_simply_love::views::{
-    SelectMusicHistorySideView, SelectMusicHistoryView, SelectMusicInitView,
-    SelectMusicInteractionPolicyView, SelectMusicLastPlayedView, SelectMusicMediaPolicyView,
-    SelectMusicPlaylistView, SelectMusicPolicyView, SelectMusicPresentationPolicyView,
-    SelectMusicProfileView, SelectMusicSessionView, SelectMusicWheelPolicyView,
+use deadsync_theme::select_music::{
+    SelectMusicHistorySideView, SelectMusicHistoryView, SelectMusicLastPlayedView,
+    SelectMusicPlaylistView, SelectMusicProfileView,
 };
 use deadlib_log::warn;
 use std::collections::HashSet;
@@ -29,9 +29,8 @@ pub(crate) struct WheelScoreInput {
 /// Personal caches already prefer passes and exclude every online failed score.
 pub(crate) fn resolve_wheel_score(
     input: WheelScoreInput,
-) -> Option<deadsync_theme_simply_love::views::MusicWheelScoreView> {
+) -> Option<MusicWheelScoreRuntime> {
     use config::theme::{SelectMusicWheelScoreMode as Mode, SelectMusicWheelScoreType as Metric};
-    use deadsync_theme_simply_love::views::MusicWheelScoreView;
     if input.mode == Mode::None || (input.mode == Mode::Events && !input.is_srpg && !input.is_itl) {
         return None;
     }
@@ -58,7 +57,7 @@ pub(crate) fn resolve_wheel_score(
         None
     };
     if let Some((hundredths, itl_points)) = event_score {
-        return Some(MusicWheelScoreView {
+        return Some(MusicWheelScoreRuntime {
             hundredths: hundredths.min(10000),
             score_type,
             failed: false,
@@ -73,7 +72,7 @@ pub(crate) fn resolve_wheel_score(
     if personal.is_fail && !input.show_fails {
         return None;
     }
-    Some(MusicWheelScoreView {
+    Some(MusicWheelScoreRuntime {
         hundredths: (personal.percent.clamp(0.0, 100.0) * 100.0).round() as u32,
         score_type,
         failed: personal.is_fail,
@@ -213,20 +212,19 @@ fn profile_playlists() -> Vec<SelectMusicPlaylistView> {
     playlists
 }
 
-pub(crate) fn init_view(dirs: &deadsync_config::dirs::AppDirs) -> SelectMusicInitView {
+pub(crate) fn init_view(dirs: &deadsync_config::dirs::AppDirs) -> SelectMusicInitHostRuntime {
     let songs_root = dirs.songs_dir();
     let mut playlists = machine_playlists(dirs);
     playlists.extend(profile_playlists());
-    let cfg = config::runtime::get();
     let session = session_view();
-    SelectMusicInitView {
+    SelectMusicInitHostRuntime {
         song_scan_roots: crate::song_loading::collect_song_scan_roots(&songs_root),
         song_packs: deadsync_simfile::runtime_cache::get_song_cache().clone(),
         songs_root,
         courses_root: dirs.courses_dir(),
         playlists,
         history: SelectMusicHistoryView::default(),
-        policy: policy_view(&cfg),
+        show_random_entries: false,
         profiles: profile_view(),
         profile_picker: crate::local_profiles::picker_view(),
         last_played: last_played_view(session),
@@ -236,9 +234,9 @@ pub(crate) fn init_view(dirs: &deadsync_config::dirs::AppDirs) -> SelectMusicIni
     }
 }
 
-pub(crate) fn session_view() -> SelectMusicSessionView {
+pub(crate) fn session_view() -> SelectMusicSessionRuntime {
     let session = profile::get_session_snapshot();
-    SelectMusicSessionView {
+    SelectMusicSessionRuntime {
         play_style: session.play_style,
         player_side: session.player_side,
         joined: std::array::from_fn(|idx| {
@@ -268,89 +266,13 @@ pub(crate) fn profile_view() -> SelectMusicProfileView {
     }
 }
 
-fn last_played_view(session: SelectMusicSessionView) -> SelectMusicLastPlayedView {
+fn last_played_view(session: SelectMusicSessionRuntime) -> SelectMusicLastPlayedView {
     let profile = profile::get();
     let last_played = profile.last_played(session.play_style);
     SelectMusicLastPlayedView {
         song_music_path: last_played.song_music_path.clone(),
         chart_hash: last_played.chart_hash.clone(),
         difficulty_index: last_played.difficulty_index,
-    }
-}
-
-pub(crate) fn policy_view(config: &config::app_config::Config) -> SelectMusicPolicyView {
-    SelectMusicPolicyView {
-        machine_font: config.machine_font,
-        dedicated_menu_only: config.only_dedicated_menu_buttons,
-        three_key_navigation: config.three_key_navigation,
-        fsr_profiles: config.use_fsrs,
-        replays: config.machine_enable_replays,
-        profile_switch: config.allow_switch_profile_in_menu,
-        keyboard_features: config.keyboard_features,
-        allow_song_deletion: config.allow_song_deletion,
-        media: SelectMusicMediaPolicyView {
-            show_banners: config.show_select_music_banners,
-            show_cdtitles: config.show_select_music_cdtitles,
-            show_folder_stats: config.show_select_music_folder_stats,
-            show_previews: config.show_select_music_previews,
-            preview_loop: config.select_music_preview_loop,
-            preview_starts_immediately: config.select_music_preview_starts_immediately,
-            show_preview_marker: config.show_select_music_preview_marker,
-            replay_gain: config.enable_replaygain,
-            song_select_bg_mode: config.select_music_song_select_bg_mode,
-        },
-        wheel: SelectMusicWheelPolicyView {
-            show_grades: config.show_music_wheel_grades,
-            show_lamps: config.show_music_wheel_lamps,
-            itl_rank_mode: config.select_music_itl_rank_mode,
-            score_mode: config.select_music_wheel_score_mode,
-            score_type: config.select_music_wheel_score_type,
-            show_failed_scores: config.select_music_wheel_show_fails,
-            show_itl_points: config.select_music_wheel_itl_points,
-        },
-        interaction: SelectMusicInteractionPolicyView {
-            wheel_switch_speed: config.music_wheel_switch_speed,
-            wheel_style: config.select_music_wheel_style,
-            show_random_entries: false,
-            hide_inactive_series: config.hide_inactive_series,
-            initial_sort: config
-                .select_music_default_sort
-                .resolve(config.select_music_last_sort),
-            remember_last_sort: matches!(
-                config.select_music_default_sort,
-                config::theme::SelectMusicDefaultSort::LastUsed
-            ),
-            series_source: config.select_music_series_source,
-            new_pack_mode: config.select_music_new_pack_mode,
-            show_srpg_shop: config.show_srpg_shop,
-            srpg10_visuals: config.visual_style.is_srpg()
-                && matches!(config.srpg_variant, config::theme::SrpgVariant::Srpg10),
-            practice_shortcut: config.music_select_shortcut_practice,
-            song_search_shortcut: config.music_select_shortcut_song_search,
-            reload_shortcut: config.music_select_shortcut_load_songs,
-            test_input_shortcut: config.music_select_shortcut_test_input,
-        },
-        presentation: SelectMusicPresentationPolicyView {
-            show_golf_pars: config.enable_golf && config.select_music_show_golf_pars,
-            show_scorebox: config.show_select_music_scorebox,
-            scorebox_cycle_enabled: deadsync_score::select_music_scorebox_filter_has_any(
-                scorebox_pane_filter(config),
-            ),
-            scorebox_in_step_pane: config.select_music_scorebox_placement
-                == config::theme::SelectMusicScoreboxPlacement::StepPane,
-            show_stage_display: config.show_select_music_stage_display,
-            show_gameplay_timer: config.show_select_music_gameplay_timer,
-            step_artist_box_mode: config.select_music_step_artist_box_mode,
-            breakdown_style: config.select_music_breakdown_style,
-            pattern_info_mode: config.select_music_pattern_info_mode,
-            chart_info_peak_nps: config.select_music_chart_info_peak_nps,
-            chart_info_effective_bpm: config.select_music_chart_info_effective_bpm,
-            chart_info_matrix_rating: config.select_music_chart_info_matrix_rating,
-            show_breakdown: config.show_select_music_breakdown,
-            pack_ini_offsets: config.machine_pack_ini_offsets,
-            default_sync_offset: config.machine_default_sync_offset,
-            difficulty_color_scheme: config.difficulty_color_scheme,
-        },
     }
 }
 
@@ -388,9 +310,12 @@ pub(crate) fn history_view() -> SelectMusicHistoryView {
     }
 }
 
-pub(crate) fn prepare_init_view(mut view: SelectMusicInitView) -> SelectMusicInitView {
-    let refresh_golf = config::runtime::get().enable_golf
-        && (view.policy.presentation.show_golf_pars
+pub(crate) fn prepare_init_view(
+    mut view: SelectMusicInitHostRuntime,
+) -> SelectMusicInitHostRuntime {
+    let cfg = config::runtime::get();
+    let refresh_golf = cfg.enable_golf
+        && (cfg.select_music_show_golf_pars
             || deadsync_profile::runtime_lock_profiles()
                 .iter()
                 .any(|p| p.show_golf_score || p.show_golf_results));
@@ -404,7 +329,9 @@ pub(crate) fn prepare_init_view(mut view: SelectMusicInitView) -> SelectMusicIni
     view
 }
 
-pub(crate) fn prepared_init_view(dirs: &deadsync_config::dirs::AppDirs) -> SelectMusicInitView {
+pub(crate) fn prepared_init_view(
+    dirs: &deadsync_config::dirs::AppDirs,
+) -> SelectMusicInitHostRuntime {
     scores::prewarm_select_music_score_caches();
     prepare_init_view(init_view(dirs))
 }
@@ -571,10 +498,14 @@ mod tests {
             arrowcloud_regular_boards: Some(false),
             ..Default::default()
         };
-        let disabled = policy_view(&config).presentation;
+        let disabled =
+            deadsync_theme_simply_love::views::SelectMusicPolicyView::from_config(&config, false)
+                .presentation;
         assert!(!disabled.show_golf_pars && !disabled.scorebox_cycle_enabled);
         config.enable_golf = true;
-        let enabled = policy_view(&config).presentation;
+        let enabled =
+            deadsync_theme_simply_love::views::SelectMusicPolicyView::from_config(&config, false)
+                .presentation;
         assert!(enabled.show_golf_pars && enabled.scorebox_cycle_enabled);
         assert!(config.select_music_show_golf_pars && config.arrowcloud_event_boards);
     }
@@ -627,7 +558,8 @@ mod tests {
             ..Default::default()
         };
 
-        let view = policy_view(&config);
+        let view =
+            deadsync_theme_simply_love::views::SelectMusicPolicyView::from_config(&config, false);
 
         assert_eq!(view.machine_font, config::theme::MachineFont::Mega);
         assert_eq!(

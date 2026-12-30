@@ -8,7 +8,11 @@ use deadsync_simfile::{
     cache::build_song_meta,
     song::{ParseSongOptions, parse_song_bytes},
 };
-use deadsync_theme_simply_love::views::{SelectCourseContextView, SelectCourseInitView};
+use deadsync_theme_simply_love::screens::select_course;
+use deadsync_theme_simply_love::views::{
+    SelectCourseContextView, SelectCourseInitView, SimplyLoveVisualPolicyView,
+};
+use deadsync_theme_simply_love::SimplyLoveTheme;
 
 // App owns the complete screen/runtime state. As with the compositor
 // integration tests, give debug builds enough stack for construction/moves.
@@ -96,6 +100,7 @@ pub(super) fn test_app_with_theme(root: &std::path::Path, theme_flag: config::th
         deadsync_audio_stream::AudioControl::without_audio(),
         deadsync_audio_stream::MusicClock::without_audio(),
         None,
+        Arc::new(deadsync_assets::language::load_for_tests("en")),
         crate::theme_registry::mount(theme_flag),
     )
 }
@@ -119,7 +124,7 @@ fn prepare_course_wheel(
     } else {
         profile_data::PlayStyle::Routine
     };
-    app.state.screens.select_course_state = select_course::init(SelectCourseInitView {
+    let state = select_course::init(SelectCourseInitView {
         song_packs: vec![SongPack {
             group_name: "PR845".into(),
             name: "PR845".into(),
@@ -143,20 +148,27 @@ fn prepare_course_wheel(
         },
         ..Default::default()
     });
-    select_course::restore_selection_for_course(
-        &mut app.state.screens.select_course_state,
-        &course_path,
-        Some("Hard"),
+    app.state.screens.select_course_state = InstalledSelectCourse::from_state::<SimplyLoveTheme>(
+        state,
+        &app.frame_config,
+        SimplyLoveVisualPolicyView::from_config,
     );
+    app.state
+        .screens
+        .select_course_state
+        .restore_selection_for_course(&course_path, Some("Hard"));
     (course_path, a, b)
 }
 
 fn prepare_boundary(app: &mut App, root: &std::path::Path, pump: bool) -> Arc<SongData> {
     let (course_path, a, b) = prepare_course_wheel(app, root, pump);
     let style = profile::get_session_play_style();
-    let selection = &app.state.screens.select_course_state;
-    let choice = select_course::selected_course_choice(selection).expect("selected rating");
-    let mut start = select_course::course_catalog(selection).start(choice).expect("real selected course plan");
+    let mut start = app
+        .state
+        .screens
+        .select_course_state
+        .selected_start()
+        .expect("real selected course plan");
     assert_eq!(start.plan.stages.len(), 2);
     // The previous cycle contains A. The fresh cycle must append A then B.
     start.plan.stages.truncate(1);
@@ -200,11 +212,10 @@ fn press_course_start(app: &mut App) {
         now,
     );
     let mut effects = Vec::new();
-    select_course::handle_input(
-        &mut app.state.screens.select_course_state,
-        &event,
-        &mut effects,
-    );
+    app.state
+        .screens
+        .select_course_state
+        .handle_input(&event, &mut effects);
     let mut effects = effects.into_iter();
     assert!(matches!(
         effects.next(),
@@ -237,7 +248,7 @@ fn openitg_course_wheel_draws_the_prepared_rating_and_tracklist() {
                 Actor::Text { content, .. } if content.as_str() == label
             ))
         };
-        let view = select_course::select_course_view(&app.state.screens.select_course_state, None);
+        let view = app.state.screens.select_course_state.select_course_view(None);
         let course = view.item.expect("prepared course");
         assert!(has_text("PICK A COURSE"));
         assert_eq!(course.title, "PR845 transition");
@@ -263,10 +274,14 @@ fn course_launch_uses_confirmed_rating_after_wheel_replacement() {
                         prepare_course_wheel(&mut app, root.path(), false);
                     app.state.screens.current_screen = CurrentScreen::SelectCourse;
                     app.state.shell.transition = TransitionState::Idle;
-                    let rating =
-                        select_course::selected_course_choice(&app.state.screens.select_course_state)
-                            .unwrap()
-                            .difficulty;
+                    let rating = select_course::selected_course_choice(
+                        app.state
+                            .screens
+                            .select_course_state
+                            .downcast_ref::<select_course::State>(),
+                    )
+                    .unwrap()
+                    .difficulty;
                     press_course_start(&mut app);
                     assert_eq!(app.advance_stage_launch(1.25), None);
                     let (remaining, target) = if options {
@@ -276,8 +291,13 @@ fn course_launch_uses_confirmed_rating_after_wheel_replacement() {
                         (0.25, CurrentScreen::Gameplay)
                     };
 
-                    app.state.screens.select_course_state = select_course::init(Default::default());
-                    assert!(!select_course::has_selected_course(&app.state.screens.select_course_state));
+                    app.state.screens.select_course_state =
+                        InstalledSelectCourse::from_state::<SimplyLoveTheme>(
+                            select_course::init(Default::default()),
+                            &app.frame_config,
+                            SimplyLoveVisualPolicyView::from_config,
+                        );
+                    assert!(!app.state.screens.select_course_state.has_selected());
                     assert_eq!(app.advance_stage_launch(remaining), Some(target));
                     assert!(app.theme_effect_scratch.is_empty());
                     assert!(!app.reject_missing_course_plan(CurrentScreen::SelectCourse, target));
@@ -373,21 +393,51 @@ fn endless_failed_renewal_finishes_with_course_evaluation_and_completed_song() {
                     assert!(app.state.screens.course_evaluation.stages.is_empty());
                     assert_eq!(app.state.screens.course_evaluation.pages.len(), 2);
                     assert_eq!(app.state.screens.evaluation_origin, EvaluationOrigin::Course);
-                    app.state.screens.evaluation_state.screen_elapsed = 3.0;
-                    let clocks = ActiveTheme::evaluation_elapsed_times(&app.state.screens.evaluation_state);
+                    app.state
+                        .screens
+                        .evaluation_state
+                        .downcast_mut::<deadsync_theme_simply_love::screens::evaluation::State>()
+                        .screen_elapsed = 3.0;
+                    let clocks = app.state.screens.evaluation_state.elapsed_times();
                     app.step_course_eval_page(-1);
-                    assert_eq!(app.state.screens.evaluation_state.screen_elapsed, 3.0);
-                    assert_eq!(ActiveTheme::evaluation_elapsed_times(&app.state.screens.evaluation_state), clocks);
                     assert_eq!(
-                        app.state.screens.evaluation_state.score_info[0].as_ref().unwrap().song.title,
+                        app.state
+                            .screens
+                            .evaluation_state
+                            .downcast_ref::<deadsync_theme_simply_love::screens::evaluation::State>()
+                            .screen_elapsed,
+                        3.0
+                    );
+                    assert_eq!(app.state.screens.evaluation_state.elapsed_times(), clocks);
+                    assert_eq!(
+                        app.state
+                            .screens
+                            .evaluation_state
+                            .downcast_ref::<deadsync_theme_simply_love::screens::evaluation::State>()
+                            .score_info[0]
+                            .as_ref()
+                            .unwrap()
+                            .song
+                            .title,
                         "A",
                     );
                     let completed_song = Arc::clone(&app.state.session.played_stages[0].song);
                     assert!(Arc::ptr_eq(
-                        &app.state.screens.course_evaluation.pages[1].view.score_info,
-                        &app.state.screens.evaluation_state.score_info,
+                        &app.state.screens.course_evaluation.pages[1]
+                            .view
+                            .downcast_ref::<deadsync_theme_simply_love::screens::evaluation::State>()
+                            .score_info,
+                        &app.state
+                            .screens
+                            .evaluation_state
+                            .downcast_ref::<deadsync_theme_simply_love::screens::evaluation::State>()
+                            .score_info,
                     ));
-                    app.state.screens.evaluation_state.score_info = Arc::new([None, None]);
+                    app.state
+                        .screens
+                        .evaluation_state
+                        .downcast_mut::<deadsync_theme_simply_love::screens::evaluation::State>()
+                        .score_info = Arc::new([None, None]);
                     if theme == ThemeFlag::OpenItg {
                         let page = app.state.screens.evaluation_overview.as_ref().expect("mounted song overview");
                         let view = page.view(&app.asset_manager, false, 5.0, None);
@@ -405,7 +455,11 @@ fn endless_failed_renewal_finishes_with_course_evaluation_and_completed_song() {
                     assert_eq!(lighting.difficulty, Some(deadsync_smx::gifs::difficulty_tag(&lit_player.chart.difficulty)));
 
                     let screenshot_mask = config::theme::AUTO_SS_FAILS | config::theme::AUTO_SS_CLEARS;
-                    app.state.screens.evaluation_state.screen_elapsed = 10.0;
+                    app.state
+                        .screens
+                        .evaluation_state
+                        .downcast_mut::<deadsync_theme_simply_love::screens::evaluation::State>()
+                        .screen_elapsed = 10.0;
                     app.update_evaluation_capture(screenshot_mask);
                     assert_eq!(app.state.shell.screenshot.take_pending_request(), Some(None));
                     app.update_evaluation_capture(screenshot_mask);
@@ -453,7 +507,15 @@ fn endless_failed_renewal_finishes_with_course_evaluation_and_completed_song() {
                         assert!(second.individual_percent.is_some());
                     }
                     assert_eq!(
-                        app.state.screens.evaluation_state.score_info[0].as_ref().unwrap().song.title,
+                        app.state
+                            .screens
+                            .evaluation_state
+                            .downcast_ref::<deadsync_theme_simply_love::screens::evaluation::State>()
+                            .score_info[0]
+                            .as_ref()
+                            .unwrap()
+                            .song
+                            .title,
                         "PR845 transition",
                     );
                     assert_eq!(
@@ -468,7 +530,11 @@ fn endless_failed_renewal_finishes_with_course_evaluation_and_completed_song() {
                         Some(root.path().join("endless.crs").as_path())
                     );
                     app.state.shell.transition = TransitionState::Idle;
-                    app.state.screens.evaluation_state.screen_elapsed = 5.0;
+                    app.state
+                        .screens
+                        .evaluation_state
+                        .downcast_mut::<deadsync_theme_simply_love::screens::evaluation::State>()
+                        .screen_elapsed = 5.0;
                     app.leave_evaluation();
                     assert!(matches!(
                         app.state.shell.transition,
@@ -498,10 +564,12 @@ fn endless_renewal_survives_replacing_the_course_wheel_and_extends_totals() {
                 let mut app = test_app(root.path());
                 prepare_boundary(&mut app, root.path(), false);
                 app.state.screens.select_course_state =
-                    select_course::init(SelectCourseInitView::default());
-                assert!(!select_course::has_selected_course(
-                    &app.state.screens.select_course_state
-                ));
+                    InstalledSelectCourse::from_state::<SimplyLoveTheme>(
+                        select_course::init(SelectCourseInitView::default()),
+                        &app.frame_config,
+                        SimplyLoveVisualPolicyView::from_config,
+                    );
+                assert!(!app.state.screens.select_course_state.has_selected());
                 let before = app
                     .state
                     .session

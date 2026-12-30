@@ -279,4 +279,14 @@ impl ThemeResources for OpenItgTheme {
             texture_needs_repeat_sampler: |_| false,
         }
     }
+
+    fn bundled_music_paths() -> impl Iterator<Item = &'static str> {
+        [
+            "assets/media/openitg/company.ogg",
+            "assets/media/openitg/evaluation.ogg",
+            "assets/media/openitg/intro.ogg",
+            "assets/media/openitg/ranking.ogg",
+        ]
+        .into_iter()
+    }
 }

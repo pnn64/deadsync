@@ -6,7 +6,6 @@ use deadlib_assets::media_path_key;
 use deadsync_config as config;
 use deadsync_profile::compat as profile;
 use deadsync_theme::Screen as Screen;
-use deadsync_theme_simply_love::screens::select_music;
 use deadlib_log::warn;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,11 +48,10 @@ impl App {
                 }
             }
             Command::SetDensityGraph { slot, chart_opt } => {
-                select_music::set_density_graph(
-                    &mut self.state.screens.select_music_state,
-                    slot,
-                    chart_opt,
-                );
+                self.state
+                    .screens
+                    .select_music_state
+                    .set_density_graph(slot, chart_opt);
             }
             Command::FetchOnlineGrade(hash) => spawn_online_grade_fetch(hash),
             Command::PlayMusic {
@@ -92,11 +90,6 @@ impl App {
 
     fn set_banner(&mut self, path: Option<PathBuf>) {
         let course = self.state.screens.current_screen == Screen::SelectCourse;
-        let color_index = if course {
-            self.state.screens.select_course_state.active_color_index
-        } else {
-            self.state.screens.select_music_state.active_color_index
-        };
         let Some(backend) = self.backend.as_mut() else {
             return;
         };
@@ -114,11 +107,10 @@ impl App {
         let loaded = self
             .dynamic_media
             .set_banner(&mut self.asset_manager, backend, path, fade);
-        let key = select_music::resolve_wheel_banner(loaded, had_path, color_index);
         if course {
-            self.state.screens.select_course_state.current_banner_key = key;
+            self.state.screens.select_course_state.set_banner_key(loaded, had_path);
         } else {
-            self.state.screens.select_music_state.current_banner_key = key;
+            self.state.screens.select_music_state.set_banner_key(loaded, had_path);
         }
     }
 
@@ -144,9 +136,10 @@ impl App {
         let Some(backend) = self.backend.as_mut() else {
             return;
         };
-        self.state.screens.select_music_state.current_cdtitle_key =
-            self.dynamic_media
-                .set_cdtitle(&mut self.asset_manager, backend, path);
+        let key = self
+            .dynamic_media
+            .set_cdtitle(&mut self.asset_manager, backend, path);
+        self.state.screens.select_music_state.set_cdtitle_key(key);
     }
 
     fn set_dynamic_background(&mut self, path: Option<PathBuf>) {

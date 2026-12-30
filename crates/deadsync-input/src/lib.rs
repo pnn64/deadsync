@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use deadlib_platform::input::PadDir;
 use deadsync_core::input::{InputSource, Lane};
+use deadsync_core::session_flow::GameFlag;
 use deadsync_core::song_time::SongTimeNs;
 
 pub mod bindings;
@@ -87,6 +88,28 @@ pub fn parse_input_debounce_seconds(raw: &str) -> Option<f32> {
         let seconds = if n > 1.0 { n / 1000.0 } else { n };
         clamp_input_debounce_seconds(seconds)
     })
+}
+
+/// Apply ITGmania's game-button-to-menu-button mapping.
+///
+/// Pump panels use ITGmania's secondary menu mapping unless only dedicated menu
+/// buttons are allowed.
+#[inline(always)]
+#[must_use]
+pub const fn menu_action(
+    action: VirtualAction,
+    game: GameFlag,
+    only_dedicated_menu_buttons: bool,
+) -> VirtualAction {
+    match (game, only_dedicated_menu_buttons, action) {
+        (GameFlag::Pump, false, VirtualAction::p1_down) => VirtualAction::p1_menu_up,
+        (GameFlag::Pump, false, VirtualAction::p1_up) => VirtualAction::p1_menu_down,
+        (GameFlag::Pump, false, VirtualAction::p1_center) => VirtualAction::p1_start,
+        (GameFlag::Pump, false, VirtualAction::p2_down) => VirtualAction::p2_menu_up,
+        (GameFlag::Pump, false, VirtualAction::p2_up) => VirtualAction::p2_menu_down,
+        (GameFlag::Pump, false, VirtualAction::p2_center) => VirtualAction::p2_start,
+        _ => action,
+    }
 }
 
 #[inline(always)]
@@ -976,6 +999,31 @@ mod tests {
                 (VirtualAction::p1_left, false),
                 (VirtualAction::p1_menu_left, false),
             ]
+        );
+    }
+
+    #[test]
+    fn pump_panels_map_to_itgmania_menu_actions() {
+        use super::{GameFlag, menu_action};
+        assert_eq!(
+            menu_action(VirtualAction::p1_down, GameFlag::Pump, false),
+            VirtualAction::p1_menu_up,
+        );
+        assert_eq!(
+            menu_action(VirtualAction::p1_up, GameFlag::Pump, false),
+            VirtualAction::p1_menu_down,
+        );
+        assert_eq!(
+            menu_action(VirtualAction::p1_center, GameFlag::Pump, false),
+            VirtualAction::p1_start,
+        );
+        assert_eq!(
+            menu_action(VirtualAction::p2_center, GameFlag::Pump, true),
+            VirtualAction::p2_center,
+        );
+        assert_eq!(
+            menu_action(VirtualAction::p1_center, GameFlag::Dance, false),
+            VirtualAction::p1_center,
         );
     }
 }

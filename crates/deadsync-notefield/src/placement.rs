@@ -65,8 +65,8 @@ pub enum FieldPlacement {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FieldLayoutRequest {
-    pub hud_style: NotefieldHudStyle,
+pub(crate) struct FieldLayoutRequest<'a> {
+    pub hud_style: &'a NotefieldHudStyle,
     pub placement: FieldPlacement,
     pub num_players: usize,
     pub single_style: bool,
@@ -615,7 +615,7 @@ fn field_receptor_y(
     (centered_y - reverse_y).fma(centered_percent, reverse_y)
 }
 
-pub(crate) fn field_layout(request: FieldLayoutRequest) -> FieldLayout {
+pub(crate) fn field_layout(request: FieldLayoutRequest<'_>) -> FieldLayout {
     let style = request.hud_style;
     let side_sign = match request.placement {
         FieldPlacement::P1 => -1.0,
@@ -963,7 +963,7 @@ mod tests {
         }
     }
 
-    fn style() -> NotefieldHudStyle {
+    const fn style() -> NotefieldHudStyle {
         NotefieldHudStyle {
             field_feedback: None,
             judgment_normal_y: -30.0,
@@ -1165,9 +1165,11 @@ mod tests {
         }
     }
 
-    fn request() -> FieldLayoutRequest {
+    const TEST_STYLE: NotefieldHudStyle = style();
+
+    fn request() -> FieldLayoutRequest<'static> {
         FieldLayoutRequest {
-            hud_style: style(),
+            hud_style: &TEST_STYLE,
             placement: FieldPlacement::P1,
             num_players: 1,
             single_style: true,
@@ -1234,11 +1236,13 @@ mod tests {
                         request.song_lua_column_y_offsets[0] = 8.0;
                         let baseline = field_layout(request);
 
-                        request.hud_style.judgment_normal_y = -90.0;
-                        request.hud_style.judgment_reverse_y = 95.0;
-                        request.hud_style.combo_normal_y = 60.0;
-                        request.hud_style.combo_reverse_y = -65.0;
-                        request.hud_style.combo_centered_y = 45.0;
+                        let mut custom_style = style();
+                        custom_style.judgment_normal_y = -90.0;
+                        custom_style.judgment_reverse_y = 95.0;
+                        custom_style.combo_normal_y = 60.0;
+                        custom_style.combo_reverse_y = -65.0;
+                        custom_style.combo_centered_y = 45.0;
+                        request.hud_style = &custom_style;
                         let mut restyled = field_layout(request);
 
                         assert_ne!(baseline.hud_layout, restyled.hud_layout);

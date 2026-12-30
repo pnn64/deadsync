@@ -121,13 +121,14 @@ impl FrameBuffers {
 /// The worker owns decode writes; the game thread uses a nonblocking receive and
 /// the upload queue returns displayed buffers. Both channels live for one
 /// `Player`. The pool grows on demand to cover the frame queue, one in-flight
-/// upload, and one worker decode. Exhaustion falls back to one allocation and
-/// increments `buffer_pool_misses`; there is no scan or eviction. Buffers are
-/// destroyed with the player and outstanding uploads. Normal game-thread work is
-/// bounded by the frames already waiting in the channel.
+/// upload, one lookahead frame, and one worker decode. Exhaustion falls back
+/// to one allocation and increments `buffer_pool_misses`. Buffers are
+/// destroyed with the player and outstanding uploads. One poll consumes at
+/// most one queue of frames plus the previously buffered lookahead.
 pub struct Player {
     info: Info,
     frame_rx: Option<Receiver<QueuedFrame>>,
+    max_frames: usize,
     next_frame: Option<QueuedFrame>,
     recycle_tx: SyncSender<Vec<u8>>,
     buffer_pool_misses: Arc<AtomicU64>,
@@ -140,29 +141,22 @@ impl Player {
     #[inline]
     pub fn take_due_frame(&mut self, play_time_sec: f32) -> Option<VideoFrame> {
         let target = clamp_play_time(play_time_sec, self.info);
-        let mut latest = None;
-        loop {
-            let frame = match self.next_frame.as_ref() {
-                Some(frame) if frame.pts_sec > target => break,
-                Some(_) => self
-                    .next_frame
-                    .take()
-                    .expect("buffered frame was just checked"),
-                None => match self.frame_rx.as_ref()?.try_recv() {
-                    Ok(frame) => {
-                        if frame.pts_sec > target {
-                            self.next_frame = Some(frame);
-                            break;
-                        }
-                        frame
-                    }
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-                },
-            };
-            if let Some(image) = latest.take() {
+        if self.next_frame.as_ref().is_some_and(|frame| frame.pts_sec > target) {
+            return None;
+        }
+        let mut latest = self.next_frame.take().map(|frame| frame.image);
+        // A fast decoder can refill the channel while we catch up after a
+        // seek or stall. Leave further catch-up for the next presentation.
+        let rx = self.frame_rx.as_ref()?;
+        for _ in 0..self.max_frames {
+            let Ok(frame) = rx.try_recv() else { break };
+            if frame.pts_sec > target {
+                self.next_frame = Some(frame);
+                break;
+            }
+            if let Some(image) = latest.replace(frame.image) {
                 recycle_frame_buffer(&self.recycle_tx, image);
             }
-            latest = Some(frame.image);
         }
         latest.map(|image| VideoFrame {
             image: Some(image),
@@ -310,9 +304,9 @@ fn open_with_worker(
 ) -> Result<Player, String> {
     let max_frames = queue_capacity(info);
     let (frame_tx, frame_rx) = sync_channel(max_frames);
-    // Besides the bounded queue, one buffer can be in the upload queue and one
-    // can be held by the worker while it blocks on a full decoded-frame queue.
-    let buffer_count = max_frames.saturating_add(2);
+    // Lookahead, a pending upload and a worker blocked on send can all
+    // coexist with a full queue. The buffers are still allocated on demand.
+    let buffer_count = max_frames + 3;
     let (recycle_tx, recycle_rx) = sync_channel(buffer_count);
     let stop = Arc::new(AtomicBool::new(false));
     let buffer_pool_misses = Arc::new(AtomicU64::new(0));
@@ -332,6 +326,7 @@ fn open_with_worker(
     Ok(Player {
         info,
         frame_rx: Some(frame_rx),
+        max_frames,
         next_frame: None,
         recycle_tx,
         buffer_pool_misses,
@@ -365,25 +360,30 @@ fn decode_native(
                         return Ok(false);
                     }
                 }
-                for _ in 0..slots {
-                    if worker.stop.load(Ordering::Relaxed) {
-                        return Ok(false);
-                    }
-                    let mut raw = worker.buffers.take();
-                    native::pack(frame, info, &mut raw)?;
-                    let image = Yuv420Image::from_raw_with_conversion(
-                        info.width,
-                        info.height,
-                        raw,
-                        info.conversion,
-                    )
-                    .ok_or("native decoder produced an invalid YUV420 frame")?;
-                    let pts_sec = frame_index as f32 * frame_step;
-                    frame_index = frame_index.saturating_add(1);
-                    if let Err(error) = worker.frame_tx.send(QueuedFrame { pts_sec, image }) {
-                        recycle_frame_buffer(&worker.recycle_tx, error.0.image);
-                        return Ok(false);
-                    }
+                if slots == 0 {
+                    return Ok(true);
+                }
+                if worker.stop.load(Ordering::Relaxed) {
+                    return Ok(false);
+                }
+                // A held picture (`slots > 1`) keeps the same pixels across all
+                // of its CFR ticks. Pack and queue it once at its first tick's
+                // PTS so intermediate frames reuse the uploaded GPU texture
+                // instead of repeating multi-MB YUV packs and uploads.
+                let mut raw = worker.buffers.take();
+                native::pack(frame, info, &mut raw)?;
+                let image = Yuv420Image::from_raw_with_conversion(
+                    info.width,
+                    info.height,
+                    raw,
+                    info.conversion,
+                )
+                .ok_or("native decoder produced an invalid YUV420 frame")?;
+                let pts_sec = frame_index as f32 * frame_step;
+                frame_index = frame_index.saturating_add(slots);
+                if let Err(error) = worker.frame_tx.send(QueuedFrame { pts_sec, image }) {
+                    recycle_frame_buffer(&worker.recycle_tx, error.0.image);
+                    return Ok(false);
                 }
                 Ok(true)
             },
@@ -964,8 +964,9 @@ mod tests {
 
     #[test]
     fn take_due_frame_recycles_skipped_frames() {
-        let (recycle_tx, recycle_rx) = sync_channel(2);
-        let (frame_tx, frame_rx) = sync_channel(2);
+        let (recycle_tx, recycle_rx) = sync_channel(3);
+        // A third ready frame simulates a concurrent refill of a two-slot queue.
+        let (frame_tx, frame_rx) = sync_channel(3);
         assert!(
             frame_tx
                 .try_send(QueuedFrame {
@@ -992,6 +993,7 @@ mod tests {
                 conversion: YuvConversion::BT709_LIMITED,
             },
             frame_rx: Some(frame_rx),
+            max_frames: 2,
             next_frame: None,
             recycle_tx,
             buffer_pool_misses: Arc::new(AtomicU64::new(0)),
@@ -1000,12 +1002,20 @@ mod tests {
             worker: None,
         };
 
-        let frame = player.take_due_frame(1.0).unwrap();
-
-        assert!(player.frame_rx.as_ref().unwrap().try_recv().is_err());
+        assert!(
+            frame_tx
+                .try_send(QueuedFrame {
+                    pts_sec: 2.0,
+                    image: Yuv420Image::from_raw(2, 2, vec![3; 6]).unwrap(),
+                })
+                .is_ok()
+        );
+        let frame = player.take_due_frame(2.0).unwrap();
         assert_eq!(recycle_rx.try_recv().unwrap(), vec![1; 6]);
         drop(frame);
         assert_eq!(recycle_rx.try_recv().unwrap(), vec![2; 6]);
+        drop(player.take_due_frame(2.0).unwrap());
+        assert_eq!(recycle_rx.try_recv().unwrap(), vec![3; 6]);
     }
 
     #[test]
@@ -1022,6 +1032,7 @@ mod tests {
                 conversion: YuvConversion::BT709_LIMITED,
             },
             frame_rx: Some(frame_rx),
+            max_frames: 1,
             next_frame: Some(QueuedFrame {
                 pts_sec: 1.0,
                 image: Yuv420Image::from_raw(2, 2, vec![3; 6]).unwrap(),

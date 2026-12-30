@@ -1,16 +1,17 @@
 use super::{
-    App, EVALUATION_LEADERBOARD_ROWS, EvaluationPolicyView, EvaluationRuntimeView, EvaluationState,
-    EvaluationSubmissionView, MAX_PLAYERS, ScoreboxSideView, SimplyLoveGrooveStatsService,
+    App, EVALUATION_LEADERBOARD_ROWS, EvaluationState, MAX_PLAYERS, ScoreboxSideView,
     evaluation_context_view,
 };
 use super::screenshot::EvaluationCapture;
-use crate::ActiveTheme;
 use deadsync_config as config;
 use deadsync_online::score_compat as scores;
 use deadsync_profile as profile_data;
 use deadsync_profile_gameplay::results::EvaluationStage;
 use deadsync_profile_gameplay::stage_scores::scorebox_pane_filter;
-use deadsync_theme::evaluation::{EvaluationOverviewPage, ThemeEvaluation};
+use crate::mounted_evaluation::EvaluationHostRuntime;
+use deadsync_theme::evaluation::{
+    EvaluationOverviewPage, EvaluationSubmissionView, GrooveStatsService,
+};
 use deadsync_theme::views::EvaluationScores;
 use deadsync_theme::Screen as CurrentScreen;
 use std::{sync::Arc, time::Instant};
@@ -90,63 +91,42 @@ impl CourseEvaluationPages {
 /// Config-generation policy for Evaluation's retained runtime views.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EvaluationFramePolicy {
-    context: EvaluationPolicyView,
+    enable_groovestats: bool,
+    enable_arrowcloud: bool,
+    translated_titles: bool,
     pane_filter: deadsync_score::SelectMusicScoreboxFilter,
     enable_boogiestats: bool,
     auto_populate_gs_scores: bool,
-    groovestats_service: SimplyLoveGrooveStatsService,
+    groovestats_service: GrooveStatsService,
 }
 
 impl EvaluationFramePolicy {
     pub(super) const fn from_config(config: &config::app_config::Config) -> Self {
         Self {
-            context: EvaluationPolicyView {
-                enable_groovestats: config.enable_groovestats,
-                enable_arrowcloud: config.enable_arrowcloud,
-                autosubmit_course_scores_individually: config.autosubmit_course_scores_individually,
-                submit_arrowcloud_fails: config.submit_arrowcloud_fails,
-                smooth_histogram: config.smooth_histogram,
-                shade_scatterplot_judgments: config.shade_scatterplot_judgments,
-                only_dedicated_menu_buttons: config.only_dedicated_menu_buttons,
-                three_key_navigation: config.three_key_navigation,
-                machine_easter_eggs: config.machine_easter_eggs,
-                machine_nice_sound: config.machine_nice_sound,
-                show_gameplay_timer: config.show_select_music_gameplay_timer,
-                translated_titles: config.translated_titles,
-                transparent_panels: matches!(
-                    config
-                        .machine_evaluation_style
-                        .resolve(config.visual_style.presentation_style(config.srpg_variant)),
-                    config::theme::MachineEvaluationStyle::Transparent
-                ),
-                srpg10_visuals: config.visual_style.is_srpg()
-                    && matches!(config.srpg_variant, config::theme::SrpgVariant::Srpg10),
-                machine_font: config.machine_font,
-                zmod_rating_box_text: config.zmod_rating_box_text,
-                difficulty_color_scheme: config.difficulty_color_scheme,
-                breakdown_style: config.select_music_breakdown_style,
-            },
+            enable_groovestats: config.enable_groovestats,
+            enable_arrowcloud: config.enable_arrowcloud,
+            translated_titles: config.translated_titles,
             pane_filter: scorebox_pane_filter(config),
             enable_boogiestats: config.enable_boogiestats,
             auto_populate_gs_scores: config.auto_populate_gs_scores,
             groovestats_service: if config.enable_groovestats && config.enable_boogiestats {
-                SimplyLoveGrooveStatsService::BoogieStats
+                GrooveStatsService::BoogieStats
             } else {
-                SimplyLoveGrooveStatsService::GrooveStats
+                GrooveStatsService::GrooveStats
             },
         }
     }
 
     pub(super) const fn profile_policy(self) -> (bool, bool, bool) {
         (
-            self.context.enable_groovestats,
-            self.context.enable_arrowcloud,
+            self.enable_groovestats,
+            self.enable_arrowcloud,
             self.auto_populate_gs_scores,
         )
     }
 
-    pub(super) const fn context(self) -> EvaluationPolicyView {
-        self.context
+    pub(super) const fn translated_titles(self) -> bool {
+        self.translated_titles
     }
 }
 
@@ -356,12 +336,10 @@ fn auto_retry_at(
 ) -> Option<Instant> {
     [
         policy
-            .context
             .enable_groovestats
             .then_some(refresh.groovestats_next_auto_retry_at)
             .flatten(),
         policy
-            .context
             .enable_arrowcloud
             .then_some(refresh.arrowcloud_next_auto_retry_at)
             .flatten(),
@@ -379,9 +357,9 @@ fn refresh_submissions(
     let mut refresh = scores::evaluation_submission_refresh(queries);
     if auto_retry_at(policy, &refresh).is_some_and(|retry_at| now >= retry_at) {
         let _ = scores::tick_evaluation_auto_retries(
-            policy.context.enable_groovestats,
+            policy.enable_groovestats,
             policy.enable_boogiestats,
-            policy.context.enable_arrowcloud,
+            policy.enable_arrowcloud,
         );
         refresh = scores::evaluation_submission_refresh(queries);
     }
@@ -424,23 +402,22 @@ impl App {
         let profile_view = &profile_snapshot.scorebox;
 
         let context_dirty = self.evaluation_context_rebuild || profile_snapshot_changed;
-        let context =
-            context_dirty.then(|| evaluation_context_view(policy.context, profile_snapshot));
+        let context = context_dirty
+            .then(|| evaluation_context_view(profile_snapshot, self.theme_palette.judgment_preset));
         self.evaluation_context_rebuild = false;
 
         let state = &self.state.screens.evaluation_state;
         let player_queries = chart_queries(self.state.screens.evaluation_stage.as_ref());
-        let (leaderboard_requests, allow_online_panes) =
-            ActiveTheme::evaluation_leaderboard_requests(state);
+        let (leaderboard_requests, allow_online_panes) = state.leaderboard_requests();
 
         let submission_auto_retry_due = self
             .evaluation_submission_auto_retry_at
             .is_some_and(|retry_at| now >= retry_at);
         if submission_auto_retry_due {
             let _ = scores::tick_evaluation_auto_retries(
-                policy.context.enable_groovestats,
+                policy.enable_groovestats,
                 policy.enable_boogiestats,
-                policy.context.enable_arrowcloud,
+                policy.enable_arrowcloud,
             );
         }
         let submission_refresh_due = self
@@ -520,9 +497,8 @@ impl App {
             return;
         }
 
-        ActiveTheme::sync_evaluation_runtime(
-            &mut self.state.screens.evaluation_state,
-            EvaluationRuntimeView {
+        self.state.screens.evaluation_state.sync_runtime(
+            EvaluationHostRuntime {
                 context,
                 lobby,
                 groovestats_service: context_dirty.then_some(policy.groovestats_service),
@@ -530,6 +506,7 @@ impl App {
                 scoreboxes,
                 favorites,
             },
+            &self.frame_config,
         );
     }
 }
@@ -545,18 +522,18 @@ mod tests {
             enable_boogiestats: true,
             enable_arrowcloud: false,
             auto_populate_gs_scores: true,
-            smooth_histogram: true,
+            translated_titles: true,
             groovestats_scorebox_itg: false,
             ..Default::default()
         };
         let policy = EvaluationFramePolicy::from_config(&config);
 
         assert_eq!(policy.profile_policy(), (true, false, true));
-        assert!(policy.context.smooth_histogram);
+        assert!(policy.translated_titles());
         assert!(!policy.pane_filter.groovestats_itg);
         assert_eq!(
             policy.groovestats_service,
-            SimplyLoveGrooveStatsService::BoogieStats
+            GrooveStatsService::BoogieStats
         );
     }
 

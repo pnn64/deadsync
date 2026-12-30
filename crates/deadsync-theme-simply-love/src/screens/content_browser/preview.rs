@@ -131,21 +131,7 @@ pub(super) struct SongMenu {
 /// What the page asks of `smo_songs`. Queued here and taken by the shell each
 /// frame, which owns the cache and Songs directories. `artist` tells apart two
 /// songs of one title in the same pack.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SongRequest {
-    Preview {
-        pack_id: u64,
-        title: String,
-        artist: String,
-    },
-    StopPreview,
-    GetSong {
-        pack_id: u64,
-        title: String,
-        artist: String,
-        itg_sync: bool,
-    },
-}
+pub use deadsync_theme::service_screens::BrowserSongRequest as SongRequest;
 
 /// The artist a request for `song` carries: its own when the pack's page
 /// lists its title more than once, so the pack's simfiles can tell those

@@ -1,7 +1,6 @@
 use deadlib_assets::AssetView;
 use super::*;
 use crate::views::VisualBackgroundView;
-use deadsync_core::session_flow::EvaluationOrigin;
 use deadsync_theme::evaluation::{EvaluationCaptureView, ThemeEvaluation};
 use deadsync_theme::views::HeartRateView;
 use std::path::{Path, PathBuf};
@@ -115,10 +114,6 @@ impl ThemeEvaluation for crate::SimplyLoveTheme {
         input: &InputEvent,
     ) -> ThemeEffect {
         handle_session_input(state, input)
-    }
-
-    fn evaluation_departure_cue(origin: EvaluationOrigin) -> Option<deadsync_theme::UiCue> {
-        (origin == EvaluationOrigin::Song).then_some(deadsync_theme::UiCue::Confirm)
     }
 
     fn handle_evaluation_raw_key(state: &mut State, key: &RawKeyboardEvent) {

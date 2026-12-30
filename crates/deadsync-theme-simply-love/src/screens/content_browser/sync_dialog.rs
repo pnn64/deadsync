@@ -92,12 +92,7 @@ impl SyncDialog {
 }
 
 /// The shift the shell is to make.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackShift {
-    pub group_name: String,
-    /// ITG to NULL, moving every offset 9 ms later; else NULL to ITG.
-    pub to_null: bool,
-}
+pub use deadsync_theme::service_screens::BrowserPackShift as PackShift;
 
 /// The dialog's rows, top to bottom.
 pub(super) const fn actions(state: &State) -> &'static [SyncAction] {

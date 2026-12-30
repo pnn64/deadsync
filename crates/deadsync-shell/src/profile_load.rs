@@ -1,38 +1,51 @@
+use crate::mounted_theme::{
+    InstalledSelectCourse, InstalledSelectMusic, SelectCourseContextRuntime, SelectCourseMount,
+    SelectCoursePresentationInitRuntime, SelectMusicInitHostRuntime, SelectMusicMount,
+};
 use deadsync_config as config;
 use deadsync_online::score_compat as scores;
 use deadsync_profile::PlayMode;
 use deadsync_profile::compat as profile;
 use deadsync_simfile::course_selection::PreparedCourseCatalog;
 use deadsync_simfile::runtime_cache::{get_course_cache, get_song_cache};
-use deadsync_theme_simply_love::screens::{select_course, select_music};
-use deadsync_theme_simply_love::views::{
-    SelectCourseContextView, SelectCoursePolicyView, SelectCoursePresentationInitView,
-    SelectMusicInitView,
-};
+use deadsync_theme::select_music::SelectCoursePolicyView;
 use deadlib_log::warn;
 use std::path::PathBuf;
 use std::sync::mpsc;
 
 #[derive(Clone)]
 enum PrepareRequest {
-    Music(Box<SelectMusicInitView>),
+    Music(Box<SelectMusicInitHostRuntime>),
     Course,
 }
 
 pub(crate) enum PreparedState {
-    Music(Box<select_music::State>),
-    Course(Box<select_course::State>),
+    Music(Box<InstalledSelectMusic>),
+    Course(Box<InstalledSelectCourse>),
 }
 
 /// Shell-owned worker for the expensive screen preparation behind Profile Load.
-#[derive(Default)]
 pub(crate) struct Service {
+    select_music: SelectMusicMount,
+    select_course: SelectCourseMount,
     rx: Option<mpsc::Receiver<PreparedState>>,
     fallback: Option<PrepareRequest>,
 }
 
 impl Service {
-    pub(crate) fn start(&mut self, play_mode: PlayMode, select_music: SelectMusicInitView) {
+    pub(crate) const fn new(
+        select_music: SelectMusicMount,
+        select_course: SelectCourseMount,
+    ) -> Self {
+        Self {
+            select_music,
+            select_course,
+            rx: None,
+            fallback: None,
+        }
+    }
+
+    pub(crate) fn start(&mut self, play_mode: PlayMode, select_music: SelectMusicInitHostRuntime) {
         let request = match play_mode {
             PlayMode::Regular | PlayMode::PremiumFree => {
                 PrepareRequest::Music(Box::new(select_music))
@@ -42,8 +55,10 @@ impl Service {
         let (tx, rx) = mpsc::sync_channel(1);
         self.fallback = Some(request.clone());
         self.rx = Some(rx);
+        let select_music_mount = self.select_music;
+        let select_course_mount = self.select_course;
         std::thread::spawn(move || {
-            let _ = tx.send(prepare(request));
+            let _ = tx.send(prepare(request, select_music_mount, select_course_mount));
         });
     }
 
@@ -60,7 +75,7 @@ impl Service {
                 self.rx = None;
                 let request = self.fallback.take()?;
                 warn!("Profile Load worker disconnected; preparing synchronously.");
-                Some(prepare(request))
+                Some(prepare(request, self.select_music, self.select_course))
             }
         }
     }
@@ -81,9 +96,9 @@ pub(crate) const fn select_course_policy_view(
 
 pub(crate) fn select_course_context_view(
     config: &config::app_config::Config,
-) -> SelectCourseContextView {
+) -> SelectCourseContextRuntime {
     let session = profile::get_session_snapshot();
-    SelectCourseContextView {
+    SelectCourseContextRuntime {
         policy: select_course_policy_view(config),
         play_style: session.play_style,
         player_side: session.player_side,
@@ -94,9 +109,11 @@ pub(crate) fn select_course_context_view(
     }
 }
 
-pub(crate) fn prepare_course_screen() -> select_course::State {
-    let config = config::runtime::get();
-    let context = select_course_context_view(&config);
+pub(crate) fn prepare_course_screen(
+    mount: SelectCourseMount,
+    config: &config::app_config::Config,
+) -> InstalledSelectCourse {
+    let context = select_course_context_view(config);
     let translated_titles = config.translated_titles;
     let last_course = profile::get()
         .last_played_course(context.play_style)
@@ -126,26 +143,32 @@ pub(crate) fn prepare_course_screen() -> select_course::State {
         &chart_grades,
         chart_type,
     );
-    select_course::init_prepared(
+    (mount.init_prepared)(
         catalog,
-        SelectCoursePresentationInitView {
+        SelectCoursePresentationInitRuntime {
             translated_titles,
             last_course_path: last_course.course_path.map(PathBuf::from),
             last_course_difficulty: last_course.difficulty_name,
             context,
         },
+        config,
     )
 }
 
-fn prepare(request: PrepareRequest) -> PreparedState {
+fn prepare(
+    request: PrepareRequest,
+    select_music: SelectMusicMount,
+    select_course: SelectCourseMount,
+) -> PreparedState {
+    let config = config::runtime::get();
     match request {
         PrepareRequest::Music(init) => {
             scores::prewarm_select_music_score_caches();
             let init = crate::select_music::prepare_init_view(*init);
-            PreparedState::Music(Box::new(select_music::init(init)))
+            PreparedState::Music(Box::new((select_music.init)(init, &config)))
         }
         PrepareRequest::Course => {
-            PreparedState::Course(Box::new(prepare_course_screen()))
+            PreparedState::Course(Box::new(prepare_course_screen(select_course, &config)))
         }
     }
 }

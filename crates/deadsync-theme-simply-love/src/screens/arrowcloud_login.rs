@@ -25,11 +25,7 @@ const TRANSITION_OUT_DURATION: f32 = 0.3;
 
 /// Optional per-profile scoping carried into the screen from Manage
 /// Local Profiles' "Link `ArrowCloud`" entry.
-#[derive(Clone, Debug)]
-pub struct ProfileTarget {
-    pub id: String,
-    pub display_name: String,
-}
+pub use deadsync_theme::service_screens::QrLoginProfileTarget as ProfileTarget;
 
 pub struct State {
     pub active_color_index: i32,

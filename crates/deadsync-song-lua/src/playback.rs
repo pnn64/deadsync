@@ -3864,10 +3864,10 @@ fn song_lua_manual_mesh<S: NoteskinSlot + Clone>(
     let view_proj = camera.view_proj(screen[0], screen[1])
         .unwrap_or_else(|| (Matrix4::IDENTITY, song_lua_screen_proj(1000.0)).into());
     Some(Actor::TexturedMesh {
-        environment: Some(deadlib_present::actors::MeshEnvironment {
+        environment: Some(deadlib_present::actors::MeshEnvironment::sampler_only(Some(
             // ActorMultiVertex applies the sampling state captured by each Draw,
             // including its native default Clamp, before diffuse and glow.
-            sampler: Some(deadlib_render_core::MeshSampler::Override {
+            deadlib_render_core::MeshSampler::Override {
                 filter: if state.texture_filtering {
                     deadlib_render_core::SamplerFilter::Linear
                 } else {
@@ -3878,12 +3878,8 @@ fn song_lua_manual_mesh<S: NoteskinSlot + Clone>(
                 } else {
                     deadlib_render_core::SamplerWrap::Clamp
                 },
-            }),
-            camera: None,
-            transform: Matrix4::IDENTITY,
-            additive_texture: None,
-            additive_uv: [0.0, 0.0, 1.0, 1.0],
-        }),
+            },
+        ))),
         vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageMultiVertex,
         align: [0.0; 2],
         offset: [0.0; 2],
@@ -8924,24 +8920,22 @@ fn append_song_lua_model_actors(
                     effect_rot,
                     [state.skew_x, state.skew_y],
                 );
-            let environment = Some(deadlib_present::actors::MeshEnvironment {
-                sampler: Some(deadlib_render_core::MeshSampler::Override {
-                    filter: if state.texture_filtering {
-                        deadlib_render_core::SamplerFilter::Linear
-                    } else {
-                        deadlib_render_core::SamplerFilter::Nearest
+            let environment = Some(
+                deadlib_present::actors::MeshEnvironment::sampler_with_local_sphere(Some(
+                    deadlib_render_core::MeshSampler::Override {
+                        filter: if state.texture_filtering {
+                            deadlib_render_core::SamplerFilter::Linear
+                        } else {
+                            deadlib_render_core::SamplerFilter::Nearest
+                        },
+                        wrap: if state.texture_wrapping {
+                            deadlib_render_core::SamplerWrap::Repeat
+                        } else {
+                            deadlib_render_core::SamplerWrap::Clamp
+                        },
                     },
-                    wrap: if state.texture_wrapping {
-                        deadlib_render_core::SamplerWrap::Repeat
-                    } else {
-                        deadlib_render_core::SamplerWrap::Clamp
-                    },
-                }),
-                camera: None,
-                transform: local_transform,
-                additive_texture: None,
-                additive_uv: [0.0, 0.0, 1.0, 1.0],
-            });
+                )),
+            );
             let actor = Actor::TexturedMesh {
                 environment,
                 vertex_color_encoding: Default::default(),
@@ -9045,7 +9039,6 @@ fn song_lua_secondary_model_actor(
         uv_tex_shift,
         blend,
         environment,
-        local_transform,
         ..
     } = &mut actor
     else {
@@ -9062,9 +9055,10 @@ fn song_lua_secondary_model_actor(
     *uv_offset = uv.offset;
     *uv_tex_shift = uv.shift;
     *blend = BlendMode::Add;
-    let transform = environment
+    let sphere_transform = environment
         .as_ref()
-        .map_or(*local_transform, |environment| environment.transform);
+        .and_then(|environment| environment.sphere.as_deref())
+        .map(|sphere| sphere.transform);
     let sampler = environment
         .as_ref()
         .and_then(|environment| environment.sampler)
@@ -9077,12 +9071,18 @@ fn song_lua_secondary_model_actor(
             }
             deadlib_render_core::MeshSampler::Texture => sampler,
         });
-    *environment = Some(deadlib_present::actors::MeshEnvironment {
-        sampler,
-        camera: None,
-        transform,
-        additive_texture: None,
-        additive_uv: [0.0, 0.0, 1.0, 1.0],
+    *environment = Some(if let Some(transform) = sphere_transform {
+        deadlib_present::actors::MeshEnvironment::sphere_map(
+            sampler,
+            deadlib_present::actors::MeshSphereMap {
+                camera: None,
+                transform,
+                additive_texture: None,
+                additive_uv: [0.0, 0.0, 1.0, 1.0],
+            },
+        )
+    } else {
+        deadlib_present::actors::MeshEnvironment::sampler_with_local_sphere(sampler)
     });
     Some(actor)
 }
@@ -9347,12 +9347,20 @@ fn append_song_lua_noteskin_actors<S: NoteskinSlot + Clone>(
                 } = &mut actor
                 {
                     let environment = environment.get_or_insert_with(|| {
-                        deadlib_present::actors::MeshEnvironment {
-                            sampler: None,
-                            camera: None,
-                            transform: *local_transform,
-                            additive_texture: None,
-                            additive_uv: [0.0, 0.0, 1.0, 1.0],
+                        if ancestor == [1.0; 3] {
+                            deadlib_present::actors::MeshEnvironment::sampler_with_local_sphere(
+                                None,
+                            )
+                        } else {
+                            deadlib_present::actors::MeshEnvironment::sphere_map(
+                                None,
+                                deadlib_present::actors::MeshSphereMap {
+                                    camera: None,
+                                    transform: *local_transform,
+                                    additive_texture: None,
+                                    additive_uv: [0.0, 0.0, 1.0, 1.0],
+                                },
+                            )
                         }
                     });
                     environment.sampler = Some(deadlib_render_core::MeshSampler::Override {
@@ -9397,7 +9405,7 @@ fn append_song_lua_noteskin_actors<S: NoteskinSlot + Clone>(
                             else {
                                 return None;
                             };
-                            let rect = environment.additive_uv;
+                            let rect = environment.additive_uv();
                             let scale = [rect[2] - rect[0], rect[3] - rect[1]];
                             let shift = std::array::from_fn(|axis| {
                                 uv_tex_shift[axis] / uv_scale[axis] * scale[axis]
@@ -9428,8 +9436,10 @@ fn append_song_lua_noteskin_actors<S: NoteskinSlot + Clone>(
                 } else {
                     INVALID_TMESH_CACHE_KEY
                 };
-                if let Some(environment) = environment {
-                    environment.additive_texture = None;
+                if let Some(environment) = environment
+                    && let Some(sphere) = environment.sphere.as_deref_mut()
+                {
+                    sphere.additive_texture = None;
                 }
                 if model_passes && (idx != 0 || (glow_pass && tint[3] > 0.0)) {
                     *pass_blend = BlendMode::Alpha;
@@ -10590,13 +10600,9 @@ fn song_lua_projected_mesh_actor_from_grid(
     if let Some(scratch) = scratch {
         return Actor::ReusableTexturedMesh {
             vertex_color_encoding: Default::default(),
-            environment: Some(deadlib_present::actors::MeshEnvironment {
-                sampler: Some(params.sampler),
-                camera: None,
-                transform: Matrix4::IDENTITY,
-                additive_texture: None,
-                additive_uv: [0.0, 0.0, 1.0, 1.0],
-            }),
+            environment: Some(deadlib_present::actors::MeshEnvironment::sampler_only(
+                Some(params.sampler),
+            )),
             align: [0.0, 0.0],
             offset: [0.0, 0.0],
             world_z: params.world_z,
@@ -10630,13 +10636,9 @@ fn song_lua_projected_mesh_actor_from_grid(
     append_projected_mesh_vertices(grid, width, height, edge_fade, colors, &mut vertices);
     Actor::TexturedMesh {
         vertex_color_encoding: Default::default(),
-        environment: Some(deadlib_present::actors::MeshEnvironment {
-            sampler: Some(params.sampler),
-            camera: None,
-            transform: Matrix4::IDENTITY,
-            additive_texture: None,
-            additive_uv: [0.0, 0.0, 1.0, 1.0],
-        }),
+        environment: Some(deadlib_present::actors::MeshEnvironment::sampler_only(
+            Some(params.sampler),
+        )),
         align: [0.0, 0.0],
         offset: [0.0, 0.0],
         world_z: params.world_z,
@@ -11852,8 +11854,8 @@ fn build_song_lua_overlay_actor_with_scratch<S: NoteskinSlot + Clone>(
                     });
                     Actor::ReusableTexturedMesh {
                         vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageMultiVertex,
-                        environment: Some(deadlib_present::actors::MeshEnvironment {
-                            sampler: Some(deadlib_render_core::MeshSampler::Override {
+                        environment: Some(deadlib_present::actors::MeshEnvironment::sampler_only(
+                            Some(deadlib_render_core::MeshSampler::Override {
                                 filter: if state.texture_filtering {
                                     deadlib_render_core::SamplerFilter::Linear
                                 } else {
@@ -11865,11 +11867,7 @@ fn build_song_lua_overlay_actor_with_scratch<S: NoteskinSlot + Clone>(
                                     deadlib_render_core::SamplerWrap::Clamp
                                 },
                             }),
-                            camera: None,
-                            transform: Matrix4::IDENTITY,
-                            additive_texture: None,
-                            additive_uv: [0.0, 0.0, 1.0, 1.0],
-                        }),
+                        )),
                         align: [0.0, 0.0],
                         offset: [0.0; 2],
                         world_z: 0.0,
@@ -11897,8 +11895,8 @@ fn build_song_lua_overlay_actor_with_scratch<S: NoteskinSlot + Clone>(
                     let mesh = song_lua_actor_multi_vertex_textured_mesh(vertices);
                     Actor::TexturedMesh {
                         vertex_color_encoding: deadlib_present::actors::VertexColorEncoding::RageMultiVertex,
-                        environment: Some(deadlib_present::actors::MeshEnvironment {
-                            sampler: Some(deadlib_render_core::MeshSampler::Override {
+                        environment: Some(deadlib_present::actors::MeshEnvironment::sampler_only(
+                            Some(deadlib_render_core::MeshSampler::Override {
                                 filter: if state.texture_filtering {
                                     deadlib_render_core::SamplerFilter::Linear
                                 } else {
@@ -11910,11 +11908,7 @@ fn build_song_lua_overlay_actor_with_scratch<S: NoteskinSlot + Clone>(
                                     deadlib_render_core::SamplerWrap::Clamp
                                 },
                             }),
-                            camera: None,
-                            transform: Matrix4::IDENTITY,
-                            additive_texture: None,
-                            additive_uv: [0.0, 0.0, 1.0, 1.0],
-                        }),
+                        )),
                         align: [0.0, 0.0],
                         offset: [0.0; 2],
                         world_z: 0.0,
@@ -12759,12 +12753,10 @@ fn song_lua_overlay_glow_actor_with_static_vertices(
                     environment: environment
                         .as_ref()
                         .and_then(|environment| environment.sampler)
-                        .map(|sampler| deadlib_present::actors::MeshEnvironment {
-                            sampler: Some(sampler),
-                            camera: None,
-                            transform: *local_transform,
-                            additive_texture: None,
-                            additive_uv: [0.0, 0.0, 1.0, 1.0],
+                        .map(|sampler| {
+                            deadlib_present::actors::MeshEnvironment::sampler_with_local_sphere(
+                                Some(sampler),
+                            )
                         }),
                     align: *align,
                     offset: *offset,
@@ -12795,12 +12787,10 @@ fn song_lua_overlay_glow_actor_with_static_vertices(
                     environment: environment
                         .as_ref()
                         .and_then(|environment| environment.sampler)
-                        .map(|sampler| deadlib_present::actors::MeshEnvironment {
-                            sampler: Some(sampler),
-                            camera: None,
-                            transform: *local_transform,
-                            additive_texture: None,
-                            additive_uv: [0.0, 0.0, 1.0, 1.0],
+                        .map(|sampler| {
+                            deadlib_present::actors::MeshEnvironment::sampler_with_local_sphere(
+                                Some(sampler),
+                            )
                         }),
                     align: *align,
                     offset: *offset,
@@ -12836,12 +12826,10 @@ fn song_lua_overlay_glow_actor_with_static_vertices(
                     environment: environment
                         .as_ref()
                         .and_then(|environment| environment.sampler)
-                        .map(|sampler| deadlib_present::actors::MeshEnvironment {
-                            sampler: Some(sampler),
-                            camera: None,
-                            transform: *local_transform,
-                            additive_texture: None,
-                            additive_uv: [0.0, 0.0, 1.0, 1.0],
+                        .map(|sampler| {
+                            deadlib_present::actors::MeshEnvironment::sampler_with_local_sphere(
+                                Some(sampler),
+                            )
                         }),
                     align: *align,
                     offset: *offset,
@@ -12909,12 +12897,10 @@ fn song_lua_overlay_glow_actor_with_static_vertices(
                 environment: environment
                     .as_ref()
                     .and_then(|environment| environment.sampler)
-                    .map(|sampler| deadlib_present::actors::MeshEnvironment {
-                        sampler: Some(sampler),
-                        camera: None,
-                        transform: *local_transform,
-                        additive_texture: None,
-                        additive_uv: [0.0, 0.0, 1.0, 1.0],
+                    .map(|sampler| {
+                        deadlib_present::actors::MeshEnvironment::sampler_with_local_sphere(Some(
+                            sampler,
+                        ))
                     }),
                 vertex_color_encoding: *vertex_color_encoding,
                 align: *align,

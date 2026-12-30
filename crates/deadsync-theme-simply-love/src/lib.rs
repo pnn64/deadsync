@@ -81,6 +81,26 @@ impl deadsync_theme::color::ThemeJudgmentPalette for SimplyLoveTheme {
     const JUDGMENT_PRESET: deadsync_theme::color::JudgmentPalettePreset = color::JUDGMENT_PRESET;
 }
 
+impl deadsync_theme::color::ThemePalette for SimplyLoveTheme {
+    const JUDGMENT_RGBA: [[f32; 4]; 6] = color::JUDGMENT_RGBA;
+
+    fn accent_rgba(active_color_index: i32) -> [f32; 4] {
+        color::simply_love_rgba(active_color_index)
+    }
+
+    fn underglow_rgba(active_color_index: i32, lone_pad: bool) -> [[f32; 4]; 2] {
+        color::underglow_rgba(active_color_index, lone_pad)
+    }
+
+    fn difficulty_rgba(
+        difficulty_name: &str,
+        active_color_index: i32,
+        scheme: deadsync_theme::color::DifficultyColorScheme,
+    ) -> [f32; 4] {
+        color::difficulty_rgba_with_scheme(difficulty_name, active_color_index, scheme)
+    }
+}
+
 impl deadsync_theme::ThemeResources for SimplyLoveTheme {
     const SOUNDS: deadsync_theme::ThemeSounds = deadsync_theme::ThemeSounds {
         effects: SFX_PATHS,
@@ -90,6 +110,10 @@ impl deadsync_theme::ThemeResources for SimplyLoveTheme {
     fn asset_manifest()
     -> deadsync_theme::ThemeAssetManifest<impl Iterator<Item = deadlib_assets::TextureAssetSpec>> {
         asset_manifest()
+    }
+
+    fn bundled_music_paths() -> impl Iterator<Item = &'static str> {
+        resources::bundled_music_asset_paths()
     }
 }
 
