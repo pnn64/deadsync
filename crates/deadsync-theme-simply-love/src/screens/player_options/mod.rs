@@ -14,7 +14,7 @@ use deadlib_present::actors::Actor;
 use deadlib_present::space::{
     screen_center_x, screen_center_y, screen_height, screen_width, widescale,
 };
-use deadsync_assets::noteskin::{self, NUM_QUANTIZATIONS, NoteAnimPart, Noteskin, SpriteSlot};
+use deadsync_assets::noteskin::{self, NUM_QUANTIZATIONS, NoteAnimPart, Noteskin};
 use deadsync_chart::{ChartData, SongData};
 use deadsync_profile_gameplay::stage_charts::stage_difficulty_indices;
 use deadsync_profile_gameplay::stage_options::PlayerOptionsView;
@@ -309,17 +309,7 @@ pub fn retain_noteskin_previews(state: &mut State, requests: &[NoteskinPreviewRe
 
 /// Collect the source textures needed by the requested animated components.
 pub fn noteskin_preview_textures(skin: &Noteskin, parts: u16) -> Vec<(Arc<str>, bool)> {
-    let mut textures = HashMap::<Arc<str>, bool>::new();
-    for part in 0..11 {
-        if parts & (1 << part) != 0 {
-            for (key, model) in preview_textures(skin, part) {
-                *textures.entry(key).or_default() |= model;
-            }
-        }
-    }
-    let mut textures: Vec<_> = textures.into_iter().collect();
-    textures.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    textures
+    deadsync_assets::noteskin_preview::player_options_preview_textures(skin, parts)
 }
 
 fn init_state(

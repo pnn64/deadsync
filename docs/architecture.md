@@ -29,10 +29,12 @@ Evaluation, attract, and chat presentations. `OpenItgTheme` and
 `StepManiaTheme` each supply their own native startup loading screen
 (`OpenItgStartup`, `StepManiaStartup`). Shared Pump/Dance menu-action mapping
 lives in `deadsync-input::menu_action` rather than in theme service-screen
-mounts, and canonical preview-field noteskin inspection (`PreviewSkinModels`,
-`preview_skin_models`, `preview_skin_textures`) lives in
-`deadsync-assets::noteskin_preview` so the shell's chart-preview loader works
-directly without theme callbacks or type erasure. Host diagnostic and system
+mounts, and canonical preview noteskin inspection (`PreviewSkinModels`,
+`preview_skin_models`, `preview_skin_textures`, `preview_arrows`,
+`preview_part_textures`, `player_options_preview_textures`) lives in
+`deadsync-assets::noteskin_preview` so the shell's chart-preview and
+Player Options preview loaders work directly without theme callbacks or type
+erasure. Host diagnostic and system
 overlays (FPS/timing stats, frame-stats histogram, build-version watermark,
 and system message toast), host language lookup (`Arc<LanguageBundle>`), and
 the theme-neutral pre-song selection flow and profile picker controllers

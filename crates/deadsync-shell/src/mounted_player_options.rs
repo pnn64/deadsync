@@ -20,15 +20,12 @@ use deadsync_theme::player_options::{
 use std::any::Any;
 use std::sync::Arc;
 
-pub type NoteskinPreviewTexturesFn = fn(&Noteskin, u16) -> Vec<(Arc<str>, bool)>;
-
 #[derive(Clone, Copy)]
 pub struct PlayerOptionsEditorMount {
     pub init: fn(
         PlayerOptionsEntry<Screen, PlayerOptionsView>,
         &Config,
     ) -> Box<dyn PlayerOptionsEditorRuntime>,
-    pub noteskin_textures: NoteskinPreviewTexturesFn,
 }
 
 pub fn mount_player_options_editor<T>(
@@ -212,7 +209,6 @@ type Layout = Box<dyn PlayerOptionsLayout<Actor, TextContent>>;
 pub(crate) struct PlayerOptionsState {
     editor: Box<dyn PlayerOptionsEditorRuntime>,
     layout: Option<Layout>,
-    noteskin_textures: NoteskinPreviewTexturesFn,
 }
 
 impl PlayerOptionsState {
@@ -227,19 +223,11 @@ impl PlayerOptionsState {
         if let Some(layout) = &layout {
             editor.set_viewport(layout.viewport());
         }
-        Self {
-            editor,
-            layout,
-            noteskin_textures: mount.noteskin_textures,
-        }
+        Self { editor, layout }
     }
 
     pub(crate) fn refresh_visual_policy(&mut self, config: &Config) {
         self.editor.refresh_visual_policy(config);
-    }
-
-    pub(crate) fn noteskin_textures_fn(&self) -> NoteskinPreviewTexturesFn {
-        self.noteskin_textures
     }
 
     pub(crate) fn prepare(&mut self, assets: &RenderAssets) {

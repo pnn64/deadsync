@@ -6,11 +6,11 @@
 //! Existing session textures are borrowed and never counted as eviction candidates.
 
 use crate::graphics::RenderAssets;
-use crate::mounted_player_options::NoteskinPreviewTexturesFn;
 use crate::player_options::PlayerOptionsState;
 use deadlib_render::Backend;
 use deadlib_render_core::SamplerDesc;
 use deadsync_assets::noteskin::{self, Noteskin, Style};
+use deadsync_assets::noteskin_preview;
 use deadsync_noteskin::pack::InstalledPack;
 use deadsync_theme::player_options::{
     NoteskinPreviewPriority, NoteskinPreviewRequest,
@@ -36,20 +36,20 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn set_parts(&mut self, parts: u16, noteskin_textures: NoteskinPreviewTexturesFn) {
+    fn set_parts(&mut self, parts: u16) {
         let parts = parts & self.loaded_parts;
         if self.parts == parts {
             return;
         }
         self.parts = parts;
-        self.textures = noteskin_textures(&self.skin, parts);
+        self.textures = noteskin_preview::player_options_preview_textures(&self.skin, parts);
         self.components.clear();
         for part in 0..11 {
             let bit = 1 << part;
             if parts & bit != 0 {
                 self.components.push((
                     bit,
-                    noteskin_textures(&self.skin, bit)
+                    noteskin_preview::player_options_preview_textures(&self.skin, bit)
                         .into_iter()
                         .map(|(key, _)| key)
                         .collect(),
@@ -130,8 +130,7 @@ impl Service {
             self.idle();
             return;
         };
-        let noteskin_textures = state.noteskin_textures_fn();
-        self.update_cache(cols, noteskin_textures, assets, backend);
+        self.update_cache(cols, assets, backend);
         state.retain_noteskin_previews(&self.requests);
         for request in &self.requests {
             if request.priority == NoteskinPreviewPriority::Nearby {
@@ -150,7 +149,6 @@ impl Service {
     fn update_cache(
         &mut self,
         cols: usize,
-        noteskin_textures: NoteskinPreviewTexturesFn,
         assets: &mut RenderAssets,
         backend: &mut Backend,
     ) {
@@ -194,7 +192,7 @@ impl Service {
         for request in &self.requests {
             if let Some(runtime) = self.runtimes.get_mut(&request.name) {
                 runtime.used = self.tick;
-                runtime.set_parts(request.parts, noteskin_textures);
+                runtime.set_parts(request.parts);
                 for (key, _) in &runtime.textures {
                     if let Some(resident) = self.resident.get_mut(key) {
                         resident.used = self.tick;
@@ -211,11 +209,11 @@ impl Service {
             self.failed_textures
                 .retain(|key| self.wanted_textures.contains(key));
         }
-        self.poll(noteskin_textures, assets, backend);
+        self.poll(assets, backend);
         // Cache state may have changed after receiving a runtime or uploading a
         // texture. Publish only complete components; no render-thread miss loads.
         while self.pending.len() < MAX_JOBS {
-            let Some(work) = self.next_work(noteskin_textures, assets) else {
+            let Some(work) = self.next_work(assets) else {
                 break;
             };
             self.start(work);
@@ -224,7 +222,6 @@ impl Service {
 
     fn next_work(
         &mut self,
-        noteskin_textures: NoteskinPreviewTexturesFn,
         assets: &RenderAssets,
     ) -> Option<Work> {
         for request in &self.requests {
@@ -243,7 +240,7 @@ impl Service {
                 ));
             }
             if let Some(runtime) = runtime {
-                runtime.set_parts(request.parts, noteskin_textures);
+                runtime.set_parts(request.parts);
                 for (key, model) in &runtime.textures {
                     if !assets.has_uploaded_texture_key(key)
                         && !self.failed_textures.contains(key)
@@ -311,7 +308,6 @@ impl Service {
 
     fn poll(
         &mut self,
-        noteskin_textures: NoteskinPreviewTexturesFn,
         assets: &mut RenderAssets,
         backend: &mut Backend,
     ) {
@@ -373,7 +369,7 @@ impl Service {
                 };
                 // Publish readiness immediately, even if another focused job
                 // fills the last worker slot before next_work visits this name.
-                runtime.set_parts(requested_parts, noteskin_textures);
+                runtime.set_parts(requested_parts);
                 self.runtimes.insert(name.clone(), runtime);
             }
             (Work::Texture(key, _), Ok(Ready::Texture(image, sampler))) => {
@@ -656,9 +652,8 @@ return Def.Sprite {
             priority: NoteskinPreviewPriority::Visible,
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        let noteskin_textures = <deadsync_theme_simply_love::SimplyLoveTheme as deadsync_theme::player_options::ThemePlayerOptions>::player_options_noteskin_textures;
         loop {
-            service.update_cache(4, noteskin_textures, &mut assets, &mut backend);
+            service.update_cache(4, &mut assets, &mut backend);
             assert!(service.failed_skins.is_empty());
             assert!(service.failed_textures.is_empty());
             if service

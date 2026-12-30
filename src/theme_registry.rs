@@ -19,7 +19,6 @@ use super::mounted_theme::{
 use deadsync_config::theme::ThemeFlag;
 use deadsync_theme::color::ThemePalette;
 use deadsync_theme::evaluation::ThemeEvaluation;
-use deadsync_theme::player_options::ThemePlayerOptions;
 use deadsync_theme::select_music::{ThemeSelectCourse, ThemeSelectMusic};
 use deadsync_theme::{Theme, ThemeResources, ThemeTransitionAudio, ThemeTransitions};
 use deadsync_theme_openitg::{
@@ -367,7 +366,6 @@ const BASE_PLAYER_OPTIONS_EDITOR: PlayerOptionsEditorMount = PlayerOptionsEditor
             SimplyLoveVisualPolicyView::from_config,
         )
     },
-    noteskin_textures: <SimplyLoveTheme as ThemePlayerOptions>::player_options_noteskin_textures,
 };
 
 const BASE_EVALUATION: EvaluationMount = EvaluationMount {

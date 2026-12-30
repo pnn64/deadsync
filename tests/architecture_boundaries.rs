@@ -2968,8 +2968,7 @@ fn manage_local_profiles_import_execution_is_shell_owned() {
     let theme = root.join("crates/deadsync-theme-simply-love");
     let theme_manifest = read_source(theme.join("Cargo.toml"))
         .expect("Simply Love manifest should be readable");
-    let screen = read_source(theme.join("src/screens/manage_local_profiles.rs"))
-        .expect("Manage Local Profiles should be readable");
+    let screen = module_source(&theme.join("src/screens/manage_local_profiles.rs"), false);
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("shared requests should be readable");
     let profile_picker =
@@ -3225,8 +3224,8 @@ fn shared_session_components_use_prepared_screen_state() {
         .expect("mode pads should be readable");
     let lobby_hud = read_source(screens.join("components/shared/lobby_hud.rs"))
         .expect("lobby HUD should be readable");
-    let gameplay_stats = read_source(screens.join("components/gameplay/gameplay_stats.rs"))
-        .expect("gameplay stats should be readable");
+    let gameplay_stats =
+        module_source(&screens.join("components/gameplay/gameplay_stats.rs"), false);
 
     for (name, source) in [
         ("mode pads", mode_pads.as_str()),
@@ -7888,10 +7887,12 @@ fn gameplay_config_and_profile_runtime_is_shell_prepared() {
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
         false,
     );
-    let gameplay_stats = read_source(root.join(
-        "crates/deadsync-theme-simply-love/src/screens/components/gameplay/gameplay_stats.rs",
-    ))
-    .expect("Simply Love Gameplay statistics should be readable");
+    let gameplay_stats = module_source(
+        &root.join(
+            "crates/deadsync-theme-simply-love/src/screens/components/gameplay/gameplay_stats.rs",
+        ),
+        false,
+    );
     let practice =
         read_source(root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"))
             .expect("Simply Love Practice source should be readable");
@@ -8649,8 +8650,7 @@ fn simply_love_three_key_navigation_uses_prepared_policy() {
         "manage_local_profiles.rs",
         "menu.rs",
     ] {
-        let source = read_source(screens.join(screen))
-            .expect("three-key navigation consumer should be readable");
+        let source = module_source(&screens.join(screen), false);
         assert!(
             source.contains("dedicated_three_key_nav"),
             "{screen} must consume prepared three-key navigation policy"
@@ -8952,6 +8952,9 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
         "pub struct PreviewSkinModels",
         "pub fn preview_skin_models(",
         "pub fn preview_skin_textures(",
+        "pub const fn preview_arrows(",
+        "pub fn preview_part_textures(",
+        "pub fn player_options_preview_textures(",
     ] {
         assert!(
             contains_rust(&noteskin_preview, item),
@@ -8961,9 +8964,17 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     let content_browser_mount = production_source(&shell.join("mounted_content_browser.rs"));
     let browser_skin = read_source(shell.join("app/browser_skin.rs"))
         .expect("shell browser skin worker should be readable");
+    let player_options_contract =
+        production_source(&root.join("crates/deadsync-theme/src/player_options.rs"));
+    let player_options_mount = production_source(&shell.join("mounted_player_options.rs"));
+    let option_previews = read_source(shell.join("app/option_previews.rs"))
+        .expect("shell option preview worker should be readable");
     assert!(!content_browser_mount.contains("BrowserSkinMount"));
     assert!(!content_browser_mount.contains("Box<dyn Any + Send>"));
     assert!(!browser_skin.contains("SimplyLoveTheme"));
+    assert!(!player_options_contract.contains("fn player_options_noteskin_textures("));
+    assert!(!player_options_mount.contains("NoteskinPreviewTexturesFn"));
+    assert!(!option_previews.contains("SimplyLoveTheme"));
     assert!(
         contains_rust(native_mount, "post_song: None")
             && !native_mount.contains("BASE_POST_SONG"),

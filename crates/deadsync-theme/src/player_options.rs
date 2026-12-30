@@ -219,10 +219,4 @@ pub trait ThemePlayerOptions: ThemeTransitions {
         _skin: Option<Arc<Self::PlayerOptionsNoteskin>>,
     ) {
     }
-    fn player_options_noteskin_textures(
-        _skin: &Self::PlayerOptionsNoteskin,
-        _parts: u16,
-    ) -> Vec<(Arc<str>, bool)> {
-        Vec::new()
-    }
 }

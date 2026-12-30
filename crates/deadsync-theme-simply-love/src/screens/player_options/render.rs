@@ -1532,22 +1532,8 @@ fn draw_combo_preview(actors: &mut Vec<Actor>, rc: &PreviewCtx, primary_player_i
     }
 }
 
-const DANCE_PREVIEW_ARROWS: [(usize, f32, f32); 4] =
-    [(0, 0.0, -1.5), (1, 1.0, -0.5), (2, 3.0, 0.5), (3, 2.0, 1.5)];
-const PUMP_PREVIEW_ARROWS: [(usize, f32, f32); 5] = [
-    (0, 0.0, -2.0),
-    (1, 1.0, -1.0),
-    (2, 2.0, 0.0),
-    (3, 3.0, 1.0),
-    (4, 4.0, 2.0),
-];
-
 pub(super) const fn preview_arrows(num_cols: usize) -> &'static [(usize, f32, f32)] {
-    if matches!(num_cols, 5 | 10) {
-        &PUMP_PREVIEW_ARROWS
-    } else {
-        &DANCE_PREVIEW_ARROWS
-    }
+    deadsync_assets::noteskin_preview::preview_arrows(num_cols)
 }
 
 fn draw_noteskin_preview(actors: &mut Vec<Actor>, rc: &PreviewCtx, ns: &Noteskin, center_x: f32) {
