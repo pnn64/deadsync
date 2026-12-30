@@ -38,6 +38,10 @@ impl LiveCaseRuntime {
         self.spec.autoplay
     }
 
+    pub(super) const fn vulkan_wait_after_present(&self) -> Option<bool> {
+        self.spec.expected_runtime.vulkan_wait_after_present
+    }
+
     pub(super) fn note_warmup_frame(
         &mut self,
         storage: GameplayStorageSample,

@@ -1084,7 +1084,11 @@ impl SceneRenderer {
                 status
             }
         };
-        r.present_ns = ns(present_start.elapsed());
+        let returned = Instant::now();
+        r.present_ns = ns(returned.duration_since(present_start));
+        if deferred.is_none() && matches!(self.surface, Surface::Window(_)) {
+            r.present_returned_at = Some(returned);
+        }
         if deferred.is_none() && capture {
             self.read_capture()?;
         }

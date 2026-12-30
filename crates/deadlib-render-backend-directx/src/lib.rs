@@ -131,6 +131,8 @@ pub struct FrameReport {
     pub upload_ns: u64,
     pub record_ns: u64,
     pub present_ns: u64,
+    /// Successful window Present only. Offscreen submissions have no timestamp.
+    pub present_returned_at: Option<std::time::Instant>,
     pub retired_serial: Option<u64>,
     pub retired_gpu_ns: Option<u64>,
 }

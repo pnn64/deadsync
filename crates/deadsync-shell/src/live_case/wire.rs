@@ -10,6 +10,8 @@ pub struct ExpectedRuntime {
     pub vsync: bool,
     pub max_fps: u16,
     pub present_mode: String,
+    /// Optional queue wait override for an uncapped Vulkan performance case.
+    pub vulkan_wait_after_present: Option<bool>,
     pub display_mode: String,
     pub display_monitor: usize,
     pub display_name: String,
@@ -28,6 +30,7 @@ json_decode_struct!(deny_unknown impl<'de> ExpectedRuntime, "ExpectedRuntime", {
     vsync: required => "vsync",
     max_fps: required => "max_fps",
     present_mode: required => "present_mode",
+    vulkan_wait_after_present: optional => "vulkan_wait_after_present",
     display_mode: required => "display_mode",
     display_monitor: required => "display_monitor",
     display_name: required => "display_name",
@@ -48,6 +51,9 @@ impl Encode for ExpectedRuntime {
             object.field_name(json_field!("vsync"), &self.vsync);
             object.field_name(json_field!("max_fps"), &self.max_fps);
             object.field_name(json_field!("present_mode"), &self.present_mode);
+            if let Some(wait) = self.vulkan_wait_after_present {
+                object.field_name(json_field!("vulkan_wait_after_present"), &wait);
+            }
             object.field_name(json_field!("display_mode"), &self.display_mode);
             object.field_name(json_field!("display_monitor"), &self.display_monitor);
             object.field_name(json_field!("display_name"), &self.display_name);

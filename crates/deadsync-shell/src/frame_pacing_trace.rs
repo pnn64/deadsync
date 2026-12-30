@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 mod raw;
 mod wire;
-pub(crate) use raw::write_frames;
+pub(crate) use raw::{FrameClockSample, write_frames};
 pub(crate) use wire::GameplayPacingReport;
 use wire::{NamedPhaseTail, PhaseTail, StorageSlotReport};
 
@@ -39,6 +39,7 @@ const PHASE_NAMES: [&str; PHASE_COUNT] = [
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GameplayPacingPhases {
+    pub(crate) clock: FrameClockSample,
     pub maintenance_us: u32,
     pub actor_build_us: u32,
     pub build_screen_us: u32,
@@ -891,6 +892,7 @@ mod tests {
             2_500,
             draw,
             GameplayPacingPhases {
+                clock: FrameClockSample::default(),
                 maintenance_us: 350,
                 actor_build_us: 400,
                 build_screen_us: 600,

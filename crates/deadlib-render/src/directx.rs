@@ -549,6 +549,7 @@ impl State {
         };
         let r = match outcome {
             FrameOutcome::Submitted(r) => {
+                stats.present_returned_at = r.present_returned_at;
                 stats.present_stats.submitted_present_id = serial_id(r.serial);
                 if self.requested {
                     self.requested = false;

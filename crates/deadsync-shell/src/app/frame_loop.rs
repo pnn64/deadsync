@@ -223,6 +223,8 @@ impl App {
         redraw_request_reason: &'static str,
     ) {
         let prev_frame_end = self.state.shell.last_frame_end_time;
+        // A transition or lobby-only update can skip the audio sample.
+        self.state.screens.gameplay_telemetry.frame_clock = None;
         let pre_redraw_gap_us = elapsed_us_between(redraw_started, prev_frame_end);
         let delta_time = redraw_started
             .duration_since(self.state.shell.last_frame_time)
@@ -929,19 +931,36 @@ impl App {
             text_layout,
         };
 
-        let apply_present_back_pressure = self.apply_present_back_pressure();
+        let apply_present_back_pressure = self
+            .live_case
+            .as_ref()
+            .and_then(|case| case.vulkan_wait_after_present())
+            .unwrap_or_else(|| self.apply_present_back_pressure());
+        let mut clock = crate::frame_pacing_trace::FrameClockSample::default();
         let mut capture_screenshot = false;
         if let Some(backend) = &mut self.backend {
             if self.state.shell.screenshot.pending() {
                 backend.request_screenshot();
             }
             let draw_started = collect_phase_timings.then(Instant::now);
+            let capture_clock = self.state.shell.gameplay_pacing_trace.capture_active();
             match backend.draw(
                 &screen,
                 self.asset_manager.textures(),
                 apply_present_back_pressure,
             ) {
                 Ok(stats) => {
+                    if capture_clock && let Some(started) = draw_started {
+                        let returned = Instant::now();
+                        let host_ns = deadlib_platform::host_time::now_nanos();
+                        clock = crate::frame_pacing_trace::FrameClockSample::new(
+                            self.state.screens.gameplay_telemetry.frame_clock,
+                            started,
+                            returned,
+                            host_ns,
+                            &stats,
+                        );
+                    }
                     draw_stats = stats;
                     self.state.shell.current_frame_vpf = stats.vertices;
                     self.state.shell.last_present_stats = stats.present_stats;
@@ -1073,6 +1092,7 @@ impl App {
             draw_us,
             draw_stats,
             GameplayPacingPhases {
+                clock,
                 maintenance_us,
                 actor_build_us,
                 build_screen_us,

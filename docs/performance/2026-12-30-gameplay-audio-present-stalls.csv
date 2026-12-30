@@ -1,0 +1,11 @@
+case,frame,song_s,present_ms,draw_ms,next_display_error_ms,recovery_ms
+current-1-Vulkan-immediate,4204,-2.92421,44.809,44.953,20.0,52.4812
+current-1-Vulkan-immediate,8867,0.16321,31.976,32.105,15.862,47.7464
+current-2-Vulkan-immediate,4396,-2.91978,43.282,43.4,20.0,52.4512
+current-2-Vulkan-immediate,9391,0.18807,28.932,29.108,12.697,44.373
+current-3-Vulkan-immediate,4254,-2.86479,46.471,46.683,20.0,52.3467
+current-3-Vulkan-immediate,9120,0.24512,27.441,27.642,11.544,42.546
+current-long-Vulkan-immediate,4226,-2.82154,40.82,41.029,20.0,52.2646
+current-long-Vulkan-immediate,8873,0.26837,29.989,30.126,13.762,46.0714
+current-240-Vulkan-immediate,435,-2.89728,36.283,36.474,20.0,54.8633
+current-240-Vulkan-immediate,1171,0.19855,24.862,25.007,8.864,41.13

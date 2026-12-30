@@ -585,6 +585,7 @@ pub(super) struct Stats {
     pub(super) acquire_ns: u64,
     pub(super) submit_ns: u64,
     pub(super) present_ns: u64,
+    pub(super) present_returned_at: Option<Instant>,
     pub(super) wait_ns: u64,
     pub(super) submission: u64,
     pub(super) completed: u64,
@@ -1077,6 +1078,7 @@ impl NativeClear {
             PresentOutcome::Lost => stats.lost = true,
         }
         let after_present = Instant::now();
+        stats.present_returned_at = stats.presented.then_some(after_present);
         stats.present_ns = after_present.duration_since(present_started).as_nanos() as u64;
         if pressure || capture {
             assert!(self.queue.wait(stats.submission, u64::MAX)?);

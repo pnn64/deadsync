@@ -257,6 +257,7 @@ fn draw_stats(s: Stats) -> DrawStats {
         acquire_us: us(s.acquire_ns),
         submit_us: us(s.submit_ns),
         present_us: us(s.present_ns),
+        present_returned_at: s.present_returned_at,
         gpu_wait_us: us(s.wait_ns),
         backend_setup_us: us(s.setup_ns),
         backend_prepare_us: us(s.prepare_ns),

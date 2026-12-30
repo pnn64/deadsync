@@ -1621,7 +1621,8 @@ impl SceneRenderer {
             self.poisoned = true;
             return Err(e);
         }
-        let present_ns = nanos(swap_start.elapsed());
+        let swap_returned_at = Instant::now();
+        let present_ns = nanos(swap_returned_at.duration_since(swap_start));
         self.serial = serial;
         self.next = (slot_index + 1) % self.cfg.slots;
         Ok(FrameOutcome::Presented(FrameReport {
@@ -1633,6 +1634,7 @@ impl SceneRenderer {
             upload_ns,
             record_ns,
             present_ns,
+            swap_returned_at,
             retired_gpu_ns: gpu,
         }))
     }

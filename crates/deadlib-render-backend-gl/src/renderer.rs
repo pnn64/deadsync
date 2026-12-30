@@ -718,7 +718,8 @@ impl Renderer {
             self.poisoned = true;
             return Err(e);
         }
-        let present_ns = nanos(start.elapsed());
+        let swap_returned_at = Instant::now();
+        let present_ns = nanos(swap_returned_at.duration_since(start));
         self.serial = self.serial.wrapping_add(1);
         self.next = (slot_index + 1) % self.cfg.slots;
         Ok(FrameOutcome::Presented(FrameReport {
@@ -730,6 +731,7 @@ impl Renderer {
             upload_ns,
             record_ns,
             present_ns,
+            swap_returned_at,
             retired_gpu_ns,
         }))
     }

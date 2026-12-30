@@ -83,6 +83,7 @@ pub struct FrameReport {
     pub upload_ns: u64,
     pub record_ns: u64,
     pub present_ns: u64,
+    pub swap_returned_at: std::time::Instant,
     /// Time elapsed in a prior submission when its slot was recycled.
     pub retired_gpu_ns: Option<u64>,
 }

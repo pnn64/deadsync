@@ -1021,6 +1021,9 @@ pub struct PresentStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DrawStats {
+    /// CPU return from a successful presentation call, before any subsequent
+    /// queue wait. This is not a GPU completion or display timestamp.
+    pub present_returned_at: Option<std::time::Instant>,
     /// A bounded presentation attempt deliberately skipped a busy GPU slot.
     pub present_deferred: bool,
     pub vertices: u32,

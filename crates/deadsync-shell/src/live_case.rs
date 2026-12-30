@@ -252,6 +252,13 @@ fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
         return Err("chart_hashes entries must be 16-digit chart hashes".to_owned());
     }
     let runtime = &manifest.expected_runtime;
+    if runtime.vulkan_wait_after_present.is_some()
+        && (runtime.vsync
+            || runtime.max_fps != 0
+            || !runtime.renderer.eq_ignore_ascii_case("Vulkan"))
+    {
+        return Err("vulkan_wait_after_present requires uncapped Vulkan with VSync off".to_owned());
+    }
     if [
         runtime.renderer.as_str(),
         runtime.present_mode.as_str(),

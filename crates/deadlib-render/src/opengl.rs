@@ -553,6 +553,7 @@ impl State {
                 stats.backend_upload_us = ns_us(r.upload_ns);
                 stats.backend_record_us = ns_us(r.record_ns);
                 stats.present_us = ns_us(r.present_ns);
+                stats.present_returned_at = Some(r.swap_returned_at);
                 // Serial denotes submission only. GL provides no portable
                 // actual present-completion timestamp or WSI image count.
                 stats.present_stats.submitted_present_id = r.serial as u32;

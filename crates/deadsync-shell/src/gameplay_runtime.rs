@@ -428,6 +428,8 @@ fn update_smx_sensor_view(
 const SMX_SAMPLE_INTERVAL: f32 = 1.0 / 60.0;
 
 pub(crate) struct GameplayTelemetryCursor {
+    /// Host and song times of the audio snapshot passed to this frame's update.
+    pub(crate) frame_clock: Option<(u64, i64)>,
     smx_elapsed: f32,
     smx_views: [Option<SmxSensorPadView>; MAX_PLAYERS],
     heart_rate_generation: (u64, u64),
@@ -436,6 +438,7 @@ pub(crate) struct GameplayTelemetryCursor {
 impl Default for GameplayTelemetryCursor {
     fn default() -> Self {
         Self {
+            frame_clock: None,
             smx_elapsed: SMX_SAMPLE_INTERVAL,
             smx_views: [None; MAX_PLAYERS],
             heart_rate_generation: (u64::MAX, u64::MAX),
@@ -711,9 +714,14 @@ where
     let previous_song_lua_time = state.current_music_time_display();
     let stage = &mut state.stage;
     let presentation = &mut state.presentation;
+    let frame_audio = snapshot(music_clock);
+    let clock = frame_audio.stream_clock;
+    telemetry.frame_clock = clock
+        .has_music_mapping
+        .then_some((clock.valid_at_host_nanos, clock.music_nanos));
     stage.update(
         delta_time,
-        snapshot(music_clock),
+        frame_audio,
         deadlib_platform::uptime::since_start(std::time::Instant::now()).as_secs_f64(),
         deadlib_platform::host_time::now_nanos,
         crate::navigation::song_lua_presentation_screen,
