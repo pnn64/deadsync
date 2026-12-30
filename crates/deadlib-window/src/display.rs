@@ -194,7 +194,7 @@ pub fn resolve_monitor(
     (handle, count, clamped)
 }
 
-/// Center the window on the given monitor, clamped to the monitor's bounds.
+/// Center the requested client area on the given monitor, clamped to its bounds.
 #[must_use]
 pub fn default_window_position(
     width: u32,
@@ -222,6 +222,46 @@ pub fn default_window_position(
     let x = center_x.clamp(min_x, max_x);
     let y = center_y.clamp(min_y, max_y);
     Some(PhysicalPosition::new(x, y))
+}
+
+fn centered_outer_position(
+    window: &crate::window::Window,
+    width: u32,
+    height: u32,
+    monitor: Option<MonitorHandle>,
+) -> Option<PhysicalPosition<i32>> {
+    #[cfg(windows)]
+    {
+        let top = monitor.as_ref()?.position().y;
+        let target = default_window_position(width, height, monitor)?;
+        Some(window.outer_position_for_client(target, top))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        default_window_position(width, height, monitor)
+    }
+}
+
+/// Place a new or restored window when there is no saved outer position.
+pub fn center_window(
+    window: &crate::window::Window,
+    width: u32,
+    height: u32,
+    monitor: Option<MonitorHandle>,
+) {
+    if let Some(position) = centered_outer_position(window, width, height, monitor) {
+        window.set_outer_position(position);
+    }
+}
+
+/// Preserve automatic centering across an in-game resolution change only
+/// while the window is still at its default position.
+#[cfg(windows)]
+pub fn window_is_centered(window: &crate::window::Window, monitor: Option<MonitorHandle>) -> bool {
+    let size = window.inner_size();
+    centered_outer_position(window, size.width, size.height, monitor)
+        .is_some_and(|position| window.outer_position().is_ok_and(|outer| outer == position))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

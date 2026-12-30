@@ -202,6 +202,70 @@ fn icon_validation_and_monitor_modes() {
 }
 
 #[test]
+fn frame_offsets_are_relative_to_the_selected_monitor() {
+    let target = PhysicalPosition::new(-1920, -240);
+    for (border, caption) in [(8, 31), (12, 47), (16, 62)] {
+        let offset = POINT {
+            x: -border,
+            y: -caption,
+        };
+        assert_eq!(
+            window::client_to_outer_position(target, offset, target.y),
+            PhysicalPosition::new(target.x - border, target.y)
+        );
+        assert_eq!(
+            window::client_to_outer_position(target, offset, -1080),
+            PhysicalPosition::new(target.x - border, target.y - caption)
+        );
+    }
+}
+
+#[test]
+fn center_window_uses_client_coordinates_and_keeps_the_title_bar_reachable() {
+    struct App;
+    impl ApplicationHandler for App {
+        fn resumed(&mut self, loop_: &ActiveEventLoop) {
+            let monitor = loop_.primary_monitor().unwrap();
+            let origin = monitor.position();
+            let size = monitor.size();
+            let saved = PhysicalPosition::new(origin.x + 40, origin.y + 40);
+            let window = loop_
+                .create_window(
+                    Window::default_attributes()
+                        .with_visible(false)
+                        .with_position(saved)
+                        .with_inner_size(PhysicalSize::new(640, 360)),
+                )
+                .unwrap();
+            assert_eq!(window.outer_position().unwrap(), saved);
+            let RawWindowHandle::Win32(raw) = window.window_handle().unwrap().as_raw() else {
+                panic!()
+            };
+            let hwnd = raw.hwnd.get() as HWND;
+            window.request_inner_size(size);
+            crate::display::center_window(&window, size.width, size.height, Some(monitor.clone()));
+            let mut point = POINT {
+                x: origin.x,
+                y: origin.y,
+            };
+            assert_ne!(unsafe { ScreenToClient(hwnd, &mut point) }, 0);
+            assert_eq!(point.x, 0);
+            assert_eq!(window.outer_position().unwrap().y, origin.y);
+            assert_eq!(window.inner_size(), size);
+            assert_eq!(window.current_monitor(), Some(monitor));
+            loop_.exit();
+        }
+        fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent<'_>) {}
+    }
+    EventLoop::builder()
+        .with_any_thread(true)
+        .build()
+        .unwrap()
+        .run_app(&mut App)
+        .unwrap();
+}
+
+#[test]
 fn borderless_monitor_bounds_and_windowed_restore() {
     struct App;
     impl ApplicationHandler for App {

@@ -60,6 +60,41 @@ resolution or a smaller window fully contained on one display.
 This finding alone cannot account
 for reports from players already on a single display or in fullscreen.
 
+## Verifying the default position fix
+
+The Windows build now measures the client offset on the hidden window
+after creation, using the frame at the selected monitor's DPI. It centers
+the client horizontally and keeps the top of the frame on screen so the
+title bar remains accessible. A full-height window can still extend below
+the display. Saved positions take precedence. In-game resolution changes
+retain automatic centering only if the previous window was centered.
+
+The [before and after captures](2026-12-30-window-centering.csv) used
+the same 1920 × 1080 client, Vulkan Mailbox, VSync off, uncapped FPS and
+32,000 draws per launch. The benchmark recorded the window's initial
+position and checked it every second without moving it. Each row covers
+seconds 2 through 14 of the same chart, excluding the endpoint.
+
+| Build in launch order | Client origin | Irregular intervals (>1 ms) | p95 gap error (ms) | p95 motion error (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Original | (8, 31) | 963 / 2,879 | 1.807 | 2.027 |
+| Centered | (0, 31) | 0 / 2,879 | 0.077 | 0.668 |
+| Centered | (0, 31) | 0 / 2,879 | 0.072 | 0.662 |
+| Original | (8, 31) | 910 / 2,879 | 1.914 | 2.105 |
+
+These four runs isolate the startup change. The borderless control
+opened at (0, 0) and had zero irregular intervals. After adding support
+for in-game resolution changes, the final build opened at (0, 31) in
+windowed mode and (0, 0) in Exclusive. Neither run had a display interval
+off by more than 1 ms. Their p95 gap errors were 0.075 and 0.081 ms
+respectively. The CSV identifies each binary by its hash.
+To repeat with each instrumented build, supply its path via `--exe`
+and use a fresh label.
+
+```powershell
+python scripts/benchmark_drift.py startup --size 1920 1080 --observe-client --frames 32000
+```
+
 ## Fullscreen and windowed control runs
 
 | Version | Vulkan | Display setting | Policy | Median sample age (ms) | p95 motion error (ms) | Peak 100 ms shift (ms) |

@@ -510,6 +510,26 @@ impl Window {
             Err(NotSupportedError::last())
         }
     }
+    pub(crate) fn outer_position_for_client(
+        &self,
+        target: PhysicalPosition<i32>,
+        monitor_top: i32,
+    ) -> PhysicalPosition<i32> {
+        let Ok(outer) = self.outer_position() else {
+            return target;
+        };
+        // Express the frame origin relative to the client area. This gives
+        // the signed offset for the actual window style and monitor DPI.
+        let mut offset = POINT {
+            x: outer.x,
+            y: outer.y,
+        };
+        if unsafe { ScreenToClient(self.raw(), &mut offset) } == 0 {
+            return target;
+        }
+        client_to_outer_position(target, offset, monitor_top)
+    }
+
     pub fn request_inner_size(&self, size: impl Into<Size>) -> Option<PhysicalSize<u32>> {
         let size = dpi::physical(size.into(), self.state.dpi.load(Ordering::Relaxed));
         let hwnd = self.raw();
@@ -642,6 +662,19 @@ impl HasDisplayHandle for Window {
             DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
         })
     }
+}
+
+pub(super) fn client_to_outer_position(
+    target: PhysicalPosition<i32>,
+    offset: POINT,
+    monitor_top: i32,
+) -> PhysicalPosition<i32> {
+    // The side frame can extend past the edge without spilling the rendered
+    // image onto another monitor. Keep the title bar reachable at the top.
+    PhysicalPosition::new(
+        target.x.saturating_add(offset.x),
+        target.y.saturating_add(offset.y).max(monitor_top),
+    )
 }
 
 fn client_size(hwnd: HWND) -> PhysicalSize<u32> {

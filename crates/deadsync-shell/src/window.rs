@@ -143,6 +143,11 @@ pub fn create_app_window(
         window.set_fullscreen(fullscreen);
     } else {
         fullscreen_state.restore()?;
+        // The initial position selects the monitor and its DPI. Once the
+        // hidden HWND exists, account for the actual window frame.
+        if config.pending_position.is_none() {
+            display::center_window(&window, config.width, config.height, monitor_handle);
+        }
     }
     // Re-assert the opaque hint so compositors do not apply alpha-based blending.
     window.set_transparent(false);
@@ -195,10 +200,8 @@ pub fn apply_window_display_mode(
                 );
                 if let Some(position) = pending_position.take() {
                     window.set_outer_position(position);
-                } else if let Some(position) =
-                    display::default_window_position(width, height, monitor_handle)
-                {
-                    window.set_outer_position(position);
+                } else {
+                    display::center_window(window, width, height, monitor_handle);
                 }
                 immediate_size
             }
@@ -249,13 +252,22 @@ pub fn apply_window_resolution(
     let (monitor_handle, _, monitor) = display::resolve_monitor(event_loop, change.monitor);
     let immediate_size = if let Some(window) = window {
         match change.display_mode {
-            DisplayMode::Windowed => request_window_size(
-                window,
-                change.backend_type,
-                change.high_dpi,
-                change.width,
-                change.height,
-            ),
+            DisplayMode::Windowed => {
+                #[cfg(windows)]
+                let centered = display::window_is_centered(window, monitor_handle.clone());
+                let size = request_window_size(
+                    window,
+                    change.backend_type,
+                    change.high_dpi,
+                    change.width,
+                    change.height,
+                );
+                #[cfg(windows)]
+                if centered {
+                    display::center_window(window, change.width, change.height, monitor_handle);
+                }
+                size
+            }
             DisplayMode::Fullscreen(fullscreen_type) => {
                 #[cfg(target_os = "windows")]
                 window.set_fullscreen(None);
@@ -348,6 +360,64 @@ const fn set_macos_app_icon() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windowed_resolution_changes_keep_centered_and_manual_positions_distinct() {
+        use deadlib_window::{
+            application::ApplicationHandler, event::WindowEvent, event_loop::EventLoop,
+            window::WindowId,
+        };
+
+        struct App;
+        impl ApplicationHandler for App {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let (monitor, _, _) = display::resolve_monitor(event_loop, 0);
+                let screen = monitor.as_ref().unwrap().size();
+                let window = event_loop
+                    .create_window(Window::default_attributes().with_visible(false))
+                    .unwrap();
+                let mut fullscreen = display::FullscreenState::default();
+                let mut resize = |width, height| {
+                    apply_window_resolution(
+                        Some(&window),
+                        event_loop,
+                        ResolutionChange {
+                            backend_type: BackendType::OpenGL,
+                            high_dpi: true,
+                            width,
+                            height,
+                            refresh_rate_millihertz: 0,
+                            monitor: 0,
+                            display_mode: DisplayMode::Windowed,
+                        },
+                        &mut fullscreen,
+                    )
+                    .unwrap();
+                };
+                let size = window.inner_size();
+                display::center_window(&window, size.width, size.height, monitor.clone());
+                resize(screen.width, screen.height);
+                assert!(display::window_is_centered(&window, monitor.clone()));
+                resize(screen.width / 2, screen.height / 2);
+                assert!(display::window_is_centered(&window, monitor));
+                let mut manual = window.outer_position().unwrap();
+                manual.x += 20;
+                window.set_outer_position(manual);
+                resize(screen.width / 3, screen.height / 3);
+                assert_eq!(window.outer_position().unwrap(), manual);
+                event_loop.exit();
+            }
+
+            fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent<'_>) {}
+        }
+        EventLoop::builder()
+            .with_any_thread(true)
+            .build()
+            .unwrap()
+            .run_app(&mut App)
+            .unwrap();
+    }
 
     #[test]
     fn fullscreen_mode_uses_explicit_or_fallback_type() {
