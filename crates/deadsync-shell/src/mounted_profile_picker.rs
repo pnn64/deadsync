@@ -1,8 +1,10 @@
 //! Connects the installed profile-picker presentation to the shared session flow.
 
 use crate::ThemeScreen as Screen;
+use crate::standard_selection::StandardProfilePicker;
 use deadlib_assets::AssetView;
 use deadlib_present::actors::Actor;
+use deadsync_assets::language::LanguageBundle;
 use deadsync_config::app_config::Config;
 use deadsync_input::InputEvent;
 use deadsync_profile::picker::ProfilePickerView;
@@ -11,8 +13,21 @@ use deadsync_theme::profile_picker::{
     ProfilePickerContext, ProfilePickerScreenView, ThemeProfilePicker,
 };
 
-pub type ProfilePickerFactory =
-    fn(ProfilePickerView, ProfilePickerContext, &Config) -> InstalledProfilePicker;
+pub type ProfilePickerFactory = fn(
+    ProfilePickerView,
+    ProfilePickerContext,
+    &Config,
+    &LanguageBundle,
+) -> InstalledProfilePicker;
+
+pub fn standard_profile_picker(
+    view: ProfilePickerView,
+    context: ProfilePickerContext,
+    _config: &Config,
+    language: &LanguageBundle,
+) -> InstalledProfilePicker {
+    InstalledProfilePicker::standard(view, context, language)
+}
 
 pub struct InstalledProfilePicker {
     picker: Box<dyn ProfilePickerRuntime>,
@@ -45,6 +60,16 @@ impl InstalledProfilePicker {
                 policy,
                 cached_policy,
             }),
+        }
+    }
+
+    pub fn standard(
+        view: ProfilePickerView,
+        context: ProfilePickerContext,
+        language: &LanguageBundle,
+    ) -> Self {
+        Self {
+            picker: Box::new(StandardProfilePicker::new(view, context, language)),
         }
     }
 
@@ -156,5 +181,37 @@ where
             alpha_multiplier,
             self.cached_policy,
         );
+    }
+}
+
+impl ProfilePickerRuntime for StandardProfilePicker {
+    fn refresh_visual_policy(&mut self, _config: &Config) {}
+
+    fn color_index(&self) -> i32 {
+        self.color_index()
+    }
+
+    fn set_color_index(&mut self, color_index: i32) {
+        self.set_color_index(color_index);
+    }
+
+    fn update(&mut self, delta_time: f32) {
+        self.update(delta_time);
+    }
+
+    fn handle_input(&mut self, input: &InputEvent, effects: &mut Vec<AppEffect>) {
+        self.handle_input(input, effects);
+    }
+
+    fn with_view(&self, alpha: f32, draw: &mut dyn FnMut(ProfilePickerScreenView<'_>)) {
+        self.with_view(alpha, draw);
+    }
+
+    fn push_actors(
+        &self,
+        _actors: &mut Vec<Actor>,
+        _assets: &(dyn AssetView + 'static),
+        _alpha_multiplier: f32,
+    ) {
     }
 }

@@ -1347,6 +1347,7 @@ impl ScreensState {
         dedicated_three_key_nav: bool,
         audio_options: AudioOptionsView,
         bookkeeping: crate::coin::Bookkeeping,
+        language: &deadsync_assets::language::LanguageBundle,
         mount: ThemeMount,
     ) -> Self {
         let judgment_preset = mount.palette.judgment_preset;
@@ -1371,14 +1372,20 @@ impl ScreensState {
                 fast_switch: false,
             },
             cfg,
+            language,
         );
 
         let select_flow_view = crate::select_flow::runtime_view();
-        let select_color_state = mount.session_screen_support.show_select_color.then(|| {
-            let mut view = select_flow_view.clone();
-            view.color_index = color_index;
-            (selection_flow_mount.init_color)(view, cfg)
-        });
+        let select_color_state = mount
+            .session_screen_support
+            .show_select_color
+            .then_some(selection_flow_mount.init_color)
+            .flatten()
+            .map(|init_color| {
+                let mut view = select_flow_view.clone();
+                view.color_index = color_index;
+                init_color(view, cfg)
+            });
 
         let arrowcloud_login_state =
             (service_screens_mount.init_arrowcloud_login)(color_index, dedicated_three_key_nav, cfg);
@@ -1397,10 +1404,12 @@ impl ScreensState {
             crate::profile_load::prepare_course_screen(select_course_mount, cfg);
         select_course_state.set_color_index(color_index);
 
-        let mut select_style_state = (selection_flow_mount.init_style)(select_flow_view.clone(), cfg);
+        let mut select_style_state =
+            (selection_flow_mount.init_style)(select_flow_view.clone(), cfg, language);
         select_style_state.set_color_index(color_index);
 
-        let mut select_play_mode_state = (selection_flow_mount.init_mode)(select_flow_view, cfg);
+        let mut select_play_mode_state =
+            (selection_flow_mount.init_mode)(select_flow_view, cfg, language);
         select_play_mode_state.set_color_index(color_index);
 
         let mut profile_load_state = (selection_flow_mount.init_profile_load)(cfg);
@@ -1732,6 +1741,7 @@ impl AppState {
         overlay_mode: u8,
         color_index: i32,
         audio_options: AudioOptionsView,
+        language: &deadsync_assets::language::LanguageBundle,
         theme: ThemeMount,
     ) -> Self {
         let play_style = profile::get_session_play_style();
@@ -1749,6 +1759,7 @@ impl AppState {
             cfg.three_key_navigation && cfg.only_dedicated_menu_buttons,
             audio_options,
             coin.bookkeeping(),
+            language,
             theme,
         );
 
@@ -1769,6 +1780,7 @@ pub struct App {
     theme_resources: ThemeResourcesMount,
     theme_palette: ThemePaletteMount,
     theme_locale: ThemeLocaleMount,
+    language: Arc<deadsync_assets::language::LanguageBundle>,
     loading_label: Arc<str>,
     theme_overlays: ThemeOverlaysMount,
     gameplay_presentation: GameplayPresentationMount,
@@ -2215,7 +2227,7 @@ impl App {
         mut audio: deadsync_audio_stream::AudioControl,
         music_clock: deadsync_audio_stream::MusicClock,
         live_case: Option<crate::live_case::LiveCase>,
-        loading_label: Arc<str>,
+        language: Arc<deadsync_assets::language::LanguageBundle>,
         theme: ThemeMount,
     ) -> Self {
         let backend_type = config.video_renderer;
@@ -2245,6 +2257,7 @@ impl App {
             theme_resources.base_sounds,
             theme_resources.sounds,
         );
+        let loading_label = language.tr_or("Common", "Loading", "Loading");
         let audio_options = audio_requests::options_view(&audio);
         let state = AppState::new(
             &dirs,
@@ -2253,12 +2266,14 @@ impl App {
             overlay_mode,
             color_index,
             audio_options,
+            &language,
             theme,
         );
         Self {
             theme_resources,
             theme_palette,
             theme_locale,
+            language,
             loading_label,
             theme_overlays,
             gameplay_presentation,
@@ -2766,7 +2781,7 @@ pub fn run(
     audio: deadsync_audio_stream::AudioControl,
     music_clock: deadsync_audio_stream::MusicClock,
     live_case: Option<crate::live_case::LiveCase>,
-    loading_label: Arc<str>,
+    language: Arc<deadsync_assets::language::LanguageBundle>,
     mount: impl FnOnce(&config::app_config::Config) -> ThemeMount,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (config_generation, config) = config::runtime::snapshot();
@@ -2784,7 +2799,7 @@ pub fn run(
         audio,
         music_clock,
         live_case,
-        loading_label,
+        language,
         mount(&config),
     );
 

@@ -29,9 +29,9 @@ pub(super) fn execute_options(
     request: OptionsConfigRequest,
     input: &mut deadsync_input::keymap::InputState,
     set_locale: fn(deadsync_assets::language::LanguageBundle),
-) -> Option<std::sync::Arc<str>> {
+) -> Option<std::sync::Arc<deadsync_assets::language::LanguageBundle>> {
     use OptionsConfigRequest as Request;
-    let mut updated_loading_label = None;
+    let mut updated_language = None;
 
     match request {
         Request::Game(flag) => config::runtime_update::update_game_flag(flag),
@@ -40,12 +40,7 @@ pub(super) fn execute_options(
             config::runtime_update::update_language_flag(flag);
             let locale = deadsync_assets::language::resolve_locale(flag);
             let bundle = deadsync_assets::language::load(&locale);
-            updated_loading_label = Some(
-                bundle
-                    .lookup("Common", "Loading")
-                    .cloned()
-                    .unwrap_or_else(|| std::sync::Arc::from("Loading")),
-            );
+            updated_language = Some(std::sync::Arc::new(bundle.clone()));
             set_locale(bundle);
         }
         Request::LogLevel(level) => config::runtime_update::update_log_level(level),
@@ -100,7 +95,7 @@ pub(super) fn execute_options(
             input.set_debounce_seconds(seconds);
         }
     }
-    updated_loading_label
+    updated_language
 }
 
 pub(super) fn execute_coin(request: CoinConfigRequest) {

@@ -550,12 +550,13 @@ impl App {
                     Vec::new()
                 }
                 RuntimeRequest::Config(ConfigRequest::Options(request)) => {
-                    if let Some(label) = config_requests::execute_options(
+                    if let Some(language) = config_requests::execute_options(
                         request,
                         &mut self.input,
                         self.theme_locale.set_locale,
                     ) {
-                        self.loading_label = label;
+                        self.loading_label = language.tr_or("Common", "Loading", "Loading");
+                        self.language = language;
                     }
                     Vec::new()
                 }

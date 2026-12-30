@@ -1,8 +1,12 @@
 //! Connects the installed pre-song selection flow screens to the shell.
 
 use crate::ThemeScreen as Screen;
+use crate::standard_selection::{
+    StandardProfileLoad, StandardSelectPlayMode, StandardSelectStyle,
+};
 use deadlib_assets::AssetView;
 use deadlib_present::actors::Actor;
+use deadsync_assets::language::LanguageBundle;
 use deadsync_config::app_config::Config;
 use deadsync_config::theme::GameFlag;
 use deadsync_input::InputEvent;
@@ -15,11 +19,18 @@ pub type SelectFlowHostRuntime = SelectFlowHostView<GameFlag, PlayStyle, PlayMod
 
 #[derive(Clone, Copy)]
 pub struct SelectionFlowMount {
-    pub init_style: fn(SelectFlowHostRuntime, &Config) -> InstalledSelectStyle,
-    pub init_mode: fn(SelectFlowHostRuntime, &Config) -> InstalledSelectPlayMode,
-    pub init_color: fn(SelectFlowHostRuntime, &Config) -> InstalledSelectColor,
+    pub init_style: fn(SelectFlowHostRuntime, &Config, &LanguageBundle) -> InstalledSelectStyle,
+    pub init_mode: fn(SelectFlowHostRuntime, &Config, &LanguageBundle) -> InstalledSelectPlayMode,
+    pub init_color: Option<fn(SelectFlowHostRuntime, &Config) -> InstalledSelectColor>,
     pub init_profile_load: fn(&Config) -> InstalledProfileLoad,
 }
+
+pub const STANDARD_SELECTION_FLOW: SelectionFlowMount = SelectionFlowMount {
+    init_style: |runtime, _, language| InstalledSelectStyle::standard(runtime, language),
+    init_mode: |runtime, _, language| InstalledSelectPlayMode::standard(runtime, language),
+    init_color: None,
+    init_profile_load: |_| InstalledProfileLoad::standard(),
+};
 
 pub struct InstalledSelectStyle {
     inner: Box<dyn SelectStyleRuntime>,
@@ -51,6 +62,12 @@ impl InstalledSelectStyle {
                 adapter,
                 cached_policy,
             }),
+        }
+    }
+
+    pub fn standard(runtime: SelectFlowHostRuntime, language: &LanguageBundle) -> Self {
+        Self {
+            inner: Box::new(StandardSelectStyle::new(runtime, language)),
         }
     }
 
@@ -157,6 +174,40 @@ where
     }
 }
 
+impl SelectStyleRuntime for StandardSelectStyle {
+    fn refresh_visual_policy(&mut self, _config: &Config) {}
+
+    fn color_index(&self) -> i32 {
+        self.color_index()
+    }
+
+    fn set_color_index(&mut self, color_index: i32) {
+        self.set_color_index(color_index);
+    }
+
+    fn sync_runtime(&mut self, runtime: SelectFlowHostRuntime) {
+        self.sync_runtime(runtime);
+    }
+
+    fn set_selected_index(&mut self, index: usize) {
+        self.set_selected_index(index);
+    }
+
+    fn update(&mut self, delta_time: f32) -> Option<AppEffect> {
+        self.update(delta_time)
+    }
+
+    fn handle_input(&mut self, input: &InputEvent) -> AppEffect {
+        self.handle_input(input)
+    }
+
+    fn with_view(&self, draw: &mut dyn FnMut(PlaySelectionView<'_>)) {
+        self.with_view(draw);
+    }
+
+    fn push_actors(&self, _actors: &mut Vec<Actor>) {}
+}
+
 pub struct InstalledSelectPlayMode {
     inner: Box<dyn SelectModeRuntime>,
 }
@@ -187,6 +238,12 @@ impl InstalledSelectPlayMode {
                 adapter,
                 cached_policy,
             }),
+        }
+    }
+
+    pub fn standard(runtime: SelectFlowHostRuntime, language: &LanguageBundle) -> Self {
+        Self {
+            inner: Box::new(StandardSelectPlayMode::new(runtime, language)),
         }
     }
 
@@ -300,6 +357,44 @@ where
     fn push_actors(&self, actors: &mut Vec<Actor>, assets: &dyn AssetView) {
         T::push_select_mode_actors(actors, &self.state, assets, self.cached_policy);
     }
+}
+
+impl SelectModeRuntime for StandardSelectPlayMode {
+    fn refresh_visual_policy(&mut self, _config: &Config) {}
+
+    fn color_index(&self) -> i32 {
+        self.color_index()
+    }
+
+    fn set_color_index(&mut self, color_index: i32) {
+        self.set_color_index(color_index);
+    }
+
+    fn on_enter(&mut self) {
+        self.on_enter();
+    }
+
+    fn set_menu(&mut self, menu: &'static PlayModeMenu, preferred_difficulty: usize) {
+        self.set_menu(menu, preferred_difficulty);
+    }
+
+    fn sync_runtime(&mut self, runtime: SelectFlowHostRuntime) {
+        self.sync_runtime(runtime);
+    }
+
+    fn update(&mut self, delta_time: f32) -> Option<AppEffect> {
+        self.update(delta_time)
+    }
+
+    fn handle_input(&mut self, input: &InputEvent) -> AppEffect {
+        self.handle_input(input)
+    }
+
+    fn with_view(&self, draw: &mut dyn FnMut(PlaySelectionView<'_>)) {
+        self.with_view(draw);
+    }
+
+    fn push_actors(&self, _actors: &mut Vec<Actor>, _assets: &dyn AssetView) {}
 }
 
 pub struct InstalledSelectColor {
@@ -450,6 +545,12 @@ impl InstalledProfileLoad {
         }
     }
 
+    pub fn standard() -> Self {
+        Self {
+            inner: Box::new(StandardProfileLoad::new()),
+        }
+    }
+
     pub(crate) fn refresh_visual_policy(&mut self, config: &Config) {
         self.inner.refresh_visual_policy(config);
     }
@@ -541,4 +642,34 @@ where
     fn push_actors(&self, actors: &mut Vec<Actor>) {
         T::push_profile_load_actors(actors, &self.state, self.cached_policy);
     }
+}
+
+impl ProfileLoadRuntime for StandardProfileLoad {
+    fn refresh_visual_policy(&mut self, _config: &Config) {}
+
+    fn color_index(&self) -> i32 {
+        self.color_index()
+    }
+
+    fn set_color_index(&mut self, color_index: i32) {
+        self.set_color_index(color_index);
+    }
+
+    fn elapsed_seconds(&self) -> f32 {
+        self.elapsed_seconds()
+    }
+
+    fn sync_ready(&mut self, next: Screen) {
+        self.sync_ready(next);
+    }
+
+    fn update(&mut self, delta_time: f32) -> Option<AppEffect> {
+        self.update(delta_time)
+    }
+
+    fn handle_input(&mut self, _input: &InputEvent) -> AppEffect {
+        deadsync_theme::ThemeEffect::None
+    }
+
+    fn push_actors(&self, _actors: &mut Vec<Actor>) {}
 }

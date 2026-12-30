@@ -84,6 +84,7 @@ fn run_child(theme: &str) {
         deadsync_audio_stream::AudioControl::without_audio(),
         deadsync_audio_stream::MusicClock::without_audio(),
         None,
+        Arc::new(deadsync_assets::language::load_for_tests("en")),
         crate::theme_registry::mount(cfg.theme_flag),
     );
     app.asset_manager = fixture_assets();

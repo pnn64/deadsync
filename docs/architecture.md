@@ -23,13 +23,18 @@ locale update hooks, theme-specific overlays, title, utility, flow, stage,
 post-song, Practice, Options, Player Options, Select Course, Select Music,
 Evaluation, attract, and chat presentations. Host diagnostic and system
 overlays (FPS/timing stats, frame-stats histogram, build-version watermark,
-and system message toast) and startup/runtime loading-label lookup live in
-`deadsync-shell` directly so every theme gets them without borrowing them from
-Simply Love. `src/main.rs` has no direct concrete theme imports; all concrete
-theme crates (`deadsync-theme-simply-love`, `deadsync-theme-openitg`, and
-`deadsync-theme-stepmania-395`) are composed solely in `src/theme_registry.rs`
-and are production dependencies of the `deadsync` executable alone. Shell
-integration tests exercise the same registry as the executable.
+and system message toast), host language lookup (`Arc<LanguageBundle>`), and
+the theme-neutral pre-song selection flow and profile picker controllers
+(`STANDARD_SELECTION_FLOW`, `standard_profile_picker`) live in `deadsync-shell`
+directly so alternate themes (`OpenItgTheme`, `StepManiaTheme`, and future
+themes rendering via `SelectionPresentation`) run `SelectProfile`,
+`SelectStyle`, `SelectPlayMode`, and `ProfileLoad` without borrowing Simply
+Love's screen controllers. `src/main.rs` has no direct concrete theme imports;
+all concrete theme crates (`deadsync-theme-simply-love`,
+`deadsync-theme-openitg`, and `deadsync-theme-stepmania-395`) are composed
+solely in `src/theme_registry.rs` and are production dependencies of the
+`deadsync` executable alone. Shell integration tests exercise the same registry
+as the executable.
 
 The transition mount also supplies screen opacity and optional fixed entry/exit
 effects. Effects are prepared with the theme's resource manifest and played once
@@ -1039,17 +1044,15 @@ tap range, and held-miss indicators use their own style. See
 [the OpenITG progress record](openitg-theme.md) for the
 reference, implemented behavior, and fidelity checks.
 
-Select Style and Select Play Mode use their existing input and confirmation
-controllers for both themes. The shell passes a borrowed `PlaySelectionView`
-to the OpenITG carousel. The theme owns the carousel animation, projection,
-and presentation assets. The controllers supply the available choices,
-selected index, and joined players.
-
-`deadsync-profile::picker` owns the per-side join and confirmation state,
-including duplicate local-profile validation and late join. The standalone
-picker and the Select Music overlay share that flow and the shell's profile
-requests. OpenITG borrows a visible profile window and status through
-`ProfilePickerScreenView` for both surfaces.
+Select Style, Select Play Mode, Profile Load, and Select Profile now have
+host-owned theme-neutral controllers (`STANDARD_SELECTION_FLOW` and
+`standard_profile_picker` in `deadsync-shell`) backed by
+`deadsync-profile::picker`, `deadsync-assets::language::LanguageBundle`, and
+`UiCue` audio feedback. `OpenItgTheme` and `StepManiaTheme` mount those host
+controllers directly and render through `SelectionPresentation`
+(`PlaySelectionView`, `ProfilePickerScreenView`, `push_profile_load`), with
+`init_color` optional (`None` for themes that do not expose Select Color).
+`SimplyLoveTheme` continues to mount its own Simply Love flow presentations.
 
 The evaluation visit receives completed stages before the shell chooses the
 overview renderer. The overview view borrows prepared artwork and exposes the
@@ -1093,8 +1096,11 @@ reports when it has finished showing animations and dialogs.
 The production crate divide between `deadsync-shell` and concrete themes is
 complete and compiler-enforced: `deadsync-shell` interacts with all installed
 themes through `deadsync-theme` contracts and opaque `ThemeMount` handles wired
-in `src/theme_registry.rs`. Within `src/theme_registry.rs`, OpenITG and
-StepMania 3.95 still share Simply Love's base screen controllers (Options,
-Player Options, Select Music, Select Course, Practice, and Evaluation auxiliary
-panes) until alternate themes provide standalone replacements or those
+in `src/theme_registry.rs`. `OpenItgTheme` and `StepManiaTheme` run their
+startup/title, pre-song selection flow (`SelectProfile`, `SelectStyle`,
+`SelectPlayMode`, `ProfileLoad`), gameplay HUD, and (for StepMania 3.95)
+session-end screens without borrowing Simply Love controllers. Within
+`src/theme_registry.rs`, they still share Simply Love's base controllers for
+Options, Player Options, Select Music, Select Course, Practice, and Evaluation
+auxiliary panes until alternate themes provide standalone replacements or those
 controllers are generalized further.

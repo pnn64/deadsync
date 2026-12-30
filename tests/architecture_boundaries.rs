@@ -1223,9 +1223,7 @@ fn evaluation_and_selection_lobby_decisions_stay_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let controller = production_source(&root.join("crates/deadsync-online/src/lobby_wait.rs"));
     let theme = root.join("crates/deadsync-theme-simply-love/src/screens");
-    // Evaluation has test modules between its production items.
-    let evaluation = read_source(theme.join("evaluation.rs"))
-        .expect("Evaluation source should be readable");
+    let evaluation = module_source(&theme.join("evaluation.rs"), true);
     let selection = module_source(&theme.join("select_music.rs"), true);
 
     for contract in [
@@ -4677,8 +4675,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
         "pack_sync.rs",
         "select_color.rs",
     ] {
-        let source =
-            read_source(screens.join(path)).expect("theme screen should be readable");
+        let source = module_source(&screens.join(path), true);
         assert!(
             !source.contains("deadsync_audio_stream"),
             "{path} still executes audio directly"
@@ -7835,8 +7832,7 @@ fn gameplay_and_evaluation_lobby_runtime_is_shell_owned() {
     let theme = root.join("crates/deadsync-theme-simply-love/src");
     let gameplay = read_source(theme.join("screens/gameplay.rs"))
         .expect("Simply Love Gameplay source should be readable");
-    let evaluation = read_source(theme.join("screens/evaluation.rs"))
-        .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(&theme.join("screens/evaluation.rs"), true);
     for runtime_call in [
         "runtime_snapshot",
         "runtime_reconnect_status_text",
@@ -8187,10 +8183,10 @@ fn gameplay_itl_warning_is_song_lifetime_and_catalog_independent() {
 #[test]
 fn evaluation_score_service_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_read in [
         "deadsync_online::runtime",
         "online::is_boogiestats_active",
@@ -8234,10 +8230,10 @@ fn evaluation_submission_runtime_is_shell_owned() {
     assert!(arrowcloud.contains("publish_result_dialog_request(&job, success.result_dialog_urls)"));
     assert!(!arrowcloud.contains("show_arrowcloud_result_dialogs"));
     assert!(!arrowcloud.contains("spawn_result_dialog_download"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_call in [
         "deadsync_profile_gameplay::save_local_scores_from_app_runtime",
         "deadsync_profile_gameplay::save_itl_data_from_app_runtime",
@@ -8313,10 +8309,10 @@ fn evaluation_submission_runtime_is_shell_owned() {
 #[test]
 fn evaluation_leaderboards_are_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_access in [
         "deadsync_online::score_compat",
         "scores::get_or_fetch_player_leaderboards_for_side",
@@ -8377,10 +8373,10 @@ fn evaluation_leaderboards_are_shell_prepared() {
 #[test]
 fn evaluation_config_and_profile_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Simply Love Evaluation source should be readable");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for runtime_access in ["config::runtime::get()", "profile::"] {
         assert!(
             !evaluation.contains(runtime_access),
@@ -8890,7 +8886,40 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     assert!(registry.contains("session_end: Some(Box::new(StepManiaSessionEnd))"));
     let native_mount = registry.split("ThemeFlag::StepMania395 => ThemeMount").nth(1).unwrap()
         .split("ThemeFlag::SimplyLove => ThemeMount").next().unwrap();
+    let openitg_mount = registry.split("ThemeFlag::OpenItg => ThemeMount").nth(1).unwrap();
     assert!(!native_mount.contains("FALLBACK_TRANSITIONS"));
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            contains_rust(mount_arm, "profile_picker: standard_profile_picker"),
+            "{name} must mount the host-owned standard profile picker"
+        );
+        assert!(
+            contains_rust(mount_arm, "selection_flow: STANDARD_SELECTION_FLOW"),
+            "{name} must mount the host-owned standard selection flow"
+        );
+        assert!(
+            !mount_arm.contains("BASE_SELECTION_FLOW"),
+            "{name} must not borrow Simply Love's selection flow controllers"
+        );
+    }
+    let standard_selection =
+        production_source(&shell.join("standard_selection.rs"));
+    for forbidden in [
+        "deadsync_theme_simply_love",
+        "deadsync_theme_openitg",
+        "deadsync_theme_stepmania_395",
+        "assets/sounds/",
+    ] {
+        assert!(
+            !standard_selection.contains(forbidden),
+            "host selection controllers must stay theme-independent: {forbidden}"
+        );
+    }
+    assert!(standard_selection.contains("PickerSeats"));
+    assert!(standard_selection.contains("LanguageBundle"));
+    let mounted_selection = production_source(&shell.join("mounted_selection_flow.rs"));
+    assert!(mounted_selection.contains("pub init_color: Option<"));
+    assert!(mounted_selection.contains("init_color: None"));
     assert!(contains_rust(native_mount, "gameplay: STEPMANIA_GAMEPLAY"));
     for hook in [
         "kind: StepManiaTheme::transition_kind",
@@ -14570,10 +14599,10 @@ fn evaluation_leaves_using_game_session_origin() {
     let app = module_source(&shell.join("app/mod.rs"), false);
     let input = production_source(&shell.join("app/input_routing.rs"));
     let nav = production_source(&shell.join("app/screen_nav.rs"));
-    let theme = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("Evaluation presentation source");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     assert!(game.contains("pub enum EvaluationOrigin"));
     assert!(game.contains("EvaluationOrigin::Course => screens.select_course"));
     assert!(app.contains("self.state.screens.evaluation_origin = if in_course_run"));
@@ -15296,10 +15325,10 @@ fn public_api_paths_expose_owners_without_legacy_catalogs() {
 #[test]
 fn stage_results_are_independent_of_evaluation() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evaluation = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
-    )
-    .expect("evaluation source");
+    let evaluation = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/evaluation.rs"),
+        true,
+    );
     for forbidden in [
         "gameplay::State",
         "calculate_itg_score_percent_from_counts",

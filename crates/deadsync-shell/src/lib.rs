@@ -70,6 +70,7 @@ mod session_results;
 mod smx_config;
 mod song_loading;
 mod song_search;
+mod standard_selection;
 mod stutter_diag;
 mod sync_analysis;
 mod sync_analysis_cache;

@@ -265,10 +265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // and before profile/audio/screens which may use localized strings.
     let locale = deadsync_assets::language::resolve_locale(cfg.language_flag);
     let language_bundle = deadsync_assets::language::load(&locale);
-    let loading_label = language_bundle
-        .lookup("Common", "Loading")
-        .cloned()
-        .unwrap_or_else(|| std::sync::Arc::from("Loading"));
+    let host_language = std::sync::Arc::new(language_bundle.clone());
     theme_registry::init_locale(language_bundle);
 
     #[cfg(windows)]
@@ -336,7 +333,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let audio = audio.with_music_gain_lookup(deadsync_audio_replaygain::get_or_queue_gain_linear);
 
-    app::run(dirs, audio, music_clock, live_case, loading_label, |config| {
+    app::run(dirs, audio, music_clock, live_case, host_language, |config| {
         theme_registry::mount(config.theme_flag)
     })
 }

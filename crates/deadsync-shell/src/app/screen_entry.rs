@@ -335,8 +335,12 @@ impl App {
                     ]
                 },
             );
-            self.state.screens.select_profile_state =
-                (self.state.screens.profile_picker_factory)(view, context, &self.frame_config);
+            self.state.screens.select_profile_state = (self.state.screens.profile_picker_factory)(
+                view,
+                context,
+                &self.frame_config,
+                &self.language,
+            );
         } else if target == CurrentScreen::SelectStyle {
             if let Some(selection) = self.state.screens.selection_presentation.as_mut() {
                 selection.enter_play_selection();
@@ -345,6 +349,7 @@ impl App {
             self.state.screens.select_style_state = (self.state.screens.selection_flow_mount.init_style)(
                 crate::select_flow::runtime_view(),
                 &self.frame_config,
+                &self.language,
             );
             self.state
                 .screens
@@ -366,6 +371,7 @@ impl App {
                 (self.state.screens.selection_flow_mount.init_mode)(
                     crate::select_flow::runtime_view(),
                     &self.frame_config,
+                    &self.language,
                 );
             self.state
                 .screens

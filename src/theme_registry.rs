@@ -10,11 +10,11 @@ use super::mounted_theme::{
     InstalledSelectCourse, InstalledSelectMusic, InstalledSelectPlayMode, InstalledSelectStyle,
     InstalledSmxAssign, InstalledTestInput, InstalledTestLights, MountedGameplay, MountedPractice,
     OptionsMount, PadConfigMount, PlayerOptionsEditorMount, PostSongMount,
-    PracticePresentationFactory, RequestToastPresentation, ScreenTransitionMount,
-    SelectCourseMount, SelectMusicMount, SelectionFlowMount, ServiceScreensMount, StartupScreen,
-    ThemeLocaleMount, ThemeMount, ThemeOverlaysMount, ThemePaletteMount, ThemeResourcesMount,
-    collect_asset_manifest, gameplay_lobby_code, mount_player_options_editor,
-    standard_gameplay_settings,
+    PracticePresentationFactory, RequestToastPresentation, STANDARD_SELECTION_FLOW,
+    ScreenTransitionMount, SelectCourseMount, SelectMusicMount, SelectionFlowMount,
+    ServiceScreensMount, StartupScreen, ThemeLocaleMount, ThemeMount, ThemeOverlaysMount,
+    ThemePaletteMount, ThemeResourcesMount, collect_asset_manifest, gameplay_lobby_code,
+    mount_player_options_editor, standard_gameplay_settings, standard_profile_picker,
 };
 use deadsync_config::theme::ThemeFlag;
 use deadsync_theme::color::ThemePalette;
@@ -134,6 +134,7 @@ fn profile_picker(
     view: deadsync_profile::picker::ProfilePickerView,
     context: deadsync_theme::profile_picker::ProfilePickerContext,
     config: &deadsync_config::app_config::Config,
+    _language: &deadsync_assets::language::LanguageBundle,
 ) -> InstalledProfilePicker {
     InstalledProfilePicker::mount::<SimplyLoveTheme>(
         view,
@@ -144,7 +145,7 @@ fn profile_picker(
 }
 
 const BASE_SELECTION_FLOW: SelectionFlowMount = SelectionFlowMount {
-    init_style: |runtime, config| {
+    init_style: |runtime, config, _language| {
         InstalledSelectStyle::mount::<SimplyLoveTheme>(
             runtime,
             config,
@@ -152,7 +153,7 @@ const BASE_SELECTION_FLOW: SelectionFlowMount = SelectionFlowMount {
             SelectFlowRuntimeView::from_host,
         )
     },
-    init_mode: |runtime, config| {
+    init_mode: |runtime, config, _language| {
         InstalledSelectPlayMode::mount::<SimplyLoveTheme>(
             runtime,
             config,
@@ -160,14 +161,14 @@ const BASE_SELECTION_FLOW: SelectionFlowMount = SelectionFlowMount {
             SelectFlowRuntimeView::from_host,
         )
     },
-    init_color: |runtime, config| {
+    init_color: Some(|runtime, config| {
         InstalledSelectColor::mount::<SimplyLoveTheme>(
             runtime,
             config,
             SimplyLoveVisualPolicyView::from_config,
             SelectFlowRuntimeView::from_host,
         )
-    },
+    }),
     init_profile_load: |config| {
         InstalledProfileLoad::mount::<SimplyLoveTheme>(
             config,
@@ -425,8 +426,8 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             palette: palette::<StepManiaTheme>(),
             locale: BASE_LOCALE,
             overlays: BASE_OVERLAYS,
-            profile_picker,
-            selection_flow: BASE_SELECTION_FLOW,
+            profile_picker: standard_profile_picker,
+            selection_flow: STANDARD_SELECTION_FLOW,
             select_course: BASE_SELECT_COURSE,
             select_music: BASE_SELECT_MUSIC,
             player_options_editor: BASE_PLAYER_OPTIONS_EDITOR,
@@ -501,8 +502,8 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             palette: palette::<OpenItgTheme>(),
             locale: BASE_LOCALE,
             overlays: BASE_OVERLAYS,
-            profile_picker,
-            selection_flow: BASE_SELECTION_FLOW,
+            profile_picker: standard_profile_picker,
+            selection_flow: STANDARD_SELECTION_FLOW,
             select_course: BASE_SELECT_COURSE,
             select_music: BASE_SELECT_MUSIC,
             player_options_editor: BASE_PLAYER_OPTIONS_EDITOR,

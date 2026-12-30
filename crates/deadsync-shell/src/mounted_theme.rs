@@ -17,7 +17,9 @@ pub use crate::mounted_post_song::{
     InstalledEvaluationSummary, InstalledGameOver, InstalledInitials, PostSongHostRuntime,
     PostSongMount,
 };
-pub use crate::mounted_profile_picker::{InstalledProfilePicker, ProfilePickerFactory};
+pub use crate::mounted_profile_picker::{
+    InstalledProfilePicker, ProfilePickerFactory, standard_profile_picker,
+};
 pub use crate::mounted_select_course::{
     InstalledSelectCourse, MusicWheelRuntime, MusicWheelRuntimeRequestRuntime,
     MusicWheelScoreRuntime, MusicWheelSideRuntime, MusicWheelSlotRuntime,
@@ -31,7 +33,7 @@ pub use crate::mounted_select_music::{
 };
 pub use crate::mounted_selection_flow::{
     InstalledProfileLoad, InstalledSelectColor, InstalledSelectPlayMode, InstalledSelectStyle,
-    SelectFlowHostRuntime, SelectionFlowMount,
+    STANDARD_SELECTION_FLOW, SelectFlowHostRuntime, SelectionFlowMount,
 };
 pub use crate::mounted_service_screens::{
     InstalledArrowCloudLogin, InstalledCredits, InstalledGrooveStatsLogin,

@@ -100,6 +100,7 @@ pub(super) fn test_app_with_theme(root: &std::path::Path, theme_flag: config::th
         deadsync_audio_stream::AudioControl::without_audio(),
         deadsync_audio_stream::MusicClock::without_audio(),
         None,
+        Arc::new(deadsync_assets::language::load_for_tests("en")),
         crate::theme_registry::mount(theme_flag),
     )
 }

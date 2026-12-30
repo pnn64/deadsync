@@ -11,6 +11,7 @@ pub type LanguageMap = FxHashMap<Box<str>, FxHashMap<Box<str>, Arc<str>>>;
 mod map;
 
 /// Language resources prepared at the asset boundary for a concrete theme.
+#[derive(Clone, Default)]
 pub struct LanguageBundle {
     pub active: LanguageMap,
     pub fallback: LanguageMap,
@@ -30,6 +31,53 @@ impl LanguageBundle {
                     .and_then(|entries| entries.get(key))
             })
     }
+
+    /// Look up a localized string, falling back to `"Section.Key"` when absent.
+    #[must_use]
+    pub fn tr(&self, section: &str, key: &str) -> Arc<str> {
+        self.lookup(section, key)
+            .cloned()
+            .unwrap_or_else(|| Arc::from(format!("{section}.{key}")))
+    }
+
+    /// Look up a localized string, falling back to `default` when absent.
+    #[must_use]
+    pub fn tr_or(&self, section: &str, key: &str, default: &str) -> Arc<str> {
+        self.lookup(section, key)
+            .cloned()
+            .unwrap_or_else(|| Arc::from(default))
+    }
+
+    /// Look up a localized template and substitute named `{placeholder}` arguments.
+    #[must_use]
+    pub fn tr_fmt(&self, section: &str, key: &str, args: &[(&str, &str)]) -> Arc<str> {
+        let template = self.tr(section, key);
+        format_template(template.as_ref(), args)
+    }
+}
+
+fn format_template(template: &str, args: &[(&str, &str)]) -> Arc<str> {
+    let mut out = template.to_owned();
+    for (name, value) in args {
+        let mut search_from = 0usize;
+        while let Some(relative_open) = out[search_from..].find('{') {
+            let open = search_from + relative_open;
+            let name_start = open + 1;
+            let name_end = name_start.saturating_add(name.len());
+            let close = name_end.saturating_add(1);
+            let matches = out
+                .get(name_start..name_end)
+                .is_some_and(|candidate| candidate == *name)
+                && out.as_bytes().get(name_end) == Some(&b'}');
+            if matches {
+                out.replace_range(open..close, value);
+                search_from = open.saturating_add(value.len());
+            } else {
+                search_from = name_start;
+            }
+        }
+    }
+    Arc::from(out)
 }
 
 const OS_LOCALE_ENV_KEYS: [&str; 4] = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"];
@@ -246,11 +294,20 @@ mod tests {
     fn bundle_lookup_prefers_active_and_falls_back_to_english() {
         let bundle = LanguageBundle {
             active: map::parse_language_map("[Common]\nLoading=Cargando\n"),
-            fallback: map::parse_language_map("[Common]\nLoading=Loading\nYes=Yes\n"),
+            fallback: map::parse_language_map(
+                "[Common]\nLoading=Loading\nYes=Yes\nSongs={count} Songs Played\n",
+            ),
             locale: "es".to_string(),
         };
         assert_eq!(bundle.lookup("Common", "Loading").map(Arc::as_ref), Some("Cargando"));
         assert_eq!(bundle.lookup("Common", "Yes").map(Arc::as_ref), Some("Yes"));
         assert_eq!(bundle.lookup("Common", "Missing"), None);
+        assert_eq!(bundle.tr("Common", "Loading").as_ref(), "Cargando");
+        assert_eq!(bundle.tr("Common", "Missing").as_ref(), "Common.Missing");
+        assert_eq!(bundle.tr_or("Common", "Missing", "Fallback").as_ref(), "Fallback");
+        assert_eq!(
+            bundle.tr_fmt("Common", "Songs", &[("count", "42")]).as_ref(),
+            "42 Songs Played"
+        );
     }
 }
