@@ -44,7 +44,7 @@ pub(crate) mod mailbox {
         cell::{Cell, UnsafeCell},
         marker::PhantomData,
         sync::{
-            Arc,
+            Arc, Condvar, Mutex,
             atomic::{AtomicU8, AtomicU64, Ordering},
         },
         thread::{self, JoinHandle},
@@ -68,6 +68,8 @@ pub(crate) mod mailbox {
     struct Shared<T> {
         state: AtomicU8,
         delivery: UnsafeCell<Option<Delivery<T>>>,
+        wake_mu: Mutex<()>,
+        wake_cv: Condvar,
         calls: AtomicU64,
         unavailable: AtomicU64,
         max_ns: AtomicU64,
@@ -90,6 +92,8 @@ pub(crate) mod mailbox {
             let shared = Arc::new(Shared {
                 state: AtomicU8::new(IDLE),
                 delivery: UnsafeCell::new(None),
+                wake_mu: Mutex::new(()),
+                wake_cv: Condvar::new(),
                 calls: AtomicU64::new(0),
                 unavailable: AtomicU64::new(0),
                 max_ns: AtomicU64::new(0),
@@ -134,10 +138,27 @@ pub(crate) mod mailbox {
                                     )
                                     .is_err()
                                 {
+                                    let _guard = worker
+                                        .wake_mu
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    worker.wake_cv.notify_one();
                                     break;
                                 }
+                                let _guard = worker
+                                    .wake_mu
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                worker.wake_cv.notify_one();
                             }
-                            Err(STOP) => break,
+                            Err(STOP) => {
+                                let _guard = worker
+                                    .wake_mu
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                worker.wake_cv.notify_one();
+                                break;
+                            }
                             Err(_) => thread::park(),
                         }
                     }
@@ -190,9 +211,21 @@ pub(crate) mod mailbox {
                 }
                 if wait == WaitMode::Adaptive
                     && now.duration_since(start) >= Duration::from_micros(30)
-                    && deadline.saturating_duration_since(now) > Duration::from_micros(200)
                 {
-                    thread::sleep(Duration::from_micros(25));
+                    let remaining = deadline.saturating_duration_since(now);
+                    if remaining > Duration::from_micros(50) {
+                        let guard = self
+                            .shared
+                            .wake_mu
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let state = self.shared.state.load(Ordering::Acquire);
+                        if state == REQUESTED || state == RUNNING {
+                            let _ = self.shared.wake_cv.wait_timeout(guard, remaining);
+                        }
+                    } else {
+                        core::hint::spin_loop();
+                    }
                 } else {
                     core::hint::spin_loop();
                 }
@@ -212,7 +245,20 @@ pub(crate) mod mailbox {
                 }
                 match self.poll() {
                     Poll::Idle | Poll::Ready(_) => return,
-                    Poll::Pending => thread::sleep(Duration::from_micros(100)),
+                    Poll::Pending => {
+                        let guard = self
+                            .shared
+                            .wake_mu
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let state = self.shared.state.load(Ordering::Acquire);
+                        if state == REQUESTED || state == RUNNING {
+                            let _ = self
+                                .shared
+                                .wake_cv
+                                .wait_timeout(guard, Duration::from_millis(1));
+                        }
+                    }
                 }
             }
         }
@@ -355,6 +401,30 @@ pub(crate) mod mailbox {
             }
             drop(w);
             assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+        #[test]
+        fn wakes_promptly_on_delivery() {
+            let gate = Arc::new(AtomicBool::new(false));
+            let wgate = gate.clone();
+            let w = Worker::new(move || {
+                while !wgate.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Some(7usize)
+            })
+            .unwrap();
+            w.request();
+            let release = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(10));
+                gate.store(true, Ordering::Release);
+            });
+            let v = w
+                .take_until(Instant::now() + Duration::from_secs(2), WaitMode::Adaptive)
+                .unwrap();
+            release.join().unwrap();
+            assert_eq!(v.resource, Some(7));
+            // Immediate condvar wakeup after worker publishes delivery.
+            assert!(v.ready_at.elapsed() < Duration::from_millis(50));
         }
     }
 }

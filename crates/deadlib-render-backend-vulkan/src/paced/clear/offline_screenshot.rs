@@ -112,10 +112,6 @@ impl ScreenshotTarget {
         self.framebuffer
     }
 
-    pub(super) fn image(&self) -> vk::Image {
-        self.color.raw
-    }
-
     pub(super) fn last_submission(&self) -> u64 {
         self.last_submission
     }
@@ -304,7 +300,7 @@ impl NativeClear {
         frame: &RenderFrame,
         textures: &(impl TextureLookup + ?Sized),
     ) -> Result<Stats> {
-        let mut stats = Stats::default();
+        let stats = Stats::default();
         if let Some((_, scene)) = &mut self.scene {
             scene.collect_assets(self.queue.last(), self.queue.completed());
         }
@@ -314,24 +310,12 @@ impl NativeClear {
 
         let lookup = AppLookup(textures);
         let updates: &[TextureUpdate<'_>] = &[];
-        let renderer = &mut self.scene.as_mut().ok_or("Vulkan scene unavailable")?.1;
-        let upload_bytes = renderer.validate_updates(updates)?;
-        let result =
-            renderer.draw_offscreen(&mut self.queue, frame, updates, upload_bytes, &lookup)?;
-        stats.vertices = result.vertices;
-        stats.submit_ns = result.submit_ns;
-        stats.prepare_ns = result.prepare_ns;
-        stats.upload_ns = result.upload_ns;
-        stats.setup_ns = result.setup_ns;
-        stats.record_ns = result.record_ns;
-        if !frame.render_targets.is_empty() {
-            self.completion.observe(self.queue.completed());
-        }
-        let upload_bytes = if frame.render_targets.is_empty() {
-            upload_bytes
-        } else {
-            0
-        };
+        let upload_bytes = self
+            .scene
+            .as_ref()
+            .ok_or("Vulkan scene unavailable")?
+            .1
+            .validate_updates(updates)?;
         self.draw_offline_screenshot(stats, frame, updates, upload_bytes, &lookup)
             .map(|(stats, _)| stats)
     }
@@ -358,7 +342,7 @@ impl NativeClear {
             .ok_or("Vulkan resources unavailable")?;
         self.offline_screenshots.ensure_targets(
             Arc::clone(&resources.ctx),
-            resources.pass,
+            resources.capture_pass,
             extent,
             format,
             resources.depth.as_ref().map(|image| image.view),
@@ -389,7 +373,7 @@ impl NativeClear {
         }
         let completed = self.queue.poll_completed()?;
         self.completion.observe(completed);
-        let (command, image, framebuffer) = {
+        let (command, framebuffer) = {
             let target = &self
                 .offline_screenshots
                 .targets
@@ -397,12 +381,12 @@ impl NativeClear {
                 .and_then(|targets| targets.get(target_index))
                 .ok_or("offline screenshot target unavailable")?;
             let command = target.begin()?;
-            (command, target.image(), target.framebuffer())
+            (command, target.framebuffer())
         };
         let (prepare, upload, storage) = {
             let scene = &mut self.scene.as_mut().ok_or("Vulkan scene unavailable")?.1;
             scene.collect_assets(self.queue.last(), self.queue.completed());
-            scene.prepare(scene_slot, frame)?
+            scene.prepare(scene_slot, frame, self.queue.last(), self.queue.completed())?
         };
         stats.prepare_ns += prepare;
         stats.upload_ns += upload;
@@ -415,14 +399,23 @@ impl NativeClear {
                 .record_main_updates(command, scene_slot, updates, upload_bytes)?;
         }
         let record_started = Instant::now();
+        if !frame.render_targets.is_empty() {
+            let scene = &mut self.scene.as_mut().ok_or("Vulkan scene unavailable")?.1;
+            stats.vertices = stats.vertices.saturating_add(scene.record_offscreen(
+                command,
+                scene_slot,
+                frame,
+                lookup,
+            ));
+        }
         stats.vertices = stats
             .vertices
             .saturating_add(self.resources.as_ref().unwrap().record(
                 command,
-                image,
                 framebuffer,
                 scene_slot,
                 extent,
+                false,
                 Some((
                     &self.scene.as_ref().ok_or("Vulkan scene unavailable")?.1,
                     frame,

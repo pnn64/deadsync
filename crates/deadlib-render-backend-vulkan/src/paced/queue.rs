@@ -16,18 +16,29 @@ impl FencePool {
     fn reclaim_through(&mut self, ctx: &Context, value: u64) -> Result<()> {
         // The relay makes queue submissions strictly ordered: observing a
         // later fence signal proves every earlier submission has retired.
+        let mut batch = [vk::Fence::null(); 8];
+        let mut count = 0usize;
+        let flush_batch = |batch: &mut [vk::Fence; 8], count: &mut usize, free: &mut Vec<vk::Fence>| -> Result<()> {
+            if *count == 0 {
+                return Ok(());
+            }
+            let slice = &batch[..*count];
+            let res = unsafe { ctx.device().reset_fences(slice) };
+            // Retain fences for teardown even if reset fails.
+            free.extend_from_slice(slice);
+            *count = 0;
+            res.map_err(Into::into)
+        };
         while self.active.front().is_some_and(|&(n, _)| n <= value) {
             let (n, fence) = self.active.pop_front().unwrap();
-            // SAFETY: fence signal is established by the caller's wait/status;
-            // nothing else touches this single-render-thread pool.
-            if let Err(error) = unsafe { ctx.device().reset_fences(&[fence]) } {
-                self.free.push(fence); // retained for teardown, never reused after failure
-                return Err(error.into());
-            }
-            self.free.push(fence);
+            batch[count] = fence;
+            count += 1;
             self.completed = n;
+            if count == batch.len() {
+                flush_batch(&mut batch, &mut count, &mut self.free)?;
+            }
         }
-        Ok(())
+        flush_batch(&mut batch, &mut count, &mut self.free)
     }
 
     fn poll(&mut self, ctx: &Context) -> Result<u64> {
@@ -143,16 +154,21 @@ impl QueueSync {
             .ok_or("submission counter overflow")?;
         let (relay_wait, relay_signal) = relay_indices(self.last);
         let mut waits = [vk::Semaphore::null(); 2];
+        let mut stages = [vk::PipelineStageFlags::TOP_OF_PIPE; 2];
         let mut nw = 0;
         if let Some(sem) = acquire {
             waits[nw] = sem;
+            // Only the swapchain color attachment touches the acquired image;
+            // waiting at COLOR_ATTACHMENT_OUTPUT lets transfers, offscreen AFT
+            // passes, and vertex shading overlap with image acquisition.
+            stages[nw] = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
             nw += 1;
         }
         if let Some(index) = relay_wait {
             waits[nw] = self.relay[index];
+            stages[nw] = vk::PipelineStageFlags::TOP_OF_PIPE;
             nw += 1;
         }
-        let stages = [vk::PipelineStageFlags::TOP_OF_PIPE; 2];
         let mut signals = [vk::Semaphore::null(); 3];
         let mut ns = 0;
         if let Some(sem) = present {
@@ -236,10 +252,19 @@ impl QueueSync {
             .values(&values);
         let result = match &self.ctx.completion {
             CompletionApi::Timeline(api) => unsafe { api.wait_semaphores(&info, timeout) },
-            CompletionApi::Fences => return self.fences.wait(&self.ctx, value, timeout),
+            CompletionApi::Fences => {
+                let done = self.fences.wait(&self.ctx, value, timeout)?;
+                if done {
+                    self.completed_value = self.completed_value.max(self.fences.completed);
+                }
+                return Ok(done);
+            }
         };
         match result {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.completed_value = self.completed_value.max(value);
+                Ok(true)
+            }
             Err(vk::Result::TIMEOUT) => Ok(false),
             Err(e) => Err(e.into()),
         }

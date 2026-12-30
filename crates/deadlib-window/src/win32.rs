@@ -444,6 +444,7 @@ unsafe extern "system" {
     pub fn GetKeyboardLayout(idthread: u32) -> *mut c_void;
     pub fn GetKeyboardState(lpkeystate: *mut u8) -> BOOL;
     pub fn GetMonitorInfoW(hmonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+    pub fn GetQueueStatus(flags: u32) -> u32;
     pub fn GetWindowPlacement(hwnd: HWND, lpwndpl: *mut WINDOWPLACEMENT) -> BOOL;
     pub fn GetWindowRect(hwnd: HWND, lprect: *mut RECT) -> BOOL;
     pub fn InvalidateRect(hwnd: HWND, lprect: *const RECT, berase: BOOL) -> BOOL;

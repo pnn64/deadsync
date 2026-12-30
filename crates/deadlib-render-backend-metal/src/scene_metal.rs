@@ -1528,12 +1528,21 @@ impl SceneRenderer {
         if self.targets_match(targets) {
             return Ok(());
         }
-        // Match native's ordered-set replacement semantics. Metal command
-        // buffers retain their resources through completion, so old targets
-        // remain valid without a render-thread wait or queue-wide drain.
+        // Reuse surviving targets with matching handle and extent, allocating
+        // only newly added or resized targets. Metal command buffers retain
+        // dropped targets through completion without a render-thread wait.
+        let mut old = std::mem::take(&mut self.targets);
         let mut new = Vec::with_capacity(self.config.max_targets);
         for t in targets {
-            new.push(Target::new(self.device.id(), t)?);
+            let (w, h) = (t.width.max(1), t.height.max(1));
+            if let Some(pos) = old
+                .iter()
+                .position(|existing| existing.handle == t.handle && existing.width == w && existing.height == h)
+            {
+                new.push(old.swap_remove(pos));
+            } else {
+                new.push(Target::new(self.device.id(), t)?);
+            }
         }
         self.targets = new;
         Ok(())

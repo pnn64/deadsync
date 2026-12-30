@@ -377,6 +377,9 @@ pub(super) struct Swapchain {
     present: Vec<Vec<vk::Semaphore>>,
     fifo_fence: vk::Fence,
     tracker: FrameTracker,
+    // Keep FIFO queue depth bounded to at most 2 in-flight submissions even on
+    // drivers that return 3+ swapchain images, preventing multi-refresh lag.
+    recent_fifo_submissions: [u64; 2],
     poisoned: bool,
 }
 impl Swapchain {
@@ -428,6 +431,7 @@ impl Swapchain {
             present: Vec::new(),
             fifo_fence: vk::Fence::null(),
             tracker: FrameTracker::new(0),
+            recent_fifo_submissions: [0; 2],
             poisoned: false,
         };
         sc.images = unsafe { sc.ctx.device().get_swapchain_images(raw)? };
@@ -482,7 +486,16 @@ impl Swapchain {
             return Err("native swapchain must be recreated".into());
         }
         let (slot, previous) = self.tracker.next_slot()?;
-        if !queue.wait(previous, ACQUIRE_TIMEOUT_NS)? {
+        let fifo_capped = matches!(
+            self.config.mode,
+            vk::PresentModeKHR::FIFO | vk::PresentModeKHR::FIFO_RELAXED
+        ) && self.images.len() > 2;
+        let wait_value = if fifo_capped {
+            previous.max(self.recent_fifo_submissions[0])
+        } else {
+            previous
+        };
+        if !queue.wait(wait_value, ACQUIRE_TIMEOUT_NS)? {
             return Ok(AcquireOutcome::Timeout);
         }
         // Both the submission which consumed the semaphore and the command
@@ -568,6 +581,10 @@ impl Swapchain {
         match unsafe { queue.submit(commands, acquire, Some(signal)) } {
             Ok(value) => {
                 self.tracker.submitted(value);
+                if active.submissions == 0 {
+                    self.recent_fifo_submissions[0] = self.recent_fifo_submissions[1];
+                }
+                self.recent_fifo_submissions[1] = value;
                 Ok(value)
             }
             Err(e) => {

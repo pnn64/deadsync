@@ -12,8 +12,8 @@ pub use frame::{
     RenderFrame, RenderTargetFrame, SOFTWARE_MESH_STORAGE_SLOT, SOFTWARE_OBJECTS_STORAGE_SLOT,
     SOFTWARE_TMESH_STORAGE_SLOT, SpriteRun, TexturedMeshBufferCache, TexturedMeshGeometry,
     TexturedMeshRun, TexturedMeshSource, TexturedMeshUploads, draw_storage_stats,
-    resolve_render_target_textured_mesh_geometries, resolve_textured_mesh_geometries,
-    resolve_textured_meshes,
+    resolve_all_textured_mesh_geometries, resolve_render_target_textured_mesh_geometries,
+    resolve_textured_mesh_geometries, resolve_textured_meshes,
 };
 pub use texture_backend::TextureBackend;
 pub use yuv::{Yuv420Image, Yuv420Upload, YuvConversion};

@@ -483,7 +483,7 @@ impl Slot {
             (g.attrib_pointer)(1, 4, gl::FLOAT, 0, 24, 8usize as *const c_void);
         }
         slot.textured.create(g, bytes[2], mode)?;
-        textured_vertex_attrs(g);
+        textured_vertex_attrs(g, true);
         slot.textured_bound = slot.textured.buffer;
         // The instance store's VAO owns the combined vertex/instance layout.
         slot.textured_instances.create(g, bytes[3], mode)?;
@@ -491,7 +491,7 @@ impl Slot {
         unsafe {
             (g.bind_buffer)(gl::ARRAY_BUFFER, slot.textured.buffer);
         }
-        textured_vertex_attrs(g);
+        textured_vertex_attrs(g, true);
         slot.base = 0;
         slot.textured_base = 0;
         gl_check(g, "scene slot stores")
@@ -517,6 +517,43 @@ struct Retained {
     count: u32,
 }
 type BaseInstance = unsafe extern "system" fn(u32, i32, u32, *const c_void, i32, u32);
+struct GlStateCache {
+    program: u32,
+    vao: u32,
+    blend: Option<Blend>,
+    depth: Option<Depth>,
+    yuv: Option<bool>,
+    yuv_levels: [f32; 4],
+    yuv_coeffs: [f32; 4],
+    tex0: u32,
+    tex1: u32,
+    tex2: u32,
+    cameras: [Option<Matrix>; 3],
+}
+impl Default for GlStateCache {
+    fn default() -> Self {
+        Self {
+            program: 0,
+            vao: 0,
+            blend: None,
+            depth: None,
+            yuv: None,
+            yuv_levels: [f32::NAN; 4],
+            yuv_coeffs: [f32::NAN; 4],
+            tex0: 0,
+            tex1: 0,
+            tex2: 0,
+            cameras: [None; 3],
+        }
+    }
+}
+impl GlStateCache {
+    fn invalidate_textures(&mut self) {
+        self.tex0 = 0;
+        self.tex1 = 0;
+        self.tex2 = 0;
+    }
+}
 /// Single render-thread owner. Allocate resources on loading boundaries; no
 /// Rust allocation in a validated ordinary draw. A separate renderer type
 /// keeps the original compact demo's hot path and contracts untouched.
@@ -543,6 +580,10 @@ pub struct SceneRenderer {
     targets: Vec<targets::Target>,
     target_limit: u32,
     depth_enabled: bool,
+    state: GlStateCache,
+    slot_ready: bool,
+    prepared_wait_ns: u64,
+    prepared_gpu_ns: Option<u64>,
     retained: Vec<Retained>,
     retained_bytes: usize,
     next: usize,
@@ -615,10 +656,12 @@ fn sprite_attrs(g: &Gl, base: u32, enable: bool) {
         }
     }
 }
-fn textured_vertex_attrs(g: &Gl) {
+fn textured_vertex_attrs(g: &Gl, enable: bool) {
     unsafe {
         for (index, count, offset) in [(0, 3, 16), (1, 2, 28), (2, 4, 36), (3, 2, 52), (4, 4, 0)] {
-            (g.enable_attrib)(index);
+            if enable {
+                (g.enable_attrib)(index);
+            }
             (g.attrib_pointer)(index, count, gl::FLOAT, 0, 60, offset as *const c_void);
         }
     }
@@ -725,22 +768,39 @@ fn apply_blend(g: &Gl, want: Blend, last: &mut Option<Blend>) {
     }
     *last = Some(want);
 }
-fn bind_texture(g: &Gl, u: SpriteUniforms, t: BoundTexture, last_yuv: &mut Option<bool>) {
+fn bind_texture(g: &Gl, u: SpriteUniforms, t: BoundTexture, state: &mut GlStateCache) {
     unsafe {
-        (g.bind_texture)(gl::TEXTURE_2D, t.names[0]);
+        if state.tex0 != t.names[0] {
+            (g.bind_texture)(gl::TEXTURE_2D, t.names[0]);
+            state.tex0 = t.names[0];
+        }
         let yuv = t.kind == Kind::Yuv;
-        if *last_yuv != Some(yuv) {
+        if state.yuv != Some(yuv) {
             (g.uniform_1i)(u.yuv, i32::from(yuv));
-            *last_yuv = Some(yuv);
+            state.yuv = Some(yuv);
         }
         if yuv {
-            (g.active_texture)(gl::TEXTURE0 + 1);
-            (g.bind_texture)(gl::TEXTURE_2D, t.names[1]);
-            (g.active_texture)(gl::TEXTURE0 + 2);
-            (g.bind_texture)(gl::TEXTURE_2D, t.names[2]);
-            (g.active_texture)(gl::TEXTURE0);
-            (g.uniform_4fv)(u.levels, 1, t.levels.as_ptr());
-            (g.uniform_4fv)(u.coeffs, 1, t.coeffs.as_ptr());
+            if state.tex1 != t.names[1] || state.tex2 != t.names[2] {
+                if state.tex1 != t.names[1] {
+                    (g.active_texture)(gl::TEXTURE0 + 1);
+                    (g.bind_texture)(gl::TEXTURE_2D, t.names[1]);
+                    state.tex1 = t.names[1];
+                }
+                if state.tex2 != t.names[2] {
+                    (g.active_texture)(gl::TEXTURE0 + 2);
+                    (g.bind_texture)(gl::TEXTURE_2D, t.names[2]);
+                    state.tex2 = t.names[2];
+                }
+                (g.active_texture)(gl::TEXTURE0);
+            }
+            if state.yuv_levels != t.levels {
+                (g.uniform_4fv)(u.levels, 1, t.levels.as_ptr());
+                state.yuv_levels = t.levels;
+            }
+            if state.yuv_coeffs != t.coeffs {
+                (g.uniform_4fv)(u.coeffs, 1, t.coeffs.as_ptr());
+                state.yuv_coeffs = t.coeffs;
+            }
         }
     }
 }
@@ -750,27 +810,28 @@ fn apply_camera(
     cameras: &[Matrix],
     camera: u8,
     location: i32,
-    last: &mut Option<usize>,
+    last_key: &mut Option<usize>,
+    cached: &mut Option<Matrix>,
     flip: bool,
 ) {
     let i = camera as usize;
     let key = if i < cameras.len() { i } else { usize::MAX };
-    if *last != Some(key) {
-        let m = cameras.get(i).unwrap_or(projection);
-        if flip {
-            let mut flipped = *m;
-            for row in [1, 5, 9, 13] {
-                flipped[row] = -flipped[row];
-            }
-            unsafe {
-                (g.uniform_matrix4fv)(location, 1, 0, flipped.as_ptr());
-            }
-        } else {
-            unsafe {
-                (g.uniform_matrix4fv)(location, 1, 0, m.as_ptr());
-            }
+    if *last_key == Some(key) {
+        return;
+    }
+    *last_key = Some(key);
+    let m = cameras.get(i).unwrap_or(projection);
+    let mut matrix = *m;
+    if flip {
+        for row in [1, 5, 9, 13] {
+            matrix[row] = -matrix[row];
         }
-        *last = Some(key);
+    }
+    if *cached != Some(matrix) {
+        unsafe {
+            (g.uniform_matrix4fv)(location, 1, 0, matrix.as_ptr());
+        }
+        *cached = Some(matrix);
     }
 }
 fn valid_range(first: u32, count: u32, len: usize) -> bool {
@@ -897,6 +958,10 @@ impl SceneRenderer {
             targets: Vec::with_capacity(cfg.max_targets),
             target_limit,
             depth_enabled: false,
+            state: GlStateCache::default(),
+            slot_ready: false,
+            prepared_wait_ns: 0,
+            prepared_gpu_ns: None,
             retained: Vec::with_capacity(cfg.max_retained_geometries),
             retained_bytes: 0,
             next: 0,
@@ -1069,6 +1134,7 @@ impl SceneRenderer {
                     return Err(e);
                 }
             }
+            self.state.vao = 0;
         }
         self.cfg = cfg;
         Ok(())
@@ -1089,6 +1155,7 @@ impl SceneRenderer {
             return Err(Error::Poisoned);
         }
         self.textures.validate_immediate_update(update)?;
+        self.state.invalidate_textures();
         self.textures.update(&self.gl, update, self.completed)
     }
     pub fn create_texture(
@@ -1100,6 +1167,7 @@ impl SceneRenderer {
         if self.poisoned {
             return Err(Error::Poisoned);
         }
+        self.state.invalidate_textures();
         self.textures.create(&self.gl, data, sampler, dynamic)
     }
     pub fn delete_texture(&mut self, id: TextureId) -> Result<()> {
@@ -1111,6 +1179,9 @@ impl SceneRenderer {
         }
         self.cfg.width = width;
         self.cfg.height = height;
+        self.slot_ready = false;
+        self.prepared_wait_ns = 0;
+        self.prepared_gpu_ns = None;
         if width != 0 && height != 0 {
             unsafe {
                 (self.gl.viewport)(0, 0, width as i32, height as i32);
@@ -1133,6 +1204,9 @@ impl SceneRenderer {
         unsafe { (self.gl.finish)() };
         gl_check(&self.gl, "scene idle")?;
         self.completed = self.serial;
+        self.slot_ready = false;
+        self.prepared_wait_ns = 0;
+        self.prepared_gpu_ns = None;
         Ok(())
     }
     /// Retain immutable geometry at a loading boundary, or fall back to the
@@ -1274,6 +1348,15 @@ impl SceneRenderer {
         if passes.len() > self.cfg.max_targets {
             return Err(Error::Invalid("AFT capacity"));
         }
+        // Steady-state fast path: targets already validated and matched in order.
+        if passes.len() <= self.targets.len()
+            && passes
+                .clone()
+                .zip(&self.targets)
+                .all(|(p, t)| t.matches(&p))
+        {
+            return Ok(());
+        }
         for (i, p) in passes.clone().enumerate() {
             if p.handle == 0
                 || p.width.max(1) > self.target_limit
@@ -1293,7 +1376,73 @@ impl SceneRenderer {
             return Err(Error::Poisoned);
         }
         self.validate_targets(passes.iter().copied())?;
-        targets::ensure(&self.gl, &mut self.targets, passes.iter().copied())
+        if targets::ensure(&self.gl, &mut self.targets, passes.iter().copied())? {
+            self.state.invalidate_textures();
+            self.state.depth = None;
+        }
+        Ok(())
+    }
+    /// Retire the next slot's GPU fence before scene composition so waiting does
+    /// not hold stale gameplay state.
+    pub fn prepare_frame(&mut self, deadline: Instant) -> Result<Option<DeferredReason>> {
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if self.cfg.width == 0 || self.cfg.height == 0 {
+            return Ok(Some(DeferredReason::Suspended));
+        }
+        if self.slot_ready {
+            return Ok(None);
+        }
+        let g = &self.gl;
+        let slot_index = self.next;
+        let slot = &mut self.slots[slot_index];
+        let start = Instant::now();
+        if !slot.fence.is_null() {
+            match fence_ready(deadline, |flags, timeout| unsafe {
+                (g.modern().client_wait)(slot.fence, flags, timeout)
+            }) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.prepared_wait_ns = nanos(start.elapsed());
+                    return Ok(Some(DeferredReason::GpuBusy));
+                }
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            }
+            unsafe {
+                (g.modern().delete_sync)(slot.fence);
+            }
+            slot.fence = ptr::null_mut();
+            self.completed = self.completed.max(slot.serial);
+        }
+        self.prepared_gpu_ns = if slot.query_pending {
+            let mut available = 0;
+            unsafe {
+                (g.timers().query_available)(
+                    slot.query,
+                    gl::QUERY_RESULT_AVAILABLE,
+                    &mut available,
+                );
+            }
+            slot.query_pending = false;
+            if available != 0 {
+                let mut ns = 0;
+                unsafe {
+                    (g.timers().query_result)(slot.query, gl::QUERY_RESULT, &mut ns);
+                }
+                Some(ns)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.prepared_wait_ns = nanos(start.elapsed());
+        self.slot_ready = true;
+        Ok(None)
     }
     pub fn draw(
         &mut self,
@@ -1329,64 +1478,30 @@ impl SceneRenderer {
                 wait_ns: 0,
             });
         }
+        if let Some(reason) = self.prepare_frame(deadline)? {
+            let wait_ns = self.prepared_wait_ns;
+            self.prepared_wait_ns = 0;
+            return Ok(FrameOutcome::Deferred { reason, wait_ns });
+        }
+        self.slot_ready = false;
+        let wait_ns = self.prepared_wait_ns;
+        self.prepared_wait_ns = 0;
+        let gpu = self.prepared_gpu_ns.take();
         let g = &self.gl;
         let slot_index = self.next;
         let slot = &mut self.slots[slot_index];
-        let start = Instant::now();
-        if !slot.fence.is_null() {
-            match fence_ready(deadline, |flags, timeout| unsafe {
-                (g.modern().client_wait)(slot.fence, flags, timeout)
-            }) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Ok(FrameOutcome::Deferred {
-                        reason: DeferredReason::GpuBusy,
-                        wait_ns: nanos(start.elapsed()),
-                    });
-                }
-                Err(e) => {
-                    self.poisoned = true;
-                    return Err(e);
-                }
-            }
-            unsafe {
-                (g.modern().delete_sync)(slot.fence);
-            }
-            slot.fence = ptr::null_mut();
-            self.completed = self.completed.max(slot.serial);
-        }
-        let gpu = if slot.query_pending {
-            let mut available = 0;
-            unsafe {
-                (g.timers().query_available)(
-                    slot.query,
-                    gl::QUERY_RESULT_AVAILABLE,
-                    &mut available,
-                );
-            }
-            slot.query_pending = false;
-            if available != 0 {
-                let mut ns = 0;
-                unsafe {
-                    (g.timers().query_result)(slot.query, gl::QUERY_RESULT, &mut ns);
-                }
-                Some(ns)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let wait_ns = nanos(start.elapsed());
         let serial = self
             .serial
             .checked_add(1)
             .ok_or(Error::Invalid("frame serial exhausted"))?;
-        let start = Instant::now();
-        for u in frame.updates {
-            if let Err(e) = self.textures.update(g, *u, self.completed) {
-                self.poisoned = true;
-                return Err(e);
+        let upload_start = Instant::now();
+        if !frame.updates.is_empty() {
+            self.state.invalidate_textures();
+            for u in frame.updates {
+                if let Err(e) = self.textures.update(g, *u, self.completed) {
+                    self.poisoned = true;
+                    return Err(e);
+                }
             }
         }
         let upload = || -> Result<()> {
@@ -1398,13 +1513,21 @@ impl SceneRenderer {
             slot.mesh.write(g, self.mode, frame.mesh)?;
             slot.textured.write(g, self.mode, frame.textured_vertices)
         };
-        if let Err(e) = upload().and_then(|_| targets::ensure(g, &mut self.targets, passes.clone()))
+        let target_allocated = match upload()
+            .and_then(|_| targets::ensure(g, &mut self.targets, passes.clone()))
         {
-            self.poisoned = true;
-            return Err(e);
+            Ok(allocated) => allocated,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
+        };
+        if target_allocated {
+            self.state.invalidate_textures();
+            self.state.depth = None;
         }
-        let upload_ns = nanos(start.elapsed());
-        let start = Instant::now();
+        let record_start = Instant::now();
+        let upload_ns = nanos(record_start.duration_since(upload_start));
         if self.cfg.gpu_timing {
             unsafe {
                 (g.timers().begin_query)(gl::TIME_ELAPSED, slot.query);
@@ -1431,10 +1554,12 @@ impl SceneRenderer {
             arrays_base_instance: self.arrays_base_instance,
             serial,
             depth_enabled: &mut self.depth_enabled,
+            state: &mut self.state,
             vertices: 0,
         };
         for (i, p) in passes.enumerate() {
             recorder.targets[i].begin(g, &p);
+            recorder.state.depth = None;
             recorder.record(&frame.projection, p.cameras, p.ops, true, p.depth);
             recorder.targets[i].initialized = true;
         }
@@ -1449,6 +1574,7 @@ impl SceneRenderer {
             (g.clear_color)(c[0], c[1], c[2], 1.);
             if needs_depth {
                 (g.depth_mask)(1);
+                recorder.state.depth = None;
             }
             (g.clear)(gl::COLOR_BUFFER_BIT | if needs_depth { gl::DEPTH_BUFFER_BIT } else { 0 });
             (g.color_mask)(1, 1, 1, 0);
@@ -1479,7 +1605,8 @@ impl SceneRenderer {
             self.completed = serial;
         }
         slot.serial = serial;
-        let record_ns = nanos(start.elapsed());
+        let present_start = Instant::now();
+        let record_ns = nanos(present_start.duration_since(record_start));
         if capture {
             match capture_rgba(g, self.cfg.width, self.cfg.height) {
                 Ok(p) => self.captured = Some(p),
@@ -1489,12 +1616,12 @@ impl SceneRenderer {
                 }
             }
         }
-        let start = Instant::now();
+        let swap_start = if capture { Instant::now() } else { present_start };
         if let Err(e) = self.surface.swap() {
             self.poisoned = true;
             return Err(e);
         }
-        let present_ns = nanos(start.elapsed());
+        let present_ns = nanos(swap_start.elapsed());
         self.serial = serial;
         self.next = (slot_index + 1) % self.cfg.slots;
         Ok(FrameOutcome::Presented(FrameReport {
@@ -1529,6 +1656,7 @@ struct Recorder<'a> {
     arrays_base_instance: Option<ArraysBaseInstance>,
     serial: u64,
     depth_enabled: &'a mut bool,
+    state: &'a mut GlStateCache,
     vertices: u64,
 }
 impl Recorder<'_> {
@@ -1537,7 +1665,6 @@ impl Recorder<'_> {
         reference: TextureRef,
         policy: MeshSampler,
         mesh: bool,
-        last_yuv: &mut Option<bool>,
     ) -> Option<u32> {
         let g = self.g;
         match reference {
@@ -1545,23 +1672,31 @@ impl Recorder<'_> {
                 let asset = self.textures.get_mut(id).expect("prevalidated image");
                 let t = asset.mark_and_get(self.serial);
                 if mesh {
-                    unsafe {
-                        (g.bind_texture)(gl::TEXTURE_2D, t.names[0]);
+                    if self.state.tex0 != t.names[0] {
+                        unsafe {
+                            (g.bind_texture)(gl::TEXTURE_2D, t.names[0]);
+                        }
+                        self.state.tex0 = t.names[0];
                     }
                 } else {
-                    bind_texture(g, self.sprite_uniforms, t, last_yuv);
+                    bind_texture(g, self.sprite_uniforms, t, self.state);
                 }
                 asset.change_sampler(g, reference.sampler(asset.authored_sampler(), mesh, policy));
                 Some(t.names[0])
             }
             TextureRef::Target { handle, .. } => {
                 let t = self.targets.iter_mut().find(|t| t.handle == handle)?;
-                t.bind(g, reference, mesh, policy);
-                if !mesh && *last_yuv != Some(false) {
+                if self.state.tex0 != t.texture {
+                    t.bind(g, reference, mesh, policy);
+                    self.state.tex0 = t.texture;
+                } else {
+                    t.bind_sampler(g, reference, mesh, policy);
+                }
+                if !mesh && self.state.yuv != Some(false) {
                     unsafe {
                         (g.uniform_1i)(self.sprite_uniforms.yuv, 0);
                     }
-                    *last_yuv = Some(false);
+                    self.state.yuv = Some(false);
                 }
                 Some(t.texture)
             }
@@ -1594,59 +1729,52 @@ impl Recorder<'_> {
         depth: bool,
     ) {
         let g = self.g;
-        let (
-            mut last_prog,
-            mut last_blend,
-            mut last_primary,
-            mut last_yuv,
-            mut last_additive,
-            mut last_depth,
-        ) = (None, None, None, None, None, None);
+        let mut cam_keys: [Option<usize>; 3] = [None; 3];
+        let mut last_primary: Option<(TextureRef, MeshSampler, bool)> = None;
         let mut primary_name = 0;
-        let mut cameras = [None; 3];
         for op in ops {
             if depth && matches!(op,DrawOp::Textured(r) if r.clear_depth) {
                 unsafe {
                     (g.depth_mask)(1);
                     (g.clear)(gl::DEPTH_BUFFER_BIT);
                 }
-                last_depth = None;
+                self.state.depth = None;
             }
             match *op {
                 DrawOp::Sprite(r) if r.count != 0 => {
-                    if last_prog != Some(0) {
+                    if self.state.program != self.sprite_program {
                         unsafe {
                             (g.use_program)(self.sprite_program);
-                            if let Some(draws) = &self.compatibility {
-                                compat::bind_vertices(g, draws.quad, false);
-                            } else {
-                                (g.modern().bind_vao)(self.slot.sprites.vao);
-                            }
                         }
-                        last_prog = Some(0);
+                        self.state.program = self.sprite_program;
                     }
-                    apply_depth(g, Depth::Off, &mut last_depth, self.depth_enabled);
-                    apply_blend(g, r.blend, &mut last_blend);
+                    if let Some(draws) = &self.compatibility {
+                        compat::bind_vertices(g, draws.quad, false);
+                    } else if self.state.vao != self.slot.sprites.vao {
+                        unsafe {
+                            (g.modern().bind_vao)(self.slot.sprites.vao);
+                        }
+                        self.state.vao = self.slot.sprites.vao;
+                    }
+                    apply_depth(g, Depth::Off, &mut self.state.depth, self.depth_enabled);
+                    apply_blend(g, r.blend, &mut self.state.blend);
                     apply_camera(
                         g,
                         projection,
                         matrices,
                         r.camera,
                         self.sprite_uniforms.mvp,
-                        &mut cameras[0],
+                        &mut cam_keys[0],
+                        &mut self.state.cameras[0],
                         flip,
                     );
                     let key = (r.texture, MeshSampler::Texture, false);
                     if last_primary != Some(key) {
-                        let Some(name) =
-                            self.primary(r.texture, MeshSampler::Texture, false, &mut last_yuv)
-                        else {
+                        let Some(name) = self.primary(r.texture, MeshSampler::Texture, false) else {
                             continue;
                         };
                         primary_name = name;
                         last_primary = Some(key);
-                        // Video sprites may replace unit 1 (the additive stage).
-                        last_additive = None;
                     }
                     unsafe {
                         if let Some(draws) = &self.compatibility {
@@ -1678,26 +1806,30 @@ impl Recorder<'_> {
                     self.vertices += 4 * u64::from(r.count);
                 }
                 DrawOp::Mesh(r) if r.count != 0 => {
-                    if last_prog != Some(1) {
+                    if self.state.program != self.mesh_program {
                         unsafe {
                             (g.use_program)(self.mesh_program);
-                            if self.compatibility.is_some() {
-                                compat::bind_vertices(g, self.slot.mesh.buffer, true);
-                            } else {
-                                (g.modern().bind_vao)(self.slot.mesh.vao);
-                            }
                         }
-                        last_prog = Some(1);
+                        self.state.program = self.mesh_program;
                     }
-                    apply_depth(g, Depth::Off, &mut last_depth, self.depth_enabled);
-                    apply_blend(g, r.blend, &mut last_blend);
+                    if self.compatibility.is_some() {
+                        compat::bind_vertices(g, self.slot.mesh.buffer, true);
+                    } else if self.state.vao != self.slot.mesh.vao {
+                        unsafe {
+                            (g.modern().bind_vao)(self.slot.mesh.vao);
+                        }
+                        self.state.vao = self.slot.mesh.vao;
+                    }
+                    apply_depth(g, Depth::Off, &mut self.state.depth, self.depth_enabled);
+                    apply_blend(g, r.blend, &mut self.state.blend);
                     apply_camera(
                         g,
                         projection,
                         matrices,
                         r.camera,
                         self.mesh_mvp,
-                        &mut cameras[1],
+                        &mut cam_keys[1],
+                        &mut self.state.cameras[1],
                         flip,
                     );
                     unsafe {
@@ -1706,50 +1838,55 @@ impl Recorder<'_> {
                     self.vertices += u64::from(r.count);
                 }
                 DrawOp::Textured(r) if r.count != 0 => {
-                    if last_prog != Some(2) {
+                    if self.state.program != self.textured_program {
                         unsafe {
                             (g.use_program)(self.textured_program);
-                            if let Some(api) = &g.modern {
-                                (api.bind_vao)(self.slot.textured_instances.vao);
-                            } else {
-                                self.slot.textured_bound = 0;
-                            }
                         }
-                        last_prog = Some(2);
+                        self.state.program = self.textured_program;
+                    }
+                    if let Some(api) = &g.modern {
+                        if self.state.vao != self.slot.textured_instances.vao {
+                            unsafe {
+                                (api.bind_vao)(self.slot.textured_instances.vao);
+                            }
+                            self.state.vao = self.slot.textured_instances.vao;
+                        }
+                    } else {
+                        self.slot.textured_bound = 0;
                     }
                     apply_depth(
                         g,
                         if depth { r.depth } else { Depth::Off },
-                        &mut last_depth,
+                        &mut self.state.depth,
                         self.depth_enabled,
                     );
-                    apply_blend(g, r.blend, &mut last_blend);
+                    apply_blend(g, r.blend, &mut self.state.blend);
                     apply_camera(
                         g,
                         projection,
                         matrices,
                         r.camera,
                         self.textured_mvp,
-                        &mut cameras[2],
+                        &mut cam_keys[2],
+                        &mut self.state.cameras[2],
                         flip,
                     );
                     let key = (r.texture, r.sampler, true);
                     if last_primary != Some(key) {
-                        let Some(name) = self.primary(r.texture, r.sampler, true, &mut last_yuv)
-                        else {
+                        let Some(name) = self.primary(r.texture, r.sampler, true) else {
                             continue;
                         };
                         primary_name = name;
                         last_primary = Some(key);
                     }
                     let additive = self.additive(r.additive).unwrap_or(primary_name);
-                    if last_additive != Some(additive) {
+                    if self.state.tex1 != additive {
                         unsafe {
                             (g.active_texture)(gl::TEXTURE0 + 1);
                             (g.bind_texture)(gl::TEXTURE_2D, additive);
                             (g.active_texture)(gl::TEXTURE0);
                         }
-                        last_additive = Some(additive);
+                        self.state.tex1 = additive;
                     }
                     let (buffer, first, count) = match r.geometry {
                         Geometry::Transient { first, count } => {
@@ -1763,7 +1900,7 @@ impl Recorder<'_> {
                     unsafe {
                         if self.slot.textured_bound != buffer {
                             (g.bind_buffer)(gl::ARRAY_BUFFER, buffer);
-                            textured_vertex_attrs(g);
+                            textured_vertex_attrs(g, self.compatibility.is_some());
                             self.slot.textured_bound = buffer;
                         }
                         if let Some(draws) = &self.compatibility {

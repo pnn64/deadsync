@@ -111,7 +111,7 @@ impl Target {
         }
         Ok(t)
     }
-    fn matches(&self, p: &OffscreenPass<'_>) -> bool {
+pub(super) fn matches(&self, p: &OffscreenPass<'_>) -> bool {
         self.handle == p.handle
             && self.width == p.width.max(1)
             && self.height == p.height.max(1)
@@ -148,6 +148,16 @@ impl Target {
             }
         }
     }
+    pub(super) fn bind_sampler(
+        &mut self,
+        g: &Gl,
+        reference: TextureRef,
+        mesh: bool,
+        override_sampler: super::MeshSampler,
+    ) {
+        let wanted = reference.sampler(Sampler::default(), mesh, override_sampler);
+        apply_sampler(g, &mut self.sampler, wanted);
+    }
     pub(super) fn bind(
         &mut self,
         g: &Gl,
@@ -158,28 +168,37 @@ impl Target {
         unsafe {
             (g.bind_texture)(gl::TEXTURE_2D, self.texture);
         }
-        let wanted = reference.sampler(Sampler::default(), mesh, override_sampler);
-        apply_sampler(g, &mut self.sampler, wanted);
+        self.bind_sampler(g, reference, mesh, override_sampler);
     }
 }
 
+/// Returns `true` if any target was newly allocated (mutating GL texture/FBO bindings).
 pub(super) fn ensure<'a>(
     g: &Gl,
     targets: &mut Vec<Target>,
     passes: impl Iterator<Item = OffscreenPass<'a>>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut allocated = false;
     for (i, p) in passes.enumerate() {
         if targets.get(i).is_some_and(|t| t.matches(&p)) {
             continue;
         }
+        if let Some(pos) = targets[i.min(targets.len())..]
+            .iter()
+            .position(|t| t.matches(&p))
+        {
+            targets.swap(i, i + pos);
+            continue;
+        }
         let t = Target::new(g, &p)?;
+        allocated = true;
         if let Some(old) = targets.get_mut(i) {
             std::mem::replace(old, t).destroy(g);
         } else {
             targets.push(t);
         }
     }
-    Ok(())
+    Ok(allocated)
 }
 pub(super) fn destroy(g: &Gl, targets: &mut Vec<Target>) {
     for t in targets.drain(..) {

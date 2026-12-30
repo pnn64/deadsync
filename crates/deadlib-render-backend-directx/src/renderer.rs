@@ -86,6 +86,7 @@ fn tearing_supported(factory: &Com) -> bool {
 struct WindowSurface {
     chain: Com,
     latency: Option<Handle>,
+    timer: Option<WaitTimer>,
     flags: u32,
     permit: bool,
     occluded: bool,
@@ -218,9 +219,11 @@ impl WindowSurface {
             };
             (None, max)
         };
+        let timer = latency.as_ref().and_then(|_| WaitTimer::new());
         Ok(Self {
             chain,
             latency,
+            timer,
             flags,
             permit: false,
             occluded: false,
@@ -250,6 +253,35 @@ impl WindowSurface {
         {
             // A ready waitable object grants one present opportunity.
             // Never consume it twice for a frame deferred on another gate.
+            if h.wait(0)? {
+                self.permit = true;
+                return Ok(None);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(Some(DeferredReason::QueueBusy));
+            }
+            // Long blocking VSync waits wake immediately on semaphore signal
+            // (kernel timer quantization only affects timeout expiration).
+            if left >= Duration::from_millis(32) {
+                let ms = left.as_millis().min(u32::MAX as u128 - 1) as u32;
+                if h.wait(ms)? {
+                    self.permit = true;
+                    return Ok(None);
+                }
+                return Ok(Some(DeferredReason::QueueBusy));
+            }
+            // Short bounded deadlines use a high-resolution waitable timer so
+            // timeouts don't quantize to Windows' 15.6 ms tick or spin on syscalls.
+            if let Some(timer) = &self.timer
+                && left > Duration::from_micros(250)
+            {
+                if h.wait_until_with_timer(timer, left)? {
+                    self.permit = true;
+                    return Ok(None);
+                }
+                return Ok(Some(DeferredReason::QueueBusy));
+            }
             loop {
                 if h.wait(0)? {
                     self.permit = true;
@@ -259,15 +291,7 @@ impl WindowSurface {
                 if left.is_zero() {
                     return Ok(Some(DeferredReason::QueueBusy));
                 }
-                let whole = left.as_millis().min(u32::MAX as u128 - 1) as u32;
-                if whole != 0 {
-                    if h.wait(whole)? {
-                        self.permit = true;
-                        break;
-                    }
-                } else {
-                    pause(left);
-                }
+                pause(left);
             }
         }
         Ok(None)
@@ -286,11 +310,11 @@ impl WindowSurface {
         if hr == DXGI_WAS_STILL_DRAWING {
             return Ok(Some(DeferredReason::PresentBusy));
         }
-        self.permit = false;
         if hr == DXGI_OCCLUDED {
             self.occluded = true;
             return Ok(Some(DeferredReason::Occluded));
         }
+        self.permit = false;
         check("IDXGISwapChain::Present", hr)?;
         Ok(None)
     }
@@ -942,7 +966,8 @@ impl Renderer {
                 "ResizeBuffers",
                 call!(s.chain,13,(u32,u32,u32,u32,u32)->Hr,0,w,h,0,s.flags),
             )?;
-            s.permit = false;
+            // ResizeBuffers does not re-signal the waitable semaphore; retain
+            // any already-acquired permit so the next draw cannot deadlock.
             s.occluded = false;
         }
         self.target = Some(Target::new(&self.device, &self.surface, w, h)?);

@@ -295,6 +295,7 @@ pub(super) struct Image {
     sampler: Sampler,
     current: std::cell::Cell<Sampler>,
     yuv: Option<Com>,
+    yuv_params: std::cell::Cell<[[f32; 4]; 2]>,
 }
 impl Image {
     pub(super) fn new(device: &Com, shape: sc::Shape, mut sampler: Sampler) -> Result<Self> {
@@ -343,6 +344,7 @@ impl Image {
             sampler,
             current: std::cell::Cell::new(sampler),
             yuv,
+            yuv_params: std::cell::Cell::new([[f32::NAN; 4]; 2]),
         })
     }
     pub(super) fn bound(&self) -> Bound<'_> {
@@ -378,8 +380,11 @@ impl Image {
                     self.planes[p].as_ref().unwrap().upload(ctx, bytes, row);
                 }
                 let constants = [levels, coeffs];
-                call!(ctx,48,(Raw,u32,*const Box3D,*const c_void,u32,u32)->(),
-                    self.yuv.as_ref().unwrap().raw(),0,ptr::null(),constants.as_ptr().cast(),0,0);
+                if self.yuv_params.get() != constants {
+                    call!(ctx,48,(Raw,u32,*const Box3D,*const c_void,u32,u32)->(),
+                        self.yuv.as_ref().unwrap().raw(),0,ptr::null(),constants.as_ptr().cast(),0,0);
+                    self.yuv_params.set(constants);
+                }
             }
         }
     }

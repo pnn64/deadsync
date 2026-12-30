@@ -113,18 +113,35 @@ impl Buffer {
         }
     }
     pub(super) fn flush(&self) -> Result<()> {
-        if !self.coherent {
+        self.flush_range(self.capacity)
+    }
+    pub(super) fn flush_range(&self, used_bytes: usize) -> Result<()> {
+        if !self.coherent && used_bytes != 0 {
             // The allocator pads each noncoherent subrange to atom boundaries.
-            // A dedicated allocation uses WHOLE_SIZE; pooled flushes never
-            // touch another buffer's atom.
+            // Clamp to the allocation's flush range while flushing only the
+            // written prefix (aligned up to nonCoherentAtomSize).
+            let allocation = self.allocation.as_ref().unwrap();
+            let atom = self.ctx.properties.limits.non_coherent_atom_size.max(1);
+            let aligned = (used_bytes as u64)
+                .checked_add(atom - 1)
+                .map_or(allocation.flush_size, |n| n & !(atom - 1));
+            let size = if allocation.flush_size == vk::WHOLE_SIZE {
+                let cap = self.capacity as u64;
+                if aligned >= cap {
+                    vk::WHOLE_SIZE
+                } else {
+                    aligned
+                }
+            } else {
+                aligned.min(allocation.flush_size)
+            };
             unsafe {
-                self.ctx.device().flush_mapped_memory_ranges(&[{
-                    let allocation = self.allocation.as_ref().unwrap();
+                self.ctx.device().flush_mapped_memory_ranges(&[
                     vk::MappedMemoryRange::default()
                         .memory(allocation.memory)
                         .offset(allocation.offset)
-                        .size(allocation.flush_size)
-                }])?
+                        .size(size),
+                ])?
             };
         }
         Ok(())

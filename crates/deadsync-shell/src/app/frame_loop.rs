@@ -10,7 +10,9 @@ impl App {
 
     #[inline(always)]
     pub(super) fn apply_present_back_pressure(&self) -> bool {
-        if self.state.shell.vsync_enabled {
+        if self.state.shell.vsync_enabled
+            || self.state.shell.frame_loop.frame_interval().is_some()
+        {
             return false;
         }
         #[cfg(target_os = "macos")]

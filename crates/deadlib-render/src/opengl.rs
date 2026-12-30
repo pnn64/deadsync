@@ -23,8 +23,10 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 // Fence waiting is bounded; driver calls and SwapBuffers may still block.
-// The shell samples the next scene rather than submitting a stale frame.
-const FENCE_BUDGET: Duration = Duration::from_millis(2);
+// Under VSync allow a full refresh budget; uncapped mode uses a 16 ms bound so
+// heavy integrated-GPU frames do not spuriously defer and re-prepare.
+const FENCE_BUDGET: Duration = Duration::from_millis(16);
+const VSYNC_BUDGET: Duration = Duration::from_millis(250);
 
 pub struct Texture {
     id: scene::TextureId,
@@ -221,12 +223,9 @@ impl Scratch {
         // Retained identities and source signatures persist across graph and
         // main passes, using the same resolution contract as native GL.
         let cached = &mut self.retained;
-        resolve_textured_mesh_geometries(
-            frame
-                .render_targets
-                .iter()
-                .flat_map(|p| p.tmesh_geometries.iter())
-                .chain(&frame.tmesh_geometries),
+        resolve_all_textured_mesh_geometries(
+            &frame.render_targets,
+            &frame.tmesh_geometries,
             &mut self.uploads,
             |key, v| {
                 if let Some((slot, entry)) = cached.get(key) {
@@ -448,6 +447,25 @@ impl State {
             deferred: 0,
         })
     }
+    #[inline]
+    fn budget(&self) -> Duration {
+        if self.vsync {
+            VSYNC_BUDGET
+        } else {
+            FENCE_BUDGET
+        }
+    }
+    pub(super) fn prepare_frame(&mut self) {
+        if self.configuration_error.is_some() || self.size.0 == 0 || self.size.1 == 0 {
+            return;
+        }
+        if let Err(e) = self
+            .renderer
+            .prepare_frame(Instant::now() + self.budget())
+        {
+            self.configuration_error = Some(e);
+        }
+    }
     pub(super) fn draw(
         &mut self,
         frame: &RenderFrame,
@@ -511,11 +529,12 @@ impl State {
             });
         let prepare_us = elapsed_us(started);
         let now = Instant::now();
+        let budget = self.budget();
         // SAFETY: zip and map borrow immutable frame and scratch slices;
         // clones yield identical descriptors in identical order.
         let outcome = unsafe {
             self.renderer
-                .draw_with_targets(&view, passes, now + FENCE_BUDGET, self.requested)?
+                .draw_with_targets(&view, passes, now + budget, self.requested)?
         };
         let mut stats = DrawStats {
             backend_prepare_us: prepare_us,

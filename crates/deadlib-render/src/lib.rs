@@ -92,6 +92,22 @@ impl Backend {
             state.prepare_drawable();
         }
     }
+
+    /// Acquires the next presentation slot / swapchain image prior to gameplay
+    /// stepping and scene composition so display-paced waits occur before
+    /// sampling audio time rather than holding a stale composed frame.
+    pub fn prepare_frame(&mut self) {
+        match &mut self.0 {
+            #[cfg(all(not(target_pointer_width = "32"), not(target_vendor = "win7")))]
+            BackendImpl::Vulkan(state) => state.prepare_frame(),
+            BackendImpl::OpenGL(state) => state.prepare_frame(),
+            #[cfg(all(target_os = "windows", not(target_vendor = "win7")))]
+            BackendImpl::DirectX(state) => state.prepare_frame(),
+            #[cfg(target_os = "macos")]
+            BackendImpl::Metal(state) => state.prepare_frame(),
+            BackendImpl::Software(_) => {}
+        }
+    }
     pub fn draw(
         &mut self,
         frame: &RenderFrame,
