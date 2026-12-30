@@ -2767,8 +2767,7 @@ fn select_music_sync_analysis_execution_is_shell_owned() {
         );
     }
     let theme_sync = theme.join("src/screens/components/select_music/sync_analysis.rs");
-    let pack_sync = read_source(theme.join("src/screens/pack_sync.rs"))
-        .expect("Pack Sync UI should be readable");
+    let pack_sync = module_source(&theme.join("src/screens/pack_sync.rs"), false);
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("shared runtime requests should be readable");
     let shell_manifest = read_source(root.join("crates/deadsync-shell/Cargo.toml"))
@@ -2828,8 +2827,7 @@ fn select_music_sync_analysis_execution_is_shell_owned() {
 fn pack_sync_runtime_state_is_explicit_and_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love");
-    let overlay = read_source(theme.join("src/screens/pack_sync.rs"))
-        .expect("Pack Sync overlay should be readable");
+    let overlay = module_source(&theme.join("src/screens/pack_sync.rs"), false);
     let options = read_source(theme.join("src/screens/options/pack_sync.rs"))
         .expect("Options Pack Sync source should be readable");
     let select_music = read_source(theme.join("src/screens/select_music/pack_sync.rs"))
@@ -8741,9 +8739,10 @@ fn simply_love_shared_visuals_use_theme_resolved_policy() {
 #[test]
 fn simply_love_mappings_uses_shell_prepared_config_state() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/mappings.rs"))
-            .expect("Simply Love mappings screen should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/mappings.rs"),
+        false,
+    );
     let views = read_source(root.join("crates/deadsync-theme-simply-love/src/views.rs"))
         .expect("Simply Love views should be readable");
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
@@ -8892,6 +8891,7 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     assert!(registry.contains("ThemeFlag::StepMania395 => ThemeMount"));
     assert!(registry.contains("InstalledMenu::mount::<StepManiaTheme>"));
     assert!(registry.contains("session_end: Some(Box::new(StepManiaSessionEnd))"));
+    assert!(registry.contains("session_end: Some(Box::new(OpenItgSessionEnd))"));
     let native_mount = registry.split("ThemeFlag::StepMania395 => ThemeMount").nth(1).unwrap()
         .split("ThemeFlag::SimplyLove => ThemeMount").next().unwrap();
     let openitg_mount = registry.split("ThemeFlag::OpenItg => ThemeMount").nth(1).unwrap();
@@ -8986,11 +8986,12 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     assert!(!evaluation_contract.contains("fn evaluation_departure_cue("));
     assert!(!evaluation_mount.contains("departure_cue:"));
     assert!(screen_nav.contains("screens.stage_presentation.evaluation_departure_cue(origin)"));
-    assert!(
-        contains_rust(native_mount, "post_song: None")
-            && !native_mount.contains("BASE_POST_SONG"),
-        "StepMania395 owns SessionEndPresentation and must not mount Simply Love post_song fallbacks"
-    );
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            contains_rust(mount_arm, "post_song: None") && !mount_arm.contains("BASE_POST_SONG"),
+            "{name} owns SessionEndPresentation and must not mount Simply Love post_song fallbacks"
+        );
+    }
     assert!(
         contains_rust(openitg_mount, "startup: |_| Box::new(OpenItgStartup::default())")
             && !openitg_mount.contains("startup: startup_screen"),
@@ -9034,10 +9035,13 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     for (interface, implementation) in [
         ("StagePresentation", "OpenItgStagePresentation"),
         ("StagePresentation", "StepManiaStagePresentation"),
+        ("SessionEndPresentation", "OpenItgSessionEnd"),
+        ("SessionEndPresentation", "StepManiaSessionEnd"),
         ("SelectionPresentation", "OpenItgSelectionPresentation"),
         ("SelectionPresentation", "StepManiaMusicWheel"),
         ("SystemOptionsPresentation", "OpenItgSystemOptions"),
         ("AttractPresentation", "OpenItgIntro"),
+        ("StartupPresentation", "OpenItgStartup"),
         ("StartupPresentation", "StepManiaStartup"),
         ("MusicWheelPresentation", "StepManiaMusicWheel"),
         ("PlayerOptionsLayout", "StepManiaPlayerOptions"),

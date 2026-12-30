@@ -24,7 +24,7 @@ update hooks, optional theme-specific overlays (`Option<ThemeOverlaysMount>`,
 omitted by `StepMania395` and `OpenItg`), startup loading, title, utility,
 flow, stage, optional post-song fallbacks (`Option<PostSongMount>`, omitted
 when a theme provides a native `SessionEndPresentation` such as StepMania
-3.95), Practice, Options, Player Options, Select Course, Select Music,
+3.95's `StepManiaSessionEnd` or OpenITG's `OpenItgSessionEnd`), Practice, Options, Player Options, Select Course, Select Music,
 Evaluation, attract, and chat presentations. `OpenItgTheme` and
 `StepManiaTheme` each supply their own native startup loading screen
 (`OpenItgStartup`, `StepManiaStartup`). Shared Pump/Dance menu-action mapping

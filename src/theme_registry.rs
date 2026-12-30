@@ -21,8 +21,8 @@ use deadsync_theme::color::ThemePalette;
 use deadsync_theme::select_music::{ThemeSelectCourse, ThemeSelectMusic};
 use deadsync_theme::{Theme, ThemeResources, ThemeTransitionAudio, ThemeTransitions};
 use deadsync_theme_openitg::{
-    OpenItgIntro, OpenItgPlayerOptions, OpenItgSelectionPresentation, OpenItgStagePresentation,
-    OpenItgStartup, OpenItgSystemOptions, OpenItgTheme,
+    OpenItgIntro, OpenItgPlayerOptions, OpenItgSelectionPresentation, OpenItgSessionEnd,
+    OpenItgStagePresentation, OpenItgStartup, OpenItgSystemOptions, OpenItgTheme,
 };
 use deadsync_theme_simply_love::SimplyLoveTheme;
 use deadsync_theme_simply_love::screens::components::shared::{hard_tech_arena, visual_style_bg};
@@ -508,7 +508,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             select_music: BASE_SELECT_MUSIC,
             player_options_editor: BASE_PLAYER_OPTIONS_EDITOR,
             evaluation: BASE_EVALUATION,
-            post_song: Some(BASE_POST_SONG),
+            post_song: None,
             service_screens: BASE_SERVICE_SCREENS,
             options: BASE_OPTIONS,
             pad_config: BASE_PAD_CONFIG,
@@ -516,7 +516,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             practice: BASE_PRACTICE,
             stage: Box::new(OpenItgStagePresentation::default()),
             stage_card: None,
-            session_end: None,
+            session_end: Some(Box::new(OpenItgSessionEnd)),
             gameplay: OPENITG_GAMEPLAY,
             practice_gameplay: SIMPLY_LOVE_GAMEPLAY,
             selection: Some(Box::new(OpenItgSelectionPresentation::default())),

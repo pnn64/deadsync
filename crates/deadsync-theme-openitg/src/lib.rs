@@ -10,6 +10,7 @@ mod menu;
 mod option_explanation;
 mod play_selection;
 mod player_options;
+mod post_game;
 mod presentation;
 mod profile_picker;
 mod resources;
@@ -31,6 +32,7 @@ pub use intro::{OpenItgDemonstration, OpenItgIntro, OpenItgIntroMedia};
 pub use menu::MenuState;
 pub use play_selection::{PlaySelectionCarousel, push_profile_load_actors};
 pub use player_options::OpenItgPlayerOptions;
+pub use post_game::OpenItgSessionEnd;
 pub use profile_picker::push_profile_picker_actors;
 pub use select_music::{
     WHEEL_BANNER_FADE, WHEEL_TO_PLAYER_OPTIONS_SECONDS, WheelBannerFrame, WheelBannerMotion,
