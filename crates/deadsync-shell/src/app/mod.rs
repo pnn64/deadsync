@@ -349,12 +349,13 @@ struct FramePolicy {
 impl FramePolicy {
     fn from_config(
         config: &config::app_config::Config,
-        background_video: fn(&config::app_config::Config, bool) -> Option<&'static str>,
+        background_video: Option<fn(&config::app_config::Config, bool) -> Option<&'static str>>,
     ) -> Self {
         Self {
             smx: SmxFramePolicy::from_config(config),
             lights: LightingFramePolicy::from_config(config),
-            theme_background_video: background_video(config, config.show_video_backgrounds),
+            theme_background_video: background_video
+                .and_then(|resolve| resolve(config, config.show_video_backgrounds)),
             game_flag: config.game_flag,
             gameplay_banner_mode: config.gameplay_banner_mode,
             version_overlay_side: config.version_overlay_side,
@@ -1811,7 +1812,7 @@ pub struct App {
     theme_locale: ThemeLocaleMount,
     language: Arc<deadsync_assets::language::LanguageBundle>,
     loading_label: Arc<str>,
-    theme_overlays: ThemeOverlaysMount,
+    theme_overlays: Option<ThemeOverlaysMount>,
     gameplay_presentation: GameplayPresentationMount,
     practice_gameplay_presentation: GameplayPresentationMount,
     practice_presentation: PracticePresentationFactory,
@@ -2262,7 +2263,10 @@ impl App {
         let backend_type = config.video_renderer;
         let software_renderer_threads = config.software_renderer_threads;
         let gfx_debug_enabled = config.gfx_debug;
-        let frame_policy = FramePolicy::from_config(&config, theme.overlays.background_video);
+        let frame_policy = FramePolicy::from_config(
+            &config,
+            theme.overlays.map(|overlays| overlays.background_video),
+        );
         let select_music_policy = select_music_views::SelectMusicFramePolicy::from_config(&config);
         let select_course_policy = SelectCourseFramePolicy::from_config(&config);
         let evaluation_policy = evaluation_views::EvaluationFramePolicy::from_config(&config);
@@ -2278,7 +2282,7 @@ impl App {
         let gameplay_presentation = theme.gameplay;
         let practice_gameplay_presentation = theme.practice_gameplay;
         let practice_presentation = theme.practice;
-        let browser_skin = browser_skin::Service::new(theme.content_browser.skin);
+        let browser_skin = browser_skin::Service::default();
         let twitch_chat = (theme.chat)();
         let request_toast = (theme.request_toast)();
         let ui_sfx = audio_requests::UiSfx::prepare(

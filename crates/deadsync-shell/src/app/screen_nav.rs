@@ -238,10 +238,13 @@ impl App {
             self.state
                 .screens
                 .refresh_visual_policies(&self.frame_config);
-            self.frame_policy.theme_background_video = (self.theme_overlays.background_video)(
-                &self.frame_config,
-                self.frame_policy.show_video_backgrounds,
-            );
+            self.frame_policy.theme_background_video =
+                self.theme_overlays.and_then(|overlays| {
+                    (overlays.background_video)(
+                        &self.frame_config,
+                        self.frame_policy.show_video_backgrounds,
+                    )
+                });
             self.mark_screen_entry_runtime_dirty(target);
             if matches!(prev, CurrentScreen::SelectMusic | CurrentScreen::SelectCourse)
                 && let Some(backend) = self.backend.as_mut()

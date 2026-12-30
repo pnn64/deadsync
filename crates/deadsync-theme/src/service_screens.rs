@@ -4,7 +4,6 @@ use crate::profile_picker::ManageLocalProfilesView;
 use crate::views::{GamepadSystemView, LightsTestView, PadProfileEntry, SmxAssignmentView};
 use crate::{AudioRequest, Screen, ThemeEffect, ThemeInputResult, ThemeTransitions};
 use deadsync_chart::{SongData, SyncPref};
-use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -525,12 +524,10 @@ pub trait ThemeContentBrowser: ThemeTransitions {
     type ContentBrowserDescribeView;
     type ContentBrowserRipOptions;
     type ContentBrowserNoteskin;
+    type ContentBrowserPreviewModels;
     type ContentBrowserReloadEvent;
     type ContentBrowserSyncRequest;
     type ContentBrowserSyncEvent;
-
-    fn preview_skin_textures(skin: &Self::ContentBrowserNoteskin) -> Vec<(Arc<str>, bool)>;
-    fn preview_skin_models(skin: &Self::ContentBrowserNoteskin) -> Box<dyn Any + Send>;
 
     fn init_content_browser() -> Self::ContentBrowserState;
     fn set_content_browser_color_index(state: &mut Self::ContentBrowserState, color_index: i32);
@@ -623,7 +620,7 @@ pub trait ThemeContentBrowser: ThemeTransitions {
     fn set_content_browser_preview_skin(
         state: &mut Self::ContentBrowserState,
         skin: Option<Arc<Self::ContentBrowserNoteskin>>,
-        models: Option<Box<dyn Any + Send>>,
+        models: Option<Self::ContentBrowserPreviewModels>,
     );
     fn take_content_browser_pending_reload_dirs(
         state: &mut Self::ContentBrowserState,

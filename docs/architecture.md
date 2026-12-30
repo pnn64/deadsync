@@ -18,8 +18,10 @@ root: it selects the installed theme in `src/theme_registry.rs` and passes its
 `ThemeMount` to `deadsync-shell`. Neither `deadsync` nor `deadsync-shell` is a
 dependency of engine, game, or theme crates.
 
-The mount supplies theme resources, per-theme palettes (`ThemePalette`),
-locale update hooks, theme-specific overlays, startup loading, title, utility,
+The mount supplies theme resources (including per-theme `bundled_music_paths()`
+for startup ReplayGain prewarm), per-theme palettes (`ThemePalette`), locale
+update hooks, optional theme-specific overlays (`Option<ThemeOverlaysMount>`,
+omitted by `StepMania395` and `OpenItg`), startup loading, title, utility,
 flow, stage, optional post-song fallbacks (`Option<PostSongMount>`, omitted
 when a theme provides a native `SessionEndPresentation` such as StepMania
 3.95), Practice, Options, Player Options, Select Course, Select Music,
@@ -27,19 +29,23 @@ Evaluation, attract, and chat presentations. `OpenItgTheme` and
 `StepManiaTheme` each supply their own native startup loading screen
 (`OpenItgStartup`, `StepManiaStartup`). Shared Pump/Dance menu-action mapping
 lives in `deadsync-input::menu_action` rather than in theme service-screen
-mounts. Host diagnostic and system overlays (FPS/timing stats, frame-stats
-histogram, build-version watermark, and system message toast), host language
-lookup (`Arc<LanguageBundle>`), and the theme-neutral pre-song selection flow
-and profile picker controllers (`STANDARD_SELECTION_FLOW`,
-`standard_profile_picker`) live in `deadsync-shell` directly so alternate
-themes (`OpenItgTheme`, `StepManiaTheme`, and future themes rendering via
-`SelectionPresentation`) run `SelectProfile`, `SelectStyle`, `SelectPlayMode`,
-and `ProfileLoad` without borrowing Simply Love's screen controllers.
-`src/main.rs` has no direct concrete theme imports; all concrete theme crates
-(`deadsync-theme-simply-love`, `deadsync-theme-openitg`, and
-`deadsync-theme-stepmania-395`) are composed solely in `src/theme_registry.rs`
-and are production dependencies of the `deadsync` executable alone. Shell
-integration tests exercise the same registry as the executable.
+mounts, and canonical preview-field noteskin inspection (`PreviewSkinModels`,
+`preview_skin_models`, `preview_skin_textures`) lives in
+`deadsync-assets::noteskin_preview` so the shell's chart-preview loader works
+directly without theme callbacks or type erasure. Host diagnostic and system
+overlays (FPS/timing stats, frame-stats histogram, build-version watermark,
+and system message toast), host language lookup (`Arc<LanguageBundle>`), and
+the theme-neutral pre-song selection flow and profile picker controllers
+(`STANDARD_SELECTION_FLOW`, `standard_profile_picker`) live in `deadsync-shell`
+directly so alternate themes (`OpenItgTheme`, `StepManiaTheme`, and future
+themes rendering via `SelectionPresentation`) run `SelectProfile`,
+`SelectStyle`, `SelectPlayMode`, and `ProfileLoad` without borrowing Simply
+Love's screen controllers. `src/main.rs` has no direct concrete theme imports;
+all concrete theme crates (`deadsync-theme-simply-love`,
+`deadsync-theme-openitg`, and `deadsync-theme-stepmania-395`) are composed
+solely in `src/theme_registry.rs` and are production dependencies of the
+`deadsync` executable alone. Shell integration tests exercise the same registry
+as the executable.
 
 The transition mount also supplies screen opacity and optional fixed entry/exit
 effects. Effects are prepared with the theme's resource manifest and played once

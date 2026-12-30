@@ -11,11 +11,12 @@
 //! gameplay uses too.
 
 use crate::graphics::RenderAssets;
-use crate::mounted_content_browser::{BrowserPreviewSkinModels, BrowserSkinMount};
+use crate::mounted_content_browser::BrowserPreviewSkinModels;
 use deadlib_image::RgbaImage;
 use deadlib_render::Backend;
 use deadlib_render_core::SamplerDesc;
 use deadsync_assets::noteskin::{self, Noteskin, Style};
+use deadsync_assets::noteskin_preview;
 use std::sync::{Arc, mpsc};
 
 /// Decoded textures the worker may hold ready ahead of the uploads. Small, so
@@ -32,8 +33,8 @@ enum Loaded {
     Failed(String),
 }
 
+#[derive(Default)]
 pub(super) struct Service {
-    skin_mount: BrowserSkinMount,
     /// The skin the browser wants, set on the way in.
     wanted: Option<String>,
     /// The skin being loaded; a different wanted name starts over.
@@ -51,19 +52,6 @@ pub(super) struct Service {
 }
 
 impl Service {
-    pub(super) fn new(skin_mount: BrowserSkinMount) -> Self {
-        Self {
-            skin_mount,
-            wanted: None,
-            name: None,
-            loading: None,
-            skin: None,
-            models: None,
-            ready: false,
-            keys: Vec::new(),
-            verify: false,
-        }
-    }
     /// The skin to have ready: read from the joined players on the way into
     /// the browser, so nothing reads profiles per frame.
     pub(super) fn want(&mut self, name: String) {
@@ -97,12 +85,11 @@ impl Service {
         }
         if gone || self.name.as_deref() != Some(wanted) {
             let wanted = wanted.to_owned();
-            let skin_mount = self.skin_mount;
             // Dropping the old receiver ends the old worker at its next send.
             *self = Self {
                 wanted: Some(wanted.clone()),
                 name: Some(wanted.clone()),
-                ..Self::new(skin_mount)
+                ..Self::default()
             };
             let (tx, rx) = mpsc::sync_channel(DECODED_AHEAD);
             let metrics = deadlib_present::space::Metrics::centered(
@@ -113,7 +100,7 @@ impl Service {
                 .name("browser-noteskin".to_owned())
                 .spawn(move || {
                     deadlib_present::space::set_current_metrics(metrics);
-                    load(skin_mount, &wanted, &tx);
+                    load(&wanted, &tx);
                 });
             if spawned.is_ok() {
                 self.loading = Some(rx);
@@ -172,9 +159,10 @@ impl Service {
 /// The worker: compile the skin, build what the window needs of it, and
 /// decode its textures one at a time as the application thread takes them.
 /// Stops at the first send nobody is waiting for.
-fn load(skin_mount: BrowserSkinMount, name: &str, tx: &mpsc::SyncSender<Loaded>) {
+fn load(name: &str, tx: &mpsc::SyncSender<Loaded>) {
+    const PREVIEW_COLS: usize = 4;
     let style = Style {
-        num_cols: 4,
+        num_cols: PREVIEW_COLS,
         num_players: 1,
     };
     let skin = match noteskin::load_itg_skin_cached(&style, name) {
@@ -184,8 +172,8 @@ fn load(skin_mount: BrowserSkinMount, name: &str, tx: &mpsc::SyncSender<Loaded>)
             return;
         }
     };
-    let textures = (skin_mount.textures)(&skin);
-    let models = (skin_mount.models)(&skin);
+    let textures = noteskin_preview::preview_skin_textures(&skin, PREVIEW_COLS);
+    let models = noteskin_preview::preview_skin_models(&skin, PREVIEW_COLS);
     if tx.send(Loaded::Skin(Arc::clone(&skin), models)).is_err() {
         return;
     }
@@ -251,28 +239,18 @@ mod tests {
     use super::*;
     use deadlib_render_core::SamplerWrap;
 
-    fn simply_love_skin_mount() -> BrowserSkinMount {
-        use deadsync_theme::service_screens::ThemeContentBrowser;
-        use deadsync_theme_simply_love::SimplyLoveTheme;
-        BrowserSkinMount {
-            textures: SimplyLoveTheme::preview_skin_textures,
-            models: SimplyLoveTheme::preview_skin_models,
-        }
-    }
-
     /// The worker hands over the skin, then every texture the window draws,
     /// decoded -- a model's set to repeat, as gameplay samples it -- then
     /// done, and nothing the window does not draw.
     #[test]
     fn the_worker_decodes_only_what_the_window_draws() {
         crate::tests::init_paths();
-        let mount = simply_love_skin_mount();
         let (tx, rx) = mpsc::sync_channel(DECODED_AHEAD);
-        let worker = std::thread::spawn(move || load(mount, "cyber", &tx));
+        let worker = std::thread::spawn(move || load("cyber", &tx));
         let Ok(Loaded::Skin(skin, _)) = rx.recv() else {
             panic!("the skin comes first");
         };
-        let wanted: Vec<String> = (mount.textures)(&skin)
+        let wanted: Vec<String> = noteskin_preview::preview_skin_textures(&skin, 4)
             .iter()
             .map(|(key, _)| deadsync_assets::textures::canonical_texture_key(key.as_ref()))
             .collect();
@@ -303,9 +281,8 @@ mod tests {
     #[test]
     fn an_abandoned_worker_stops() {
         crate::tests::init_paths();
-        let mount = simply_love_skin_mount();
         let (tx, rx) = mpsc::sync_channel(DECODED_AHEAD);
-        let worker = std::thread::spawn(move || load(mount, "default", &tx));
+        let worker = std::thread::spawn(move || load("default", &tx));
         assert!(matches!(rx.recv(), Ok(Loaded::Skin(..))));
         drop(rx);
         worker.join().expect("the worker exits");

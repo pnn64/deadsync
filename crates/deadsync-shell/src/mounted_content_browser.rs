@@ -18,24 +18,16 @@ pub use deadsync_theme::service_screens::{
     BrowserInstalledPack, BrowserPackShift, BrowserServicesView, BrowserSongRequest,
 };
 use deadsync_theme::service_screens::ThemeContentBrowser;
-use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub type BrowserRipRequest = deadsync_theme::service_screens::BrowserRipRequest<RipOptions>;
 pub type BrowserServices = BrowserServicesView<ContentBrowserSnapshots>;
-pub type BrowserPreviewSkinModels = Box<dyn Any + Send>;
-
-#[derive(Clone, Copy)]
-pub struct BrowserSkinMount {
-    pub textures: fn(&Noteskin) -> Vec<(Arc<str>, bool)>,
-    pub models: fn(&Noteskin) -> BrowserPreviewSkinModels,
-}
+pub type BrowserPreviewSkinModels = deadsync_assets::noteskin_preview::PreviewSkinModels;
 
 #[derive(Clone, Copy)]
 pub struct ContentBrowserMount {
     pub init: fn(&Config) -> InstalledContentBrowser,
-    pub skin: BrowserSkinMount,
 }
 
 pub struct InstalledContentBrowser {
@@ -60,6 +52,7 @@ impl InstalledContentBrowser {
                 ContentBrowserDescribeView = DescribeView,
                 ContentBrowserRipOptions = RipOptions,
                 ContentBrowserNoteskin = Noteskin,
+                ContentBrowserPreviewModels = BrowserPreviewSkinModels,
                 ContentBrowserReloadEvent = ContentReloadEvent,
                 ContentBrowserSyncRequest = SyncRequest,
                 ContentBrowserSyncEvent = SyncEvent,
@@ -355,6 +348,7 @@ where
             ContentBrowserDescribeView = DescribeView,
             ContentBrowserRipOptions = RipOptions,
             ContentBrowserNoteskin = Noteskin,
+            ContentBrowserPreviewModels = BrowserPreviewSkinModels,
             ContentBrowserReloadEvent = ContentReloadEvent,
             ContentBrowserSyncRequest = SyncRequest,
             ContentBrowserSyncEvent = SyncEvent,

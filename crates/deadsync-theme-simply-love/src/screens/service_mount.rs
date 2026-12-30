@@ -41,7 +41,6 @@ use deadsync_theme::{
     AudioRequest, DisplayModeChoice, FullscreenChoice, PresentPolicyChoice, RendererChoice, Screen,
     ThemeEffect, ThemeInputResult,
 };
-use std::any::Any;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -680,17 +679,10 @@ impl ThemeContentBrowser for SimplyLoveTheme {
     type ContentBrowserDescribeView = DescribeView;
     type ContentBrowserRipOptions = RipOptions;
     type ContentBrowserNoteskin = Noteskin;
+    type ContentBrowserPreviewModels = content_browser::PreviewSkinModels;
     type ContentBrowserReloadEvent = ContentReloadEvent;
     type ContentBrowserSyncRequest = crate::SimplyLoveSyncRequest;
     type ContentBrowserSyncEvent = crate::SimplyLoveSyncEvent;
-
-    fn preview_skin_textures(skin: &Noteskin) -> Vec<(Arc<str>, bool)> {
-        content_browser::preview_skin_textures(skin)
-    }
-
-    fn preview_skin_models(skin: &Noteskin) -> Box<dyn Any + Send> {
-        Box::new(content_browser::preview_skin_models(skin))
-    }
 
     fn init_content_browser() -> Self::ContentBrowserState {
         content_browser::init()
@@ -894,14 +886,8 @@ impl ThemeContentBrowser for SimplyLoveTheme {
     fn set_content_browser_preview_skin(
         state: &mut Self::ContentBrowserState,
         skin: Option<Arc<Noteskin>>,
-        models: Option<Box<dyn Any + Send>>,
+        models: Option<content_browser::PreviewSkinModels>,
     ) {
-        let models = models.and_then(|boxed| {
-            boxed
-                .downcast::<content_browser::PreviewSkinModels>()
-                .ok()
-                .map(|boxed| *boxed)
-        });
         content_browser::set_preview_skin(state, skin, models);
     }
 

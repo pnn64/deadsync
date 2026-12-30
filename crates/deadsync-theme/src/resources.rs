@@ -6,6 +6,11 @@ pub trait ThemeResources: Theme {
     const SOUNDS: ThemeSounds;
 
     fn asset_manifest() -> ThemeAssetManifest<impl Iterator<Item = TextureAssetSpec>>;
+
+    /// Bundled music tracks owned by this theme (for startup ReplayGain prewarm).
+    fn bundled_music_paths() -> impl Iterator<Item = &'static str> {
+        std::iter::empty()
+    }
 }
 
 /// Feedback for common interactions initiated by the shell.

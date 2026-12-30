@@ -2,8 +2,7 @@
 
 pub use crate::mounted_content_browser::{
     BrowserInstalledPack, BrowserPackShift, BrowserPreviewSkinModels, BrowserRipRequest,
-    BrowserServices, BrowserSkinMount, BrowserSongRequest, ContentBrowserMount,
-    InstalledContentBrowser,
+    BrowserServices, BrowserSongRequest, ContentBrowserMount, InstalledContentBrowser,
 };
 pub use crate::mounted_evaluation::{EvaluationMount, InstalledEvaluation};
 pub use crate::mounted_options::{InstalledOptions, OptionsInitRuntime, OptionsMount};
@@ -151,7 +150,7 @@ pub struct ThemeMount {
     pub resources: ThemeResourcesMount,
     pub palette: ThemePaletteMount,
     pub locale: ThemeLocaleMount,
-    pub overlays: ThemeOverlaysMount,
+    pub overlays: Option<ThemeOverlaysMount>,
     pub profile_picker: ProfilePickerFactory,
     pub selection_flow: SelectionFlowMount,
     pub select_course: SelectCourseMount,

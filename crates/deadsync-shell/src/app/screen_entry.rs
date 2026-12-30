@@ -561,7 +561,9 @@ impl App {
             // The shared SRPG background is hidden for the whole stage. Clear
             // its key once on entry instead of taking its global mutex every
             // gameplay frame.
-            (self.theme_overlays.set_background_video_key)(None);
+            if let Some(overlays) = self.theme_overlays {
+                (overlays.set_background_video_key)(None);
+            }
         }
         if matches!(prev, CurrentScreen::Gameplay | CurrentScreen::Practice)
             && !matches!(target, CurrentScreen::Gameplay | CurrentScreen::Practice)

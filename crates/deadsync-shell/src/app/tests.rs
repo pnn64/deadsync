@@ -245,7 +245,10 @@ fn frame_policy_compiles_live_config_values() {
         ..Default::default()
     };
     let mount = crate::theme_registry::mount(config::theme::ThemeFlag::SimplyLove);
-    let policy = FramePolicy::from_config(&config, mount.overlays.background_video);
+    let policy = FramePolicy::from_config(
+        &config,
+        mount.overlays.map(|overlays| overlays.background_video),
+    );
 
     assert!(policy.smx.input);
     assert!(policy.lights.smx_panel_lights);
@@ -253,6 +256,18 @@ fn frame_policy_compiles_live_config_values() {
     assert!(policy.theme_background_video.is_none());
     assert!(!policy.show_select_music_banners);
     assert!(!policy.show_version_overlay);
+    for theme in [
+        config::theme::ThemeFlag::StepMania395,
+        config::theme::ThemeFlag::OpenItg,
+    ] {
+        let alt_mount = crate::theme_registry::mount(theme);
+        assert!(alt_mount.overlays.is_none());
+        let alt_policy = FramePolicy::from_config(
+            &config,
+            alt_mount.overlays.map(|overlays| overlays.background_video),
+        );
+        assert!(alt_policy.theme_background_video.is_none());
+    }
 }
 
 #[test]

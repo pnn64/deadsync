@@ -65,101 +65,15 @@ const RECEPTOR_PRESS_HOLD_SECONDS: f32 = 0.09;
 /// Every layer authored for a tap or lift. Lifts fall back to the tap layers
 /// and both fall back to the legacy single-sprite note when a skin has no
 /// layered note for `index` (`col * NUM_QUANTIZATIONS + quant`).
+#[cfg(test)]
+use deadsync_assets::noteskin_preview::for_each_field_slot;
+
 pub(crate) fn preview_note_slots(
     skin: &Noteskin,
     part: NoteAnimPart,
     index: usize,
 ) -> &[SpriteSlot] {
-    let layers = if part == NoteAnimPart::Lift {
-        skin.lift_note_layers.get(index)
-    } else {
-        None
-    };
-    layers
-        .or_else(|| skin.note_layers.get(index))
-        .map(AsRef::as_ref)
-        .or_else(|| skin.notes.get(index).map(std::slice::from_ref))
-        .unwrap_or_default()
-}
-
-/// Every slot the field helpers can draw in columns `0..cols`: taps and lifts
-/// at every quantization, hold and roll heads, bodies and bottom caps, the
-/// mine, the receptor's layers and the W1 explosion. What a caller must have
-/// ready -- textures resident, model geometry built -- before it draws a
-/// field, and nothing a field never draws (top caps, other judgments'
-/// explosions). A slot two pieces share is visited once for each; callers
-/// dedupe.
-pub(crate) fn for_each_field_slot<'a>(
-    skin: &'a Noteskin,
-    cols: usize,
-    mut visit: impl FnMut(&'a SpriteSlot),
-) {
-    for col in 0..cols {
-        let col = skin_col(skin, col);
-        for part in [NoteAnimPart::Tap, NoteAnimPart::Lift] {
-            for quant in 0..NUM_QUANTIZATIONS {
-                preview_note_slots(skin, part, col * NUM_QUANTIZATIONS + quant)
-                    .iter()
-                    .for_each(&mut visit);
-            }
-        }
-        for roll in [false, true] {
-            let visuals = skin.hold_visuals_for_col(col, roll);
-            for layers in [&visuals.head_inactive_layers, &visuals.head_active_layers]
-                .into_iter()
-                .flatten()
-            {
-                layers.iter().for_each(&mut visit);
-            }
-            for slot in [&visuals.head_inactive, &visuals.head_active]
-                .into_iter()
-                .flatten()
-            {
-                visit(slot);
-            }
-            for slot in [
-                &visuals.body_inactive,
-                &visuals.body_active,
-                &visuals.bottomcap_inactive,
-                &visuals.bottomcap_active,
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|slot| hold_part_drawn(slot))
-            {
-                visit(slot);
-            }
-        }
-        if let Some(layers) = skin.mine_layers.get(col) {
-            layers.iter().for_each(&mut visit);
-        }
-        if let Some(slot) = skin.receptor_off.get(col) {
-            visit(slot);
-        }
-        for slot in [
-            skin.receptor_idle_glow_layers.get(col),
-            skin.receptor_glow.get(col),
-        ]
-        .into_iter()
-        .flatten()
-        .flatten()
-        {
-            visit(slot);
-        }
-        for layer in skin
-            .receptor_overlays
-            .get(col)
-            .into_iter()
-            .flat_map(|layers| layers.iter())
-        {
-            visit(&layer.slot);
-        }
-        if let Some(explosion) = skin.tap_explosion_for_col(col, "W1") {
-            for layer in explosion.layers.iter() {
-                visit(&layer.slot);
-            }
-        }
-    }
+    deadsync_assets::noteskin_preview::preview_note_slots(skin, part, index)
 }
 
 // Keep layer selection, animation, and model/sprite composition together so the

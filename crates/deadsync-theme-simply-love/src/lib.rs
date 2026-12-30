@@ -111,6 +111,10 @@ impl deadsync_theme::ThemeResources for SimplyLoveTheme {
     -> deadsync_theme::ThemeAssetManifest<impl Iterator<Item = deadlib_assets::TextureAssetSpec>> {
         asset_manifest()
     }
+
+    fn bundled_music_paths() -> impl Iterator<Item = &'static str> {
+        resources::bundled_music_asset_paths()
+    }
 }
 
 mod act_macro {

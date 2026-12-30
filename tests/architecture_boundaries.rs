@@ -2926,10 +2926,10 @@ fn overscan_runtime_and_persistence_are_shell_owned() {
 #[test]
 fn pad_config_fsr_policy_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/pad_config.rs"),
-    )
-    .expect("Pad Config source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/pad_config.rs"),
+        false,
+    );
     let shell = read_source(root.join("crates/deadsync-shell/src/app/smx_runtime.rs"))
         .expect("shell SMX runtime should be readable");
 
@@ -2946,8 +2946,8 @@ fn pad_config_fsr_policy_is_shell_owned() {
     assert!(
         screen.contains("fsr_enabled: bool")
             && screen.contains("pub const fn set_fsr_enabled")
-            && screen.matches("if !state.fsr_enabled").count() == 2,
-        "Pad Config input and presentation must share prepared FSR policy"
+            && screen.matches("if !state.fsr_enabled").count() == 3,
+        "Pad Config input, host keys, and presentation must share prepared FSR policy"
     );
     let select_mount = read_source(
         root.join("crates/deadsync-theme-simply-love/src/screens/select_mount.rs"),
@@ -8927,6 +8927,43 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     assert!(mounted_selection.contains("pub init_color: Option<"));
     assert!(mounted_selection.contains("init_color: None"));
     assert!(contains_rust(&mounting, "pub post_song: Option<PostSongMount>"));
+    assert!(contains_rust(&mounting, "pub overlays: Option<ThemeOverlaysMount>"));
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            contains_rust(mount_arm, "overlays: None") && !mount_arm.contains("BASE_OVERLAYS"),
+            "{name} must not mount Simply Love's theme overlays"
+        );
+    }
+    let resources_contract = production_source(&root.join("crates/deadsync-theme/src/resources.rs"));
+    assert!(contains_rust(&resources_contract, "fn bundled_music_paths()"));
+    for expected in [
+        "StepManiaTheme::bundled_music_paths()",
+        "SimplyLoveTheme::bundled_music_paths()",
+        "OpenItgTheme::bundled_music_paths()",
+    ] {
+        assert!(
+            registry.contains(expected),
+            "theme_registry::bundled_music_asset_paths must dispatch via {expected}"
+        );
+    }
+    let noteskin_preview =
+        production_source(&root.join("crates/deadsync-assets/src/noteskin_preview.rs"));
+    for item in [
+        "pub struct PreviewSkinModels",
+        "pub fn preview_skin_models(",
+        "pub fn preview_skin_textures(",
+    ] {
+        assert!(
+            contains_rust(&noteskin_preview, item),
+            "deadsync-assets::noteskin_preview must own {item}"
+        );
+    }
+    let content_browser_mount = production_source(&shell.join("mounted_content_browser.rs"));
+    let browser_skin = read_source(shell.join("app/browser_skin.rs"))
+        .expect("shell browser skin worker should be readable");
+    assert!(!content_browser_mount.contains("BrowserSkinMount"));
+    assert!(!content_browser_mount.contains("Box<dyn Any + Send>"));
+    assert!(!browser_skin.contains("SimplyLoveTheme"));
     assert!(
         contains_rust(native_mount, "post_song: None")
             && !native_mount.contains("BASE_POST_SONG"),
@@ -8942,6 +8979,9 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     let service_contract = production_source(&root.join("crates/deadsync-theme/src/service_screens.rs"));
     let service_mount = production_source(&shell.join("mounted_service_screens.rs"));
     assert!(!service_contract.contains("fn map_menu_action("));
+    assert!(!service_contract.contains("fn preview_skin_textures("));
+    assert!(!service_contract.contains("fn preview_skin_models("));
+    assert!(!service_contract.contains("Box<dyn Any + Send>"));
     assert!(!service_mount.contains("menu_action:"));
     for file in ["app/input_routing.rs", "app/stage_lifecycle.rs"] {
         assert!(

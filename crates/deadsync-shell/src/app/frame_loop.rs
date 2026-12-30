@@ -310,8 +310,10 @@ impl App {
             deadsync_online::rip_packs::runtime_set_sharing(config.share_rips);
             self.frame_config = config;
             self.frame_config_generation = generation;
-            self.frame_policy =
-                FramePolicy::from_config(&config, self.theme_overlays.background_video);
+            self.frame_policy = FramePolicy::from_config(
+                &config,
+                self.theme_overlays.map(|overlays| overlays.background_video),
+            );
             self.state.screens.refresh_visual_policies(&config);
             self.lighting_profiles = None;
             self.select_music_policy =
@@ -387,7 +389,9 @@ impl App {
             (0, None)
         };
         deadlib_present::runtime::tick(logic_dt);
-        (self.theme_overlays.tick_background)(logic_dt);
+        if let Some(overlays) = self.theme_overlays {
+            (overlays.tick_background)(logic_dt);
+        }
         self.fsr_monitor.poll_pending_saves();
         let standalone_snek_test = self.state.screens.current_screen == CurrentScreen::Input;
         let select_music_snek_test = self.state.screens.current_screen == CurrentScreen::SelectMusic

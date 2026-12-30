@@ -193,7 +193,9 @@ impl App {
         }
 
         let Some(backend) = self.backend.as_mut() else {
-            (self.theme_overlays.set_background_video_key)(None);
+            if let Some(overlays) = self.theme_overlays {
+                (overlays.set_background_video_key)(None);
+            }
             return;
         };
         let menu_movie = (self.state.screens.current_screen == CurrentScreen::Menu)
@@ -210,12 +212,14 @@ impl App {
             movie,
             ui_time_sec,
         );
-        let srpg_key = if menu_movie.is_none() {
-            self.dynamic_media.ui_background_key().cloned()
-        } else {
-            None
-        };
-        (self.theme_overlays.set_background_video_key)(srpg_key);
+        if let Some(overlays) = self.theme_overlays {
+            let srpg_key = if menu_movie.is_none() {
+                self.dynamic_media.ui_background_key().cloned()
+            } else {
+                None
+            };
+            (overlays.set_background_video_key)(srpg_key);
+        }
     }
 
     pub(super) fn append_gameplay_offset_prompt_actors(&self, actors: &mut Vec<Actor>) {
@@ -765,12 +769,12 @@ impl App {
             }
         }
 
-        if let Some(arena) = &self.arena {
+        if let (Some(arena), Some(overlays)) = (&self.arena, self.theme_overlays) {
             arena.draw(
                 &mut actors,
                 self.state.screens.current_screen,
                 &self.state.screens.select_music_state,
-                self.theme_overlays.hard_tech_arena,
+                overlays.hard_tech_arena,
             );
         }
         self.push_frame_stats_overlay(&mut actors);

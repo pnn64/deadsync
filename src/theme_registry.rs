@@ -1,8 +1,8 @@
 //! The executable connects installed themes to the application runtime.
 
 use super::mounted_theme::{
-    BrowserSkinMount, ChatPresentation, ContentBrowserMount, EvaluationMount,
-    GameplayPresentationMount, InstalledArrowCloudLogin, InstalledContentBrowser,
+    ChatPresentation, ContentBrowserMount, EvaluationMount, GameplayPresentationMount,
+    InstalledArrowCloudLogin, InstalledContentBrowser,
     InstalledCredits, InstalledEvaluation, InstalledEvaluationSummary, InstalledGameOver,
     InstalledGrooveStatsLogin, InstalledInitials, InstalledManageLocalProfiles, InstalledMappings,
     InstalledMenu, InstalledOptions, InstalledOverscanAdjustment, InstalledPadConfig,
@@ -21,7 +21,6 @@ use deadsync_theme::color::ThemePalette;
 use deadsync_theme::evaluation::ThemeEvaluation;
 use deadsync_theme::player_options::ThemePlayerOptions;
 use deadsync_theme::select_music::{ThemeSelectCourse, ThemeSelectMusic};
-use deadsync_theme::service_screens::ThemeContentBrowser;
 use deadsync_theme::{Theme, ThemeResources, ThemeTransitionAudio, ThemeTransitions};
 use deadsync_theme_openitg::{
     OpenItgIntro, OpenItgPlayerOptions, OpenItgSelectionPresentation, OpenItgStagePresentation,
@@ -114,11 +113,21 @@ pub fn init_locale(bundle: deadsync_assets::language::LanguageBundle) {
 }
 
 #[cfg_attr(test, allow(dead_code))]
-pub fn bundled_music_asset_paths(_theme: ThemeFlag) -> Vec<&'static str> {
-    deadsync_theme_simply_love::visual_styles::bundled_music_asset_paths()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
+pub fn bundled_music_asset_paths(theme: ThemeFlag) -> Vec<&'static str> {
+    let mut paths = std::collections::BTreeSet::new();
+    match theme {
+        ThemeFlag::StepMania395 => {
+            paths.extend(StepManiaTheme::bundled_music_paths());
+        }
+        ThemeFlag::SimplyLove => {
+            paths.extend(SimplyLoveTheme::bundled_music_paths());
+        }
+        ThemeFlag::OpenItg => {
+            paths.extend(OpenItgTheme::bundled_music_paths());
+            paths.extend(SimplyLoveTheme::bundled_music_paths());
+        }
+    }
+    paths.into_iter().collect()
 }
 
 const BASE_OVERLAYS: ThemeOverlaysMount = ThemeOverlaysMount {
@@ -348,10 +357,6 @@ const BASE_CONTENT_BROWSER: ContentBrowserMount = ContentBrowserMount {
             SimplyLoveVisualPolicyView::from_config,
         )
     },
-    skin: BrowserSkinMount {
-        textures: SimplyLoveTheme::preview_skin_textures,
-        models: SimplyLoveTheme::preview_skin_models,
-    },
 };
 
 const BASE_PLAYER_OPTIONS_EDITOR: PlayerOptionsEditorMount = PlayerOptionsEditorMount {
@@ -424,7 +429,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             resources: resources::<StepManiaTheme>(),
             palette: palette::<StepManiaTheme>(),
             locale: BASE_LOCALE,
-            overlays: BASE_OVERLAYS,
+            overlays: None,
             profile_picker: standard_profile_picker,
             selection_flow: STANDARD_SELECTION_FLOW,
             select_course: BASE_SELECT_COURSE,
@@ -464,7 +469,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             resources: base_resources(),
             palette: palette::<SimplyLoveTheme>(),
             locale: BASE_LOCALE,
-            overlays: BASE_OVERLAYS,
+            overlays: Some(BASE_OVERLAYS),
             profile_picker,
             selection_flow: BASE_SELECTION_FLOW,
             select_course: BASE_SELECT_COURSE,
@@ -500,7 +505,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             resources: resources::<OpenItgTheme>(),
             palette: palette::<OpenItgTheme>(),
             locale: BASE_LOCALE,
-            overlays: BASE_OVERLAYS,
+            overlays: None,
             profile_picker: standard_profile_picker,
             selection_flow: STANDARD_SELECTION_FLOW,
             select_course: BASE_SELECT_COURSE,
