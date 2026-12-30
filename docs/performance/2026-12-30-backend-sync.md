@@ -8,7 +8,8 @@ steady 240 Hz. The strongest matches to the reported scale were the 1698 Vulkan 
 current DirectX Mailbox, and the earlier WASAPI correction. The standard
 1641 Vulkan path did not reproduce a regression versus 177 wgpu on this
 machine. “Current” in the original comparison means the local build after
-PR #915 and the DirectX Mailbox and Win32 placement fixes.
+PR #915 and the DirectX Mailbox and Win32 placement fixes, before the
+[zero-timeout Mailbox follow-up](#directx-mailbox-follow-up).
 
 Across 59 captures, the largest absolute change in song time relative to
 the host clock was 0.045 ms for hardware renderers and 0.158 ms for
@@ -87,6 +88,41 @@ of display time and the advance of song time is
 In the first current run the 95th percentiles of the three absolute changes
 were 1.496, 0.465 and 0.023 ms respectively. These percentiles do not add.
 The largest variation came before the present event.
+
+### DirectX Mailbox follow-up
+
+The renderer now checks the DXGI queue twice with zero timeout. A slot
+available before recording allows a direct draw. If the slot becomes
+available during recording, the renderer copies the newly rendered image
+from the offscreen texture. Otherwise the next attempt samples the song
+again and replaces that image. GPU slot retirement keeps its own deadline.
+
+The [before and after captures](2026-12-30-directx-mailbox-poll.csv) used
+the same 12-second window, uncapped at 240 Hz with VSync off. All displayed
+events used hardware-composed independent flip without tearing. The test
+window was temporarily raised without activation for all three runs.
+Earlier probes with a covered window used composed flip and provided
+insufficient display coverage. They are excluded. The renderer does not
+change window stacking.
+
+| Capture order | Draws/s | Shown/s | Median age (ms) | p95 age (ms) | p95 motion error (ms) | Steps off by >1 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Poll, first run | 2,216 | 240.0 | 3.987 | 4.229 | 0.405 | 3 / 2,879 |
+| Previous 1 ms wait | 676 | 239.9 | 4.256 | 5.710 | 1.843 | 839 / 2,878 |
+| Poll, repeat | 2,222 | 240.0 | 3.985 | 4.249 | 0.433 | 1 / 2,879 |
+
+The p95 change in sample-to-present time between displayed images fell
+from 1.514 ms to 0.073 and 0.103 ms. The tradeoff is more work when
+uncapped. The two poll runs each rendered about nine scenes per displayed
+image. None of the three runs recorded a display gap over 6.25 ms or an
+audio underrun. One present in the repeat used the DXGI interval overlap
+check described below.
+
+For this comparison the old executable was the same binary as in the
+“Current” rows above. The new one was built from `5400676b4` with the poll
+change. Use the same reproduction commands below with `--renderer DirectX`
+and `--mode mailbox`. The two builds used 17,100 and 46,600 measured
+draws respectively. Allow extra draws on faster machines.
 
 ### DirectX Immediate
 

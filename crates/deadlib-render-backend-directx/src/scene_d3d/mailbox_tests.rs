@@ -22,6 +22,7 @@ fn busy_mailbox_renders_and_copies_only_the_latest_frame() {
         unreachable!()
     };
     assert!(std::mem::take(&mut w.permit));
+    let mut fastest_poll_ns = u64::MAX;
     for (serial, color) in [(1, [1., 0., 0., 1.]), (2, [0., 1., 0., 1.])] {
         let frame = SceneFrame {
             clear_color: color,
@@ -46,18 +47,22 @@ fn busy_mailbox_renders_and_copies_only_the_latest_frame() {
             report.serial, serial,
             "the GPU should still render the scene"
         );
+        fastest_poll_ns = fastest_poll_ns.min(report.queue_wait_ns);
         assert!(renderer.take_capture().is_none());
     }
+    // Measure only queue admission, excluding GPU retirement and recording.
+    // Use the faster attempt so one preemption does not fail the test.
+    assert!(
+        fastest_poll_ns < 1_000_000,
+        "both busy draws incurred the old 1 ms wait (best {fastest_poll_ns} ns)"
+    );
 
     let Surface::Window(w) = &mut renderer.surface else {
         unreachable!()
     };
     w.permit = true;
     let mut report = FrameReport::default();
-    assert_eq!(
-        renderer.publish_mailbox(deadline(), &mut report).unwrap(),
-        None
-    );
+    assert_eq!(renderer.publish_mailbox(&mut report).unwrap(), None);
     renderer.capture_texture().unwrap();
     renderer.read_capture().unwrap();
     let pixels = renderer.take_capture().unwrap();

@@ -185,8 +185,9 @@ retirement mechanism. `Vsync=1` uses interval-one present;
 supported. Mailbox uses interval zero without requesting tearing.
 On a waitable, nonblocking swap chain, the renderer polls DXGI before
 recording. If the queue is busy, it renders into one reusable RGBA8
-texture and gives DXGI up to 1 ms after recording to accept a copy.
-If the queue stays busy, the next frame replaces that image. Gameplay
+texture and polls again after recording. If a slot opened during the
+draw, it copies the scene to the back buffer and presents it. If the
+queue stays busy, the next frame replaces that image. Gameplay
 and rendering can run faster than refresh even when the compositor
 accepts only one frame per refresh. Screenshot requests stay pending
 until DXGI accepts a frame.
@@ -200,7 +201,7 @@ ranges when the driver supports it. Retained model vertices occupy
 never-overwritten ranges in a bounded pre-warmed arena, with one
 batched append upload for newly encountered meshes instead of one
 driver allocation per mesh. Mailbox allows up to 16 ms for GPU upload
-slot retirement, independently of the shorter presentation wait.
+slot retirement. The two DXGI queue checks use zero-timeout polls.
 The audio and game clocks are unchanged. A submitted
 frame or retired GPU query does not imply displayed scanout.
 

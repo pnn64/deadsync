@@ -20,9 +20,6 @@ const RGBA16F: u32 = 10;
 const D16: u32 = 55;
 const D24S8: u32 = 45;
 const BIND_DEPTH: u32 = 64;
-// Allow a short GPU completion wait after recording, even when the caller
-// has a much longer deadline for reusing an in-flight upload slot.
-const MAILBOX_WAIT: Duration = Duration::from_millis(1);
 const BIND_CONSTANT: u32 = 4;
 const GEN_MIPS: u32 = 1;
 
@@ -142,7 +139,10 @@ impl Cameras {
     #[inline]
     fn key(&self, matrix: usize) -> (Raw, usize) {
         if self.offset {
-            (self.buffers[matrix / CAMERA_PAGE].raw(), matrix % CAMERA_PAGE)
+            (
+                self.buffers[matrix / CAMERA_PAGE].raw(),
+                matrix % CAMERA_PAGE,
+            )
         } else {
             (self.buffers[matrix].raw(), 0)
         }
@@ -900,16 +900,14 @@ impl SceneRenderer {
     // Present(0) without tearing can leave the DXGI latency handle unsignaled
     // until vblank. Render into one reusable texture while the queue is full.
     // The immediate context orders each copy before the next overwrite.
-    fn publish_mailbox(
-        &mut self,
-        deadline: Instant,
-        report: &mut FrameReport,
-    ) -> Result<Option<DeferredReason>> {
+    fn publish_mailbox(&mut self, report: &mut FrameReport) -> Result<Option<DeferredReason>> {
         let Surface::Window(window) = &mut self.surface else {
             unreachable!("only a window can defer queue admission");
         };
+        // A permit may have arrived while recording. Poll once: waiting here
+        // would age this scene by a variable fraction of a refresh interval.
         let start = Instant::now();
-        let status = window.prepare(deadline.min(start + MAILBOX_WAIT))?;
+        let status = window.prepare(start)?;
         report.queue_wait_ns = report.queue_wait_ns.saturating_add(ns(start.elapsed()));
         if status.is_none() {
             let src = &self.mailbox_target.as_ref().ok_or(Error::Poisoned)?.texture;
@@ -1046,7 +1044,7 @@ impl SceneRenderer {
         }
         let queue_wait_before = r.queue_wait_ns;
         let pending = if use_mailbox_target {
-            self.publish_mailbox(deadline, &mut r)?
+            self.publish_mailbox(&mut r)?
         } else {
             None
         };
