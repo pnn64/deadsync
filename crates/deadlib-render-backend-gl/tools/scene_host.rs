@@ -151,6 +151,7 @@ struct PassRange {
 const MAX_PASSES: usize = 16;
 pub(super) struct Host {
     renderer: scene::SceneRenderer,
+    pub(super) wait_ns: u64,
     textures: [scene::TextureId; 3],
     projection: scene::Matrix,
     cameras: Vec<scene::Matrix>,
@@ -164,6 +165,10 @@ pub(super) struct Host {
     passes: Vec<PassRange>,
 }
 impl Host {
+    pub(super) fn has_swap_control(&self) -> bool {
+        self.renderer.has_swap_control()
+    }
+
     pub fn new(
         window: &Arc<Window>,
         w: u32,
@@ -256,6 +261,7 @@ impl Host {
         renderer.delete_texture(fresh).unwrap();
         Self {
             renderer,
+            wait_ns: 0,
             textures,
             projection: projection.to_cols_array(),
             cameras: Vec::with_capacity(128),
@@ -667,6 +673,10 @@ impl Host {
         let start = Instant::now();
         let outcome = self.renderer.draw(&view, deadline, capture).unwrap();
         let elapsed = ns(start.elapsed());
+        self.wait_ns = match &outcome {
+            FrameOutcome::Presented(r) => r.wait_ns,
+            FrameOutcome::Deferred { wait_ns, .. } => *wait_ns,
+        };
         match outcome {
             FrameOutcome::Presented(r) => (
                 true,

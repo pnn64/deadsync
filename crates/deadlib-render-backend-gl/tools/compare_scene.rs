@@ -21,6 +21,8 @@ use std::{
 #[path = "../../../tests/support/vulkan_scene.rs"]
 #[allow(dead_code)]
 mod fixture;
+#[cfg(all(windows, feature = "preview"))]
+mod mailbox;
 // Count Rust allocations in backend calls and the preview bridge, not the
 // event loop, frame fixtures, capture, or reporting. No driver allocations
 // are visible through this allocator.
@@ -295,6 +297,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |i, d| args.get(i).map_or(d, String::as_str);
     let kind = get(0, "native");
+    #[cfg(all(windows, feature = "preview"))]
+    if kind == "mailbox" {
+        return mailbox::run(&args[1..]);
+    }
     let task = get(1, "pixels");
     let frames: usize = get(2, "2400").parse().unwrap();
     let fps: u64 = get(3, "240").parse().unwrap();
