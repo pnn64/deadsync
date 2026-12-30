@@ -1,13 +1,13 @@
 //! Presentation interface for a completed stage or course.
 
-use crate::{ThemeEffect, ThemeTransitions, UiCue};
+use crate::{ThemeEffect, ThemeTransitions};
 use crate::select_music::SessionStyleView;
 use crate::views::{
     EvaluationOverview, EvaluationPlayerOverview, EvaluationScores, EvaluationStageView,
     HeartRateView,
 };
 use deadlib_assets::AssetView;
-use deadsync_core::{input::MAX_PLAYERS, session_flow::EvaluationOrigin};
+use deadsync_core::input::MAX_PLAYERS;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -271,10 +271,6 @@ pub trait ThemeEvaluation: ThemeTransitions {
         state: &mut Self::EvaluationState,
         input: &Self::EvaluationInput,
     ) -> ThemeEffect<Self::Screen, Self::RuntimeRequest>;
-    /// Cue for the theme's standard result departure.
-    fn evaluation_departure_cue(_origin: EvaluationOrigin) -> Option<UiCue> {
-        None
-    }
     fn handle_evaluation_raw_key(state: &mut Self::EvaluationState, key: &Self::EvaluationRawKey);
     fn handle_evaluation_raw_pad(state: &mut Self::EvaluationState, pad: &Self::EvaluationRawPad);
     fn evaluation_test_input_pane_active(state: &Self::EvaluationState) -> bool;

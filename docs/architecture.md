@@ -80,7 +80,8 @@ completion and reload still go through the game-owned lifecycle.
 Evaluation input emits a departure intent. The game selects the song or
 course return from the recorded origin. The mounted overview can supply
 its departure cue, readiness time, duration, and overlay through
-`StagePresentation`. The shell advances its existing transition clock.
+`StagePresentation` (which also supplies the fallback departure cue via
+`evaluation_departure_cue`). The shell advances its existing transition clock.
 The result view borrows that elapsed time for animation while the visit
 clock holds its original value.
 

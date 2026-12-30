@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::UiCue;
 use crate::views::{EvaluationOverview, GameplayHud, GameplayHudMotion};
+use deadsync_core::session_flow::EvaluationOrigin;
 
 pub struct StageLoadingView<'a> {
     pub title: &'a Arc<str>,
@@ -145,6 +146,11 @@ pub trait StagePresentation<A> {
 
     fn evaluation_departure(&self) -> Option<EvaluationDeparture<A>> {
         None
+    }
+
+    /// Fallback cue when leaving Evaluation without a custom [`EvaluationDeparture`].
+    fn evaluation_departure_cue(&self, origin: EvaluationOrigin) -> Option<UiCue> {
+        (origin == EvaluationOrigin::Song).then_some(UiCue::Confirm)
     }
 
     fn evaluation_audio(&self) -> EvaluationAudio {

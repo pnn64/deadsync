@@ -18,7 +18,6 @@ use super::mounted_theme::{
 };
 use deadsync_config::theme::ThemeFlag;
 use deadsync_theme::color::ThemePalette;
-use deadsync_theme::evaluation::ThemeEvaluation;
 use deadsync_theme::select_music::{ThemeSelectCourse, ThemeSelectMusic};
 use deadsync_theme::{Theme, ThemeResources, ThemeTransitionAudio, ThemeTransitions};
 use deadsync_theme_openitg::{
@@ -398,7 +397,6 @@ const BASE_EVALUATION: EvaluationMount = EvaluationMount {
             EvaluationRuntimeView::from_host,
         )
     },
-    departure_cue: SimplyLoveTheme::evaluation_departure_cue,
 };
 
 pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {

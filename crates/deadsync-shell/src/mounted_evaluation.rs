@@ -7,11 +7,9 @@ use deadlib_present::actors::Actor;
 use deadsync_assets::noteskin::Noteskin;
 use deadsync_config::app_config::Config;
 use deadsync_core::input::MAX_PLAYERS;
-use deadsync_core::session_flow::EvaluationOrigin;
 use deadsync_input::InputEvent;
 use deadsync_online::gameplay_lobby::LobbyRuntimeView;
 use deadsync_profile::{PlayStyle, PlayerSide};
-use deadsync_theme::UiCue;
 use deadsync_theme::app_requests::{AppEffect, RuntimeRequest};
 use deadsync_theme::evaluation::{EvaluationCaptureView, ThemeEvaluation};
 use deadsync_theme::views::{EvaluationScores, EvaluationStageView, HeartRateView};
@@ -40,7 +38,6 @@ pub struct EvaluationMount {
         &Config,
         i32,
     ) -> InstalledEvaluation,
-    pub departure_cue: fn(EvaluationOrigin) -> Option<UiCue>,
 }
 
 pub struct InstalledEvaluation {

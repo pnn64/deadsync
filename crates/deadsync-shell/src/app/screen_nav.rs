@@ -345,7 +345,7 @@ impl App {
         }
         let origin = screens.evaluation_origin;
         let cue = departure.as_ref().map_or_else(
-            || (screens.evaluation_mount.departure_cue)(origin),
+            || screens.stage_presentation.evaluation_departure_cue(origin),
             |exit| exit.cue,
         );
         screens.evaluation_departure = departure;

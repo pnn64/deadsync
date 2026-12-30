@@ -29,7 +29,7 @@ fn evaluation_session_emits_a_departure_and_keeps_its_cue_separate() {
     use super::{Screen, ThemeEffect, handle_input, handle_session_input};
     use crate::SimplyLoveTheme;
     use deadsync_core::session_flow::EvaluationOrigin;
-    use deadsync_theme::{UiCue, evaluation::ThemeEvaluation};
+    use deadsync_theme::{UiCue, stage::StagePresentation};
 
     let mut state = super::init(Default::default(), Default::default());
     state.return_to_course = true;
@@ -46,10 +46,13 @@ fn evaluation_session_emits_a_departure_and_keeps_its_cue_separate() {
     let back = press(VirtualAction::p2_back);
     assert!(matches!(handle_session_input(&mut state, &back), ThemeEffect::LeaveEvaluation));
     assert_eq!(
-        SimplyLoveTheme::evaluation_departure_cue(EvaluationOrigin::Song),
+        SimplyLoveTheme.evaluation_departure_cue(EvaluationOrigin::Song),
         Some(UiCue::Confirm),
     );
-    assert_eq!(SimplyLoveTheme::evaluation_departure_cue(EvaluationOrigin::Course), None);
+    assert_eq!(
+        SimplyLoveTheme.evaluation_departure_cue(EvaluationOrigin::Course),
+        None
+    );
 }
 
 #[test]

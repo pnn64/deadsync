@@ -252,8 +252,9 @@ fn course_startup_and_renewal_use_game_contracts() {
     assert!(!navigation.contains("select_course::reroll_selected_endless_cycle("));
     assert!(!navigation.contains("select_course::selected_course_cycle("));
 
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        true,
     );
     for (start, end) in [
         ("pub fn selected_course_cycle(", "pub fn selected_course_plan("),
@@ -319,8 +320,9 @@ fn course_selection_preparation_stays_below_the_theme() {
         "use deadsync_chart::course::{CourseCyclePlan, CourseSessionPlan, CourseStagePlan};",
     ));
 
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        true,
     );
     for delegation in [
         "PreparedCourseCatalog::new(",
@@ -6993,10 +6995,10 @@ fn music_wheel_runtime_data_is_shell_prepared() {
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_music.rs"),
         false,
     );
-    let select_course = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let select_course = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     assert!(select_music.contains("pub fn music_wheel_runtime_request"));
     assert!(select_course.contains("pub fn music_wheel_runtime_request"));
     assert!(select_course.contains("pub fn sync_runtime_view"));
@@ -7108,10 +7110,10 @@ fn selection_screen_chrome_and_search_use_prepared_player_state() {
         );
     }
 
-    let select_course = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let select_course = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     for prepared_use in [
         "players: [SelectFlowPlayerView; 2]",
         "if let Some(players) = view.players",
@@ -7145,10 +7147,10 @@ fn selection_screen_chrome_and_search_use_prepared_player_state() {
 #[test]
 fn select_course_score_pane_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     let (_, composition) = screen
         .split_once("pub fn push_actors")
         .expect("Select Course should keep an actor-composition entry point");
@@ -7216,10 +7218,10 @@ fn select_course_score_pane_is_shell_prepared() {
 #[test]
 fn select_course_runtime_and_caches_are_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let screen = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let screen = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     for runtime_access in [
         "config::runtime::get()",
         "profile::",
@@ -7317,10 +7319,10 @@ fn profile_load_preparation_worker_is_shell_owned() {
     assert!(profile_load.contains("state.next_screen.map(ThemeEffect::Navigate)"));
     assert!(!profile_load.contains("PlayMode"));
 
-    let select_course = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
-    )
-    .expect("Select Course source should be readable");
+    let select_course = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        false,
+    );
     assert!(!select_course.contains("deadsync_online::score_compat"));
     assert!(!select_course.contains("scores::played_chart_counts_for_machine"));
     assert!(select_course.contains("pub fn init(init_view: SelectCourseInitView)"));
@@ -8975,6 +8977,15 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     assert!(!player_options_contract.contains("fn player_options_noteskin_textures("));
     assert!(!player_options_mount.contains("NoteskinPreviewTexturesFn"));
     assert!(!option_previews.contains("SimplyLoveTheme"));
+    let stage_contract = production_source(&root.join("crates/deadsync-theme/src/stage.rs"));
+    let evaluation_contract =
+        production_source(&root.join("crates/deadsync-theme/src/evaluation.rs"));
+    let evaluation_mount = production_source(&shell.join("mounted_evaluation.rs"));
+    let screen_nav = production_source(&shell.join("app/screen_nav.rs"));
+    assert!(contains_rust(&stage_contract, "fn evaluation_departure_cue("));
+    assert!(!evaluation_contract.contains("fn evaluation_departure_cue("));
+    assert!(!evaluation_mount.contains("departure_cue:"));
+    assert!(screen_nav.contains("screens.stage_presentation.evaluation_departure_cue(origin)"));
     assert!(
         contains_rust(native_mount, "post_song: None")
             && !native_mount.contains("BASE_POST_SONG"),
@@ -14337,8 +14348,9 @@ fn course_type_is_owned_by_game_rules() {
     let rules_root = production_source(&root.join("crates/deadsync-rules/src/lib.rs"));
     let parser = production_source(&root.join("crates/deadsync-simfile/src/course.rs"));
     let theme = production_source(&root.join("crates/deadsync-theme/src/views.rs"));
-    let selection = production_source(
+    let selection = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/select_course.rs"),
+        true,
     );
     let runtime = production_source(&root.join("crates/deadsync-gameplay/src/course_run.rs"));
 
