@@ -60,10 +60,6 @@ impl ThemeSelectCourse for SimplyLoveTheme {
     type SelectCourseStart = PreparedCourseStart;
     type SelectCourseLaunchPrompt = StageLaunchPrompt;
 
-    fn course_stepchart_label(difficulty_name: &str, meter: Option<u32>) -> String {
-        select_course::course_stepchart_label(difficulty_name, meter)
-    }
-
     fn init_select_course_prepared(
         catalog: PreparedCourseCatalog,
         init_view: SelectCoursePresentationInitView,

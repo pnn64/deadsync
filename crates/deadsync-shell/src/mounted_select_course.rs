@@ -39,7 +39,6 @@ pub struct SelectCourseMount {
         SelectCoursePresentationInitRuntime,
         &Config,
     ) -> InstalledSelectCourse,
-    pub stepchart_label: fn(&str, Option<u32>) -> String,
 }
 
 pub struct InstalledSelectCourse {

@@ -61,7 +61,6 @@ use deadlib_present::space::{
     is_wide, screen_center_x, screen_center_y, screen_height, screen_width,
 };
 use deadsync_chart::course::{CourseCyclePlan, CourseSessionPlan};
-use deadsync_chart::song::standard_difficulty_index;
 use deadsync_chart::{ChartData, SongData};
 use deadsync_gameplay::stage_launch::{StageLaunchPrompt, StageLaunchRequest};
 use deadsync_input::{InputEvent, VirtualAction};

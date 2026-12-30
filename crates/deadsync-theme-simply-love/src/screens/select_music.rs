@@ -102,7 +102,6 @@ use std::time::{Duration, Instant};
 mod init;
 #[path = "select_music/input.rs"]
 mod input;
-#[path = "select_music/overlays.rs"]
 mod overlays;
 #[path = "select_music/pack_sync.rs"]
 mod pack_sync;
@@ -114,7 +113,6 @@ mod render;
 mod requests;
 #[path = "select_music/sync_graph.rs"]
 mod sync_graph;
-#[path = "select_music/sync_overlay.rs"]
 mod sync_overlay;
 #[path = "select_music/wheel.rs"]
 mod wheel;

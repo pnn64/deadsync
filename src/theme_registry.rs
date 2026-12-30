@@ -18,7 +18,7 @@ use super::mounted_theme::{
 };
 use deadsync_config::theme::ThemeFlag;
 use deadsync_theme::color::ThemePalette;
-use deadsync_theme::select_music::{ThemeSelectCourse, ThemeSelectMusic};
+use deadsync_theme::select_music::ThemeSelectMusic;
 use deadsync_theme::{Theme, ThemeResources, ThemeTransitionAudio, ThemeTransitions};
 use deadsync_theme_openitg::{
     OpenItgIntro, OpenItgPlayerOptions, OpenItgSelectionPresentation, OpenItgSessionEnd,
@@ -65,7 +65,7 @@ const STEPMANIA_GAMEPLAY: GameplayPresentationMount = GameplayPresentationMount 
     smx_overlay_alpha: |_, _| 1.0,
 };
 
-const FALLBACK_TRANSITIONS: ScreenTransitionMount = ScreenTransitionMount {
+const SIMPLY_LOVE_TRANSITIONS: ScreenTransitionMount = ScreenTransitionMount {
     kind: SimplyLoveTheme::transition_kind,
     actor_entry_seconds: SimplyLoveTheme::actor_entry_duration,
     actor_exit_seconds: SimplyLoveTheme::actor_exit_duration,
@@ -192,7 +192,6 @@ const BASE_SELECT_COURSE: SelectCourseMount = SelectCourseMount {
             SimplyLoveVisualPolicyView::from_config,
         )
     },
-    stepchart_label: SimplyLoveTheme::course_stepchart_label,
 };
 
 const BASE_SELECT_MUSIC: SelectMusicMount = SelectMusicMount {
@@ -460,7 +459,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
                 )
             }),
             startup: startup_screen,
-            transitions: FALLBACK_TRANSITIONS,
+            transitions: SIMPLY_LOVE_TRANSITIONS,
             resources: base_resources(),
             palette: palette::<SimplyLoveTheme>(),
             locale: BASE_LOCALE,

@@ -17,6 +17,18 @@ use deadsync_score::{
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Format the standard course difficulty + optional meter label for Player Options / stage entry.
+#[must_use]
+pub fn course_stepchart_label(difficulty_name: &str, meter: Option<u32>) -> String {
+    let idx = deadsync_chart::song::standard_difficulty_index(difficulty_name).unwrap_or(2);
+    let display = deadsync_chart::STANDARD_DIFFICULTY_NAMES[idx];
+    if let Some(meter) = meter {
+        format!("{display} {meter}")
+    } else {
+        display.to_string()
+    }
+}
+
 /// Session facts for the style badge, independent of the focused wheel item.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStyleView {
@@ -422,8 +434,6 @@ pub trait ThemeSelectCourse: ThemeTransitions {
     type SelectCourseCatalog;
     type SelectCourseStart;
     type SelectCourseLaunchPrompt;
-
-    fn course_stepchart_label(difficulty_name: &str, meter: Option<u32>) -> String;
 
     fn init_select_course_prepared(
         catalog: Self::SelectCourseCatalog,

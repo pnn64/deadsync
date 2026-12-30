@@ -571,7 +571,7 @@ impl App {
         let Some(stage) = course_run.run.next_stage() else {
             return false;
         };
-        let label = (self.state.screens.select_course_mount.stepchart_label)(
+        let label = deadsync_theme::select_music::course_stepchart_label(
             &course_run.run.course_difficulty_name,
             course_run.run.course_meter,
         );

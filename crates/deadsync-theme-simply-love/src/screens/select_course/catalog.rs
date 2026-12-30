@@ -19,15 +19,7 @@ pub fn course_title(name: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub fn course_stepchart_label(difficulty_name: &str, meter: Option<u32>) -> String {
-    let idx = standard_difficulty_index(difficulty_name).unwrap_or(2);
-    let display = color::DISPLAY_DIFFICULTY_NAMES[idx];
-    if let Some(meter) = meter {
-        format!("{display} {meter}")
-    } else {
-        display.to_string()
-    }
-}
+pub use deadsync_theme::select_music::course_stepchart_label;
 
 #[inline(always)]
 pub(super) fn chart_step_artist(chart: &ChartData) -> String {

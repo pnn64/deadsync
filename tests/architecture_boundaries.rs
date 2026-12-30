@@ -8897,8 +8897,8 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     let openitg_mount = registry.split("ThemeFlag::OpenItg => ThemeMount").nth(1).unwrap();
     for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
         assert!(
-            !mount_arm.contains("FALLBACK_TRANSITIONS"),
-            "{name} must mount its own native ScreenTransitionMount instead of FALLBACK_TRANSITIONS"
+            !mount_arm.contains("SIMPLY_LOVE_TRANSITIONS"),
+            "{name} must mount its own native ScreenTransitionMount instead of Simply Love transitions"
         );
     }
     for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
@@ -9000,6 +9000,16 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     assert!(!evaluation_contract.contains("fn evaluation_departure_cue("));
     assert!(!evaluation_mount.contains("departure_cue:"));
     assert!(screen_nav.contains("screens.stage_presentation.evaluation_departure_cue(origin)"));
+    let select_music_contract =
+        production_source(&root.join("crates/deadsync-theme/src/select_music.rs"));
+    let select_course_mount = production_source(&shell.join("mounted_select_course.rs"));
+    let stage_lifecycle = production_source(&shell.join("app/stage_lifecycle.rs"));
+    assert!(contains_rust(
+        &select_music_contract,
+        "pub fn course_stepchart_label(",
+    ));
+    assert!(!select_course_mount.contains("stepchart_label:"));
+    assert!(stage_lifecycle.contains("deadsync_theme::select_music::course_stepchart_label("));
     for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
         assert!(
             contains_rust(mount_arm, "post_song: None") && !mount_arm.contains("BASE_POST_SONG"),
@@ -15096,7 +15106,7 @@ fn transition_presentation_and_playback_timing_have_separate_owners() {
     assert!(!player_options.contains("ActiveTheme::in_transition"));
     assert!(!player_options.contains("ActiveTheme::out_transition"));
     let registry = production_source(&root.join("src/theme_registry.rs"));
-    assert!(registry.contains("transitions: FALLBACK_TRANSITIONS"));
+    assert!(registry.contains("transitions: SIMPLY_LOVE_TRANSITIONS"));
     assert!(registry.contains("entry: |screen| SimplyLoveTheme::in_transition(screen, None)"));
 
     // The endpoint still receives the final tick on the completion frame.
