@@ -112,7 +112,6 @@ mod requests;
 #[path = "select_music/sync_graph.rs"]
 mod sync_graph;
 mod sync_overlay;
-#[path = "select_music/wheel.rs"]
 mod wheel;
 #[cfg(test)]
 #[path = "select_music/tests.rs"]

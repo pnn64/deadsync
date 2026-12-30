@@ -4408,10 +4408,7 @@ fn simply_love_options_smx_assignment_uses_prepared_hardware_state() {
         "visibility.rs",
         "submenus/input_dev.rs",
     ] {
-        options_source
-            .push_str(&read_source(options.join(path)).unwrap_or_else(|_| {
-                panic!("Simply Love Options source {path} should be readable")
-            }));
+        options_source.push_str(&module_source(&options.join(path), false));
     }
     let effects = read_source(root.join("crates/deadsync-theme/src/app_requests.rs"))
         .expect("Simply Love effects should be readable");
@@ -7368,10 +7365,10 @@ fn profile_load_preparation_worker_is_shell_owned() {
 #[test]
 fn options_online_reinitialization_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let input = read_source(
-        root.join("crates/deadsync-theme-simply-love/src/screens/options/input.rs"),
-    )
-    .expect("Simply Love Options input should be readable");
+    let input = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/options/input.rs"),
+        false,
+    );
     assert!(!input.contains("deadsync_online::runtime::init"));
     assert_eq!(input.matches("queue_online_reinitialize(state)").count(), 2);
     assert!(input.contains("SubRowId::EnableGrooveStats | SubRowId::EnableBoogieStats"));
