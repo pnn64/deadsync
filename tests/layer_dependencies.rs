@@ -150,6 +150,7 @@ fn subsystem_forbids(owner: &str, dependency: &str, direct: bool) -> bool {
             ) || runtime_renderer(dependency)
         }
         "deadsync-theme" => dependency == "deadsync-notefield",
+        "deadsync-shell" => dependency.starts_with("deadsync-theme-"),
         _ => false,
     }
 }
@@ -211,7 +212,7 @@ fn dependency_violations(metadata: &Metadata, test_owner: Option<&str>) -> Vec<S
             continue;
         }
         let source_layer = layer(source);
-        if matches!(source_layer, Layer::Application | Layer::Other) {
+        if source == "deadsync" || matches!(source_layer, Layer::Other) {
             continue;
         }
         let mut visited = BTreeSet::from([source]);
@@ -333,16 +334,28 @@ fn optional_themes_are_registered_by_the_executable() {
         .iter()
         .find(|package| package.name == "deadsync")
         .expect("executable workspace package");
-    let theme = "deadsync-theme-openitg";
-    assert!(
-        executable
-            .dependencies
-            .iter()
-            .any(|dependency| { dependency.name == theme && dependency.kind.is_none() })
-    );
-    assert!(shell.dependencies.iter().all(|dependency| {
-        dependency.name != theme || dependency.kind.as_deref() == Some("dev")
-    }));
+    let themes: Vec<&str> = metadata
+        .packages
+        .iter()
+        .filter(|package| package.name.starts_with("deadsync-theme-"))
+        .map(|package| package.name.as_str())
+        .collect();
+    assert!(!themes.is_empty(), "expected at least one concrete theme");
+    for theme in themes {
+        assert!(
+            executable
+                .dependencies
+                .iter()
+                .any(|dependency| { dependency.name == theme && dependency.kind.is_none() }),
+            "executable must register concrete theme {theme} in production"
+        );
+        assert!(
+            shell.dependencies.iter().all(|dependency| {
+                dependency.name != theme || dependency.kind.as_deref() == Some("dev")
+            }),
+            "deadsync-shell must not depend on concrete theme {theme} outside dev-dependencies"
+        );
+    }
 }
 
 #[test]
@@ -470,9 +483,22 @@ fn guard_follows_workspace_bridges_and_ignores_dev_edges() {
 #[test]
 fn guard_accepts_downward_dependencies_and_application_composition() {
     let metadata = fixture(vec![
-        package("deadsync", &[("deadsync-shell", None)]),
-        package("deadsync-shell", &[("deadsync-theme-future", None)]),
-        package("deadsync-theme-future", &[("deadsync-future", None)]),
+        package(
+            "deadsync",
+            &[("deadsync-shell", None), ("deadsync-theme-future", None)],
+        ),
+        package(
+            "deadsync-shell",
+            &[
+                ("deadsync-theme", None),
+                ("deadsync-theme-future", Some("dev")),
+            ],
+        ),
+        package(
+            "deadsync-theme-future",
+            &[("deadsync-theme", None), ("deadsync-future", None)],
+        ),
+        package("deadsync-theme", &[("deadsync-future", None)]),
         package("deadsync-future", &[("deadlib-future", None)]),
         package("deadlib-future", &[("deadsync-future", Some("dev"))]),
     ]);
@@ -482,6 +508,7 @@ fn guard_accepts_downward_dependencies_and_application_composition() {
 #[test]
 fn subsystem_guards_follow_helpers_and_report_the_full_path() {
     for (owner, forbidden) in [
+        ("deadsync-shell", "deadsync-theme-future"),
         ("deadsync-gameplay", "deadsync-score"),
         ("deadsync-gameplay", "deadsync-profile-gameplay"),
         ("deadsync-gameplay", "deadlib-audio-backend-alsa"),

@@ -11,17 +11,23 @@ scoring, failure, input semantics, and chart behavior belong to the game.
 | Themes | `deadsync-theme`, `deadsync-theme-*` | Screen presentation, layout, fonts, colors, menus, evaluation, and HUD appearance. Consume game data and translate user actions into requests. |
 
 Production dependencies point downward. Themes can use game and engine crates.
-Game crates can use engine crates. The `deadsync` executable selects the
-installed theme in `src/theme_registry.rs` and passes its presentation to
-`deadsync-shell`. Neither crate is a dependency of engine, game, or theme crates.
+Game crates can use engine crates. `deadsync-shell` depends only on the shared
+`deadsync-theme` contract crate in production — never on any concrete
+`deadsync-theme-*` crate. The `deadsync` executable is the sole composition
+root: it selects the installed theme in `src/theme_registry.rs` and passes its
+`ThemeMount` to `deadsync-shell`. Neither `deadsync` nor `deadsync-shell` is a
+dependency of engine, game, or theme crates.
 
-The mount supplies title, stage, selection, System Options, Player Options,
-attract, and chat presentations and their supplemental assets. The shell
-passes game state, elapsed time, input intent, and ready media through
-contracts in `deadsync-theme`. Themes own the layout, animation, resource
-choices, and presentation state. OpenITG is a production dependency of
-the executable. Shell integration tests exercise the same
-registry as the executable.
+The mount supplies theme resources, palettes, locale hooks, overlays, title,
+utility, flow, stage, post-song, Practice, Options, Player Options,
+Select Course, Select Music, Evaluation, attract, and chat presentations. The
+shell passes game state, elapsed time, input intent, and ready media through
+contracts in `deadsync-theme` and opaque mounted handles in `deadsync-shell`.
+Themes own the layout, animation, resource choices, and presentation state.
+All concrete theme crates (`deadsync-theme-simply-love`,
+`deadsync-theme-openitg`, and `deadsync-theme-stepmania-395`) are production
+dependencies of the `deadsync` executable alone. Shell integration tests
+exercise the same registry as the executable.
 
 The transition mount also supplies screen opacity and optional fixed entry/exit
 effects. Effects are prepared with the theme's resource manifest and played once
@@ -145,13 +151,16 @@ Shell services accept runtime requests and publish events through
 and ranking in `deadsync-simfile`. Each theme owns any search overlay and
 passes the current chart type in its request.
 
-The shell still depends on the default theme for the Player Options editor,
-parts of Select Music, System Options, and Evaluation. The executable mounts
-gameplay presenters through the shell. `deadsync-assets` shares the asset-backed
-background drawing, profile-selected field feedback, and text prewarming.
-OpenITG and StepMania 3.95 each mount the shared gameplay presenter with their
-own HUD artwork, labels, and layouts. Practice uses the Simply Love gameplay
-adapter with the existing editor. All presenters use the same prepared stage.
+The shell no longer depends on any concrete theme crate in production. The
+executable mounts all screens, gameplay presenters, and shared base
+controllers (Options, Player Options, Select Course, Select Music, Practice,
+Evaluation, and utility/flow screens) into `deadsync-shell` through
+`src/theme_registry.rs`. `deadsync-assets` shares the asset-backed background
+drawing, profile-selected field feedback, and text prewarming. OpenITG and
+StepMania 3.95 each mount the shared gameplay presenter with their own HUD
+artwork, labels, and layouts, and share mounted base controllers where they do
+not supply a custom screen controller. All presenters use the same prepared
+stage.
 The standard gameplay HUD reads its lobby code through a shell-supplied
 accessor to the live session. OpenITG and StepMania 3.95 draw their own labels.
 The shell prepares the standard presenter's display settings. Both title
@@ -773,7 +782,10 @@ including newly added crates. It checks transitive workspace paths and uses
 package names, so renamed dependencies do not hide upward edges. Optional,
 target-specific, and build dependencies are included. Development dependencies
 are excluded because tests may exercise multiple layers together. Third-party
-dependency internals are not traversed.
+dependency internals are not traversed. It also enforces that `deadsync-shell`
+has no production dependency on any `deadsync-theme-*` crate and that every
+concrete `deadsync-theme-*` crate is registered solely by the `deadsync`
+executable.
 
 The game asset and simfile crates, and the gameplay, online, and song-Lua
 controller crates, additionally have a test-build guard: their direct development
@@ -1076,9 +1088,11 @@ completed stage's song, chart, and grade. The shell captures the automatic
 screenshot criteria before giving the result to the theme, and the theme
 reports when it has finished showing animations and dialogs.
 
-Several screens and runtime requests still use concrete Simply Love types.
-The Evaluation mount still uses Simply Love's presentation context, runtime
-views, and auxiliary pane controller.
-Both title menus emit shared navigation effects and semantic UI cues directly.
-Several screen controllers and their service requests still come from Simply
-Love through `ActiveTheme`.
+The production crate divide between `deadsync-shell` and concrete themes is
+complete and compiler-enforced: `deadsync-shell` interacts with all installed
+themes through `deadsync-theme` contracts and opaque `ThemeMount` handles wired
+in `src/theme_registry.rs`. Within `src/theme_registry.rs`, OpenITG and
+StepMania 3.95 still share Simply Love's base screen controllers (Options,
+Player Options, Select Music, Select Course, Practice, and Evaluation auxiliary
+panes) until alternate themes provide standalone replacements or those
+controllers are generalized further.

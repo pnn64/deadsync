@@ -1,16 +1,14 @@
-use crate::ActiveTheme;
-use deadsync_config as config;
+use crate::mounted_post_song::PostSongHostRuntime;
 use deadsync_online::score_compat as scores;
 use deadsync_profile::{PlayerSide, compat as profile};
 use deadsync_score::stage_stats::StageSummary;
-use deadsync_theme::color::ThemeJudgmentPalette;
-use deadsync_theme_simply_love::views::{PostSongPlayerView, PostSongRuntimeView};
+use deadsync_theme::color::JudgmentPalettePreset;
+use deadsync_theme::post_game::PostSongPlayerView;
 
-fn player_view(side: PlayerSide) -> PostSongPlayerView {
+fn player_view(side: PlayerSide, judgment_preset: JudgmentPalettePreset) -> PostSongPlayerView {
     let player = profile::get_for_side(side);
-    let judgment_palette =
-        deadsync_config::judgment_palettes::runtime_catalog(ActiveTheme::JUDGMENT_PRESET)
-            .resolve(player.judgment_palette_id.as_deref());
+    let judgment_palette = deadsync_config::judgment_palettes::runtime_catalog(judgment_preset)
+        .resolve(player.judgment_palette_id.as_deref());
     PostSongPlayerView {
         joined: profile::is_session_side_joined(side),
         guest: profile::is_session_side_guest(side),
@@ -25,33 +23,33 @@ fn player_view(side: PlayerSide) -> PostSongPlayerView {
     }
 }
 
-pub(crate) fn runtime_view() -> PostSongRuntimeView {
-    let cfg = config::runtime::get();
+pub(crate) fn runtime_view(judgment_preset: JudgmentPalettePreset) -> PostSongHostRuntime {
     let session = profile::get_session_snapshot();
-    PostSongRuntimeView {
-        players: [player_view(PlayerSide::P1), player_view(PlayerSide::P2)],
+    PostSongHostRuntime {
+        players: [
+            player_view(PlayerSide::P1, judgment_preset),
+            player_view(PlayerSide::P2, judgment_preset),
+        ],
         play_style: session.play_style,
         player_side: session.player_side,
-        machine_font: cfg.machine_font,
-        translated_titles: cfg.translated_titles,
-        zmod_rating_box_text: cfg.zmod_rating_box_text,
-        difficulty_color_scheme: cfg.difficulty_color_scheme,
-        three_key_navigation: cfg.three_key_navigation,
-        srpg10_visuals: cfg.visual_style.is_srpg()
-            && matches!(cfg.srpg_variant, config::theme::SrpgVariant::Srpg10),
         machine_leaderboards: std::collections::HashMap::default(),
     }
 }
 
-pub(crate) fn gameover_runtime_view() -> PostSongRuntimeView {
-    let mut view = runtime_view();
+pub(crate) fn gameover_runtime_view(
+    judgment_preset: JudgmentPalettePreset,
+) -> PostSongHostRuntime {
+    let mut view = runtime_view(judgment_preset);
     view.players[0].total_songs_played = scores::total_songs_played_for_side(PlayerSide::P1);
     view.players[1].total_songs_played = scores::total_songs_played_for_side(PlayerSide::P2);
     view
 }
 
-pub(crate) fn initials_runtime_view(stages: &[StageSummary]) -> PostSongRuntimeView {
-    let mut view = runtime_view();
+pub(crate) fn initials_runtime_view(
+    stages: &[StageSummary],
+    judgment_preset: JudgmentPalettePreset,
+) -> PostSongHostRuntime {
+    let mut view = runtime_view(judgment_preset);
     for hash in stages.iter().flat_map(|stage| {
         stage
             .players
@@ -116,7 +114,8 @@ pub(crate) fn initials_runtime_view(stages: &[StageSummary]) -> PostSongRuntimeV
 
 pub(crate) fn name_entry_records(
     stages: &[StageSummary],
-    runtime: &PostSongRuntimeView,
+    runtime: &PostSongHostRuntime,
+    translated_titles: bool,
 ) -> [Vec<deadsync_theme::post_game::NameEntryRecord>; 2] {
     std::array::from_fn(|side| {
         if !runtime.players[side].name_entry_eligible {
@@ -152,7 +151,7 @@ pub(crate) fn name_entry_records(
                     .filter_map(|(personal, rank)| {
                         rank.filter(|rank| *rank <= 5).map(|rank| {
                             deadsync_theme::post_game::NameEntryRecord {
-                                title: stage.song.display_title(runtime.translated_titles).into(),
+                                title: stage.song.display_title(translated_titles).into(),
                                 difficulty: player.chart.difficulty.as_str().into(),
                                 rank,
                                 personal,

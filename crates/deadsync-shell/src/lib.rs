@@ -31,7 +31,17 @@ mod lighting;
 pub mod live_case;
 mod local_profiles;
 mod main_menu;
+mod mounted_content_browser;
+mod mounted_evaluation;
+mod mounted_options;
+mod mounted_pad_config;
 mod mounted_player_options;
+mod mounted_post_song;
+mod mounted_profile_picker;
+mod mounted_select_course;
+mod mounted_select_music;
+mod mounted_selection_flow;
+mod mounted_service_screens;
 pub mod mounted_theme;
 mod title_menu;
 mod mappings;
@@ -81,7 +91,6 @@ pub(crate) use runtime::ShellState;
 pub(crate) use session::SessionState;
 pub(crate) use stutter_diag::StutterDiagRecorder;
 
-pub(crate) type ActiveTheme = deadsync_theme_simply_love::SimplyLoveTheme;
 pub(crate) use deadsync_theme::Screen as ThemeScreen;
 pub(crate) type TransitionState = deadsync_theme::TransitionState<ThemeScreen>;
 

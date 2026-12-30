@@ -12,6 +12,7 @@ mod runtime;
 mod screen;
 pub mod select_music;
 pub mod selection;
+pub mod service_screens;
 pub mod stage;
 pub mod startup;
 pub mod system_options;

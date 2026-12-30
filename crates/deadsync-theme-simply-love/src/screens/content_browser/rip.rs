@@ -233,20 +233,7 @@ pub(super) struct Toast {
 }
 
 /// Work for the shell, which owns the paths and calls the service.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RipRequest {
-    /// Rip a pack, leaving out these songs -- a re-rip's thrown-back cards.
-    Rip {
-        options: RipOptions,
-        exclude: Vec<String>,
-    },
-    /// Keep the pack on the table.
-    Keep,
-    /// Throw the pack on the table away.
-    Reset,
-    /// Try the author list again after it failed.
-    RetryAuthors,
-}
+pub type RipRequest = deadsync_theme::service_screens::BrowserRipRequest<RipOptions>;
 
 /// One card's words, made once per rip rather than once a frame.
 pub(super) struct CardText {

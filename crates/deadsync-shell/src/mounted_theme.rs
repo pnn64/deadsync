@@ -1,20 +1,68 @@
 //! Presentation interfaces supplied by the executable at startup.
 
+pub use crate::mounted_content_browser::{
+    BrowserInstalledPack, BrowserPackShift, BrowserPreviewSkinModels, BrowserRipRequest,
+    BrowserServices, BrowserSkinMount, BrowserSongRequest, ContentBrowserMount,
+    InstalledContentBrowser,
+};
+pub use crate::mounted_evaluation::{EvaluationMount, InstalledEvaluation};
+pub use crate::mounted_options::{InstalledOptions, OptionsInitRuntime, OptionsMount};
+pub use crate::mounted_pad_config::{
+    InstalledPadConfig, PadCommand, PadConfigMount, PadFilter,
+};
+pub use crate::mounted_player_options::{
+    PlayerOptionsEditorMount, mount_player_options_editor,
+};
+pub use crate::mounted_post_song::{
+    InstalledEvaluationSummary, InstalledGameOver, InstalledInitials, PostSongHostRuntime,
+    PostSongMount,
+};
+pub use crate::mounted_profile_picker::{InstalledProfilePicker, ProfilePickerFactory};
+pub use crate::mounted_select_course::{
+    InstalledSelectCourse, MusicWheelRuntime, MusicWheelRuntimeRequestRuntime,
+    MusicWheelScoreRuntime, MusicWheelSideRuntime, MusicWheelSlotRuntime,
+    SelectCourseContextRuntime, SelectCourseMount, SelectCoursePresentationInitRuntime,
+    SelectCourseRuntime,
+};
+pub use crate::mounted_select_music::{
+    InstalledSelectMusic, SelectMusicInitHostRuntime, SelectMusicMount,
+    SelectMusicRequestlineRuntime, SelectMusicRuntimeHost, SelectMusicSessionRuntime,
+    SelectMusicSettingsHost, SelectMusicWheelToken,
+};
+pub use crate::mounted_selection_flow::{
+    InstalledProfileLoad, InstalledSelectColor, InstalledSelectPlayMode, InstalledSelectStyle,
+    SelectFlowHostRuntime, SelectionFlowMount,
+};
+pub use crate::mounted_service_screens::{
+    InstalledArrowCloudLogin, InstalledCredits, InstalledGrooveStatsLogin,
+    InstalledManageLocalProfiles, InstalledMappings, InstalledOverscanAdjustment,
+    InstalledSandbox, InstalledSmxAssign, InstalledTestInput, InstalledTestLights,
+    MappingsHostRuntime, MenuActionFn, ServiceScreensMount,
+};
 pub use crate::title_menu::InstalledMenu;
 use deadlib_present::actors::Actor;
 use deadlib_present::actors::TextContent;
+use deadlib_render_core::BackendType;
 use deadsync_assets::gameplay_presentation::{
     GameplayPresentationInit, GameplayRenderView, GameplayScreen, PracticeGameplayHud,
     PracticeTimingLabels,
     standard::{StandardGameplay, StandardGameplaySettings},
 };
 use deadsync_assets::gameplay_stage::{
-    ActiveGameplayStage, GameplayStageAssets, PreparedGameplayStage,
+    ActiveGameplayStage, GameplayCoreState, GameplayHost, GameplayStageAssets,
+    GameplayStagePresenter, PracticeEditorPresentation, PracticeLivePresentation,
+    PracticeStagePresenter, PreparedGameplayStage,
 };
-use deadsync_assets::gameplay_stage::{GameplayCoreState, GameplayStagePresenter};
+use deadsync_gameplay::practice::editor::PracticeEditorFeedback;
+use deadsync_gameplay::practice::{PracticePlaybackUpdate, PracticeSession, PracticeViewRequest};
+use deadsync_theme::app_requests::AppEffect;
+use std::any::Any;
+use std::fmt;
+use deadsync_assets::language::LanguageBundle;
 use deadsync_assets::progress::LibraryLoadView;
 use deadsync_config::app_config::Config;
-use deadsync_config::theme::MachineFont;
+use deadsync_config::frame_pacing::VisibleStutterSample;
+use deadsync_config::theme::{LogLevel, MachineFont, VersionOverlaySide};
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_online::gameplay_lobby::GameplayLobbySession;
 use deadsync_profile_gameplay::stage_scores::GameplayScoreSnapshots;
@@ -22,10 +70,13 @@ use deadsync_score::CachedPlayerLeaderboardData;
 use deadsync_song_lua::gameplay_presentation::{FramePresentationContext, SongFrameContent};
 use deadsync_song_lua::playback::{FrameScratch, GameplayActorSegments};
 use deadsync_theme::attract::AttractPresentation;
+use deadsync_theme::color::{DifficultyColorScheme, JudgmentPalettePreset};
 use deadsync_theme::views::{
-    GameplayHud, GameplayLivePresentation, HeartRateView, SmxSensorPadView,
+    FrameStatsSample, FrameStatsSummary, GameplayHud, GameplayLivePresentation, HardTechArenaView,
+    HeartRateView, OverlayAnchor, OverlayStyle, SmxSensorPadView,
 };
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 use deadsync_theme::player_options::PlayerOptionsLayout;
 use deadsync_theme::selection::{MusicWheelPresentation, SelectionPresentation};
@@ -35,23 +86,99 @@ use deadsync_theme::system_options::SystemOptionsPresentation;
 use deadsync_theme::views::GameplayStageView;
 use deadsync_theme::{Screen, ThemeSounds, TransitionKind, TransitionMusic, TransitionState};
 
-#[derive(Default)]
-pub struct SupplementalResources {
+pub type BaseAssetManifest =
+    deadlib_assets::AssetManifest<Vec<deadlib_assets::TextureAssetSpec>>;
+
+pub type BaseAssetManifestFn = fn() -> BaseAssetManifest;
+
+pub fn collect_asset_manifest<T: deadsync_theme::ThemeResources>() -> BaseAssetManifest {
+    let manifest = T::asset_manifest();
+    deadlib_assets::AssetManifest {
+        fonts: manifest.fonts,
+        textures: manifest.textures.collect(),
+        embedded_pngs: manifest.embedded_pngs,
+        texture_needs_repeat_sampler: manifest.texture_needs_repeat_sampler,
+    }
+}
+
+pub type HardTechArenaOverlayFn = fn(&mut Vec<Actor>, Screen, bool, [Option<HardTechArenaView<'_>>; 2]);
+
+#[derive(Clone, Copy)]
+pub struct ThemeResourcesMount {
+    pub base_manifest: BaseAssetManifestFn,
+    pub base_sounds: ThemeSounds,
     pub fonts: &'static [deadlib_assets::FontAssetSpec],
     pub embedded_pngs: &'static [deadlib_assets::EmbeddedPng],
     pub sounds: ThemeSounds,
+}
+
+#[derive(Clone, Copy)]
+pub struct ThemePaletteMount {
+    pub judgment_preset: JudgmentPalettePreset,
+    pub judgment_rgba: [[f32; 4]; 6],
+    pub accent_rgba: fn(i32) -> [f32; 4],
+    pub underglow_rgba: fn(i32, bool) -> [[f32; 4]; 2],
+    pub difficulty_rgba: fn(&str, i32, DifficultyColorScheme) -> [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+pub struct ThemeLocaleMount {
+    pub set_locale: fn(LanguageBundle),
+    pub loading_label: fn() -> Arc<str>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ThemeOverlaysMount {
+    pub hard_tech_arena: HardTechArenaOverlayFn,
+    pub stats: fn(&mut Vec<Actor>, BackendType, f32, u32, Option<crate::diagnostics::TimingHealth>),
+    pub stutter: fn(&mut Vec<Actor>, &[VisibleStutterSample]),
+    pub version: fn(&mut Vec<Actor>, VersionOverlaySide, LogLevel, &'static str, Option<&'static str>),
+    pub system_message: fn(&mut Vec<Actor>, Arc<str>),
+    pub frame_stats: fn(
+        &mut Vec<Actor>,
+        &[FrameStatsSample],
+        FrameStatsSummary,
+        OverlayAnchor,
+        bool,
+        OverlayStyle,
+        [f32; 2],
+    ),
+    pub tick_background: fn(f32),
+    pub set_background_video_key: fn(Option<Arc<str>>),
+    pub background_video: fn(&Config, bool) -> Option<&'static str>,
 }
 
 pub type PlayerOptionsLayoutFactory =
     Box<dyn Fn() -> Box<dyn PlayerOptionsLayout<Actor, TextContent>>>;
 pub type StartupScreen = dyn StartupPresentation<Actor, LibraryLoadView, Config>;
 
+pub type PracticePresentationFactory = fn(
+    &ActiveGameplayStage,
+    &mut MountedGameplay,
+    deadsync_profile::GameplayHudSnapshot,
+) -> MountedPractice;
+
 pub struct ThemeMount {
     pub session_screen_support: deadsync_core::session_flow::SessionNavigationPolicy,
-    pub title: Box<dyn FnOnce(i32) -> InstalledMenu>,
+    pub title: Box<dyn FnOnce(i32, &Config) -> InstalledMenu>,
     pub startup: fn(i32) -> Box<StartupScreen>,
     pub transitions: ScreenTransitionMount,
-    pub resources: SupplementalResources,
+    pub resources: ThemeResourcesMount,
+    pub palette: ThemePaletteMount,
+    pub locale: ThemeLocaleMount,
+    pub overlays: ThemeOverlaysMount,
+    pub profile_picker: ProfilePickerFactory,
+    pub selection_flow: SelectionFlowMount,
+    pub select_course: SelectCourseMount,
+    pub select_music: SelectMusicMount,
+    pub player_options_editor: PlayerOptionsEditorMount,
+    pub evaluation: EvaluationMount,
+    pub post_song: PostSongMount,
+    pub service_screens: ServiceScreensMount,
+    pub options: OptionsMount,
+    pub pad_config: PadConfigMount,
+    pub content_browser: ContentBrowserMount,
+    pub practice: PracticePresentationFactory,
     pub stage: Box<dyn StagePresentation<Actor>>,
     pub stage_card: Option<Box<dyn StageCardPresentation<Actor>>>,
     pub session_end: Option<Box<dyn deadsync_theme::post_game::SessionEndPresentation<Actor>>>,
@@ -253,5 +380,189 @@ impl PracticeGameplayHud for MountedGameplay {
 
     fn music_rate_changed(&mut self, stage: &ActiveGameplayStage) {
         self.deref_mut().music_rate_changed(stage);
+    }
+}
+
+trait PracticeSnapshotValue: fmt::Debug {
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
+impl<T: fmt::Debug + 'static> PracticeSnapshotValue for T {
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+pub struct PracticePresentationSnapshot(Box<dyn PracticeSnapshotValue>);
+
+impl fmt::Debug for PracticePresentationSnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+trait MountedPracticeFeedbackInner {
+    fn emit(&mut self, game: &GameplayCoreState, feedback: PracticeEditorFeedback);
+    fn finish(self: Box<Self>, stage: &ActiveGameplayStage, gameplay_hud: &mut MountedGameplay);
+}
+
+struct TypedPracticeFeedback<F>(F);
+
+impl<F: PracticeEditorPresentation<MountedGameplay>> MountedPracticeFeedbackInner
+    for TypedPracticeFeedback<F>
+{
+    fn emit(&mut self, game: &GameplayCoreState, feedback: PracticeEditorFeedback) {
+        self.0.emit(game, feedback);
+    }
+
+    fn finish(self: Box<Self>, stage: &ActiveGameplayStage, gameplay_hud: &mut MountedGameplay) {
+        self.0.finish(stage, gameplay_hud);
+    }
+}
+
+pub struct MountedPracticeFeedback<'a>(Box<dyn MountedPracticeFeedbackInner + 'a>);
+
+impl PracticeEditorPresentation<MountedGameplay> for MountedPracticeFeedback<'_> {
+    fn emit(&mut self, game: &GameplayCoreState, feedback: PracticeEditorFeedback) {
+        self.0.emit(game, feedback);
+    }
+
+    fn finish(self, stage: &ActiveGameplayStage, gameplay_hud: &mut MountedGameplay) {
+        self.0.finish(stage, gameplay_hud);
+    }
+}
+
+trait MountedPracticeInner {
+    fn frame_view(&self, session: &PracticeSession) -> GameplayRenderView;
+    fn append_practice_overlay(
+        &mut self,
+        actors: &mut Vec<Actor>,
+        gameplay: &GameplayHost<GameplayLobbySession, MountedGameplay>,
+        session: &PracticeSession,
+    );
+    fn editor_feedback(&mut self) -> MountedPracticeFeedback<'_>;
+    fn edit_snapshot(&self) -> PracticePresentationSnapshot;
+    fn restore_edit_snapshot(&mut self, snapshot: PracticePresentationSnapshot);
+    fn advance_visuals(&mut self, delta_time: f32);
+    fn apply_playback_update(&mut self, update: PracticePlaybackUpdate);
+    fn apply_view_request(&mut self, request: PracticeViewRequest);
+    fn append_effects(&mut self, effects: &mut Vec<AppEffect>);
+}
+
+impl<Q> MountedPracticeInner for Q
+where
+    Q: PracticeStagePresenter<GameplayLobbySession, MountedGameplay>
+        + PracticeLivePresentation<MountedGameplay, Effect = AppEffect>,
+    Q::EditSnapshot: fmt::Debug + 'static,
+{
+    fn frame_view(&self, session: &PracticeSession) -> GameplayRenderView {
+        PracticeStagePresenter::frame_view(self, session)
+    }
+
+    fn append_practice_overlay(
+        &mut self,
+        actors: &mut Vec<Actor>,
+        gameplay: &GameplayHost<GameplayLobbySession, MountedGameplay>,
+        session: &PracticeSession,
+    ) {
+        PracticeStagePresenter::append_practice_overlay(self, actors, gameplay, session);
+    }
+
+    fn editor_feedback(&mut self) -> MountedPracticeFeedback<'_> {
+        MountedPracticeFeedback(Box::new(TypedPracticeFeedback(
+            PracticeLivePresentation::editor_feedback(self),
+        )))
+    }
+
+    fn edit_snapshot(&self) -> PracticePresentationSnapshot {
+        PracticePresentationSnapshot(Box::new(PracticeLivePresentation::edit_snapshot(self)))
+    }
+
+    fn restore_edit_snapshot(&mut self, snapshot: PracticePresentationSnapshot) {
+        let value = *snapshot
+            .0
+            .into_any()
+            .downcast::<Q::EditSnapshot>()
+            .expect("practice edit snapshot type mismatch");
+        PracticeLivePresentation::restore_edit_snapshot(self, value);
+    }
+
+    fn advance_visuals(&mut self, delta_time: f32) {
+        PracticeLivePresentation::advance_visuals(self, delta_time);
+    }
+
+    fn apply_playback_update(&mut self, update: PracticePlaybackUpdate) {
+        PracticeLivePresentation::apply_playback_update(self, update);
+    }
+
+    fn apply_view_request(&mut self, request: PracticeViewRequest) {
+        PracticeLivePresentation::apply_view_request(self, request);
+    }
+
+    fn append_effects(&mut self, effects: &mut Vec<AppEffect>) {
+        PracticeLivePresentation::append_effects(self, effects);
+    }
+}
+
+pub struct MountedPractice(Box<dyn MountedPracticeInner>);
+
+impl MountedPractice {
+    pub fn new<Q>(presentation: Q) -> Self
+    where
+        Q: PracticeStagePresenter<GameplayLobbySession, MountedGameplay>
+            + PracticeLivePresentation<MountedGameplay, Effect = AppEffect>
+            + 'static,
+        Q::EditSnapshot: fmt::Debug + 'static,
+    {
+        Self(Box::new(presentation))
+    }
+}
+
+impl PracticeStagePresenter<GameplayLobbySession, MountedGameplay> for MountedPractice {
+    fn frame_view(&self, session: &PracticeSession) -> GameplayRenderView {
+        self.0.frame_view(session)
+    }
+
+    fn append_practice_overlay(
+        &mut self,
+        actors: &mut Vec<Actor>,
+        gameplay: &GameplayHost<GameplayLobbySession, MountedGameplay>,
+        session: &PracticeSession,
+    ) {
+        self.0.append_practice_overlay(actors, gameplay, session);
+    }
+}
+
+impl PracticeLivePresentation<MountedGameplay> for MountedPractice {
+    type Feedback<'a> = MountedPracticeFeedback<'a>;
+    type Effect = AppEffect;
+    type EditSnapshot = PracticePresentationSnapshot;
+
+    fn editor_feedback(&mut self) -> Self::Feedback<'_> {
+        self.0.editor_feedback()
+    }
+
+    fn edit_snapshot(&self) -> Self::EditSnapshot {
+        self.0.edit_snapshot()
+    }
+
+    fn restore_edit_snapshot(&mut self, snapshot: Self::EditSnapshot) {
+        self.0.restore_edit_snapshot(snapshot);
+    }
+
+    fn advance_visuals(&mut self, delta_time: f32) {
+        self.0.advance_visuals(delta_time);
+    }
+
+    fn apply_playback_update(&mut self, update: PracticePlaybackUpdate) {
+        self.0.apply_playback_update(update);
+    }
+
+    fn apply_view_request(&mut self, request: PracticeViewRequest) {
+        self.0.apply_view_request(request);
+    }
+
+    fn append_effects(&mut self, effects: &mut Vec<Self::Effect>) {
+        self.0.append_effects(effects);
     }
 }

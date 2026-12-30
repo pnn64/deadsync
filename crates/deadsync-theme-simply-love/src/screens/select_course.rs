@@ -1827,11 +1827,7 @@ pub fn music_wheel_runtime_request(state: &State) -> MusicWheelRuntimeRequest<'_
 /// Compact identity for every field used by the Select Course wheel and score
 /// requests. Content rebuilds receive a process-wide revision so replacing a
 /// screen state cannot collide with the previous state's token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SelectCourseRuntimeToken {
-    content_generation: u64,
-    selected_index: usize,
-}
+pub use deadsync_theme::select_music::SelectCourseRuntimeToken;
 
 #[inline(always)]
 pub const fn runtime_token(state: &State) -> SelectCourseRuntimeToken {

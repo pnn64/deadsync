@@ -1495,7 +1495,7 @@ mod tests {
         let mut player = PostSongPlayerView {
             joined: true,
             guest: false,
-            ..Default::default()
+            ..PostSongPlayerView::with_palette(crate::color::SIMPLY_LOVE_JUDGMENT_PALETTE)
         };
         player.player_initials = "ab?c!".to_owned();
 

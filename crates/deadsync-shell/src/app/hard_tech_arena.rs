@@ -1,6 +1,7 @@
 //! Per-profile event lifetime. Each request owns a one-shot channel, so
 //! replacing a profile or an attempt also discards its outstanding replies.
-use super::{ActiveGameplayStage, App, CurrentScreen, GameplayState, select_music};
+use super::{ActiveGameplayStage, App, CurrentScreen, GameplayState};
+use crate::mounted_theme::InstalledSelectMusic;
 use deadlib_os::calendar::CivilDateTime;
 use deadlib_present::actors::Actor;
 use deadsync_input::VirtualAction;
@@ -372,14 +373,14 @@ impl Runtime {
         &self,
         actors: &mut Vec<Actor>,
         screen: CurrentScreen,
-        music: &select_music::State,
+        music: &InstalledSelectMusic,
+        push_overlay: crate::mounted_theme::HardTechArenaOverlayFn,
     ) {
         let (pack, penalties) = match screen {
             CurrentScreen::SelectMusic => {
-                let Some(selection) = select_music::hard_tech_arena_selection(
-                    music,
-                    self.players.each_ref().map(|p| p.cmod),
-                ) else {
+                let Some(selection) = music
+                    .hard_tech_arena_selection(self.players.each_ref().map(|p| p.cmod))
+                else {
                     return;
                 };
                 selection
@@ -406,9 +407,7 @@ impl Runtime {
                 }),
             })
         });
-        deadsync_theme_simply_love::screens::components::shared::hard_tech_arena::push(
-            actors, screen, pack, views,
-        );
+        push_overlay(actors, screen, pack, views);
     }
 }
 
@@ -422,8 +421,7 @@ impl App {
             || (screen == CurrentScreen::SelectMusic && !event::active(CivilDateTime::local_now()))
         {
             self.arena = None;
-            music.hard_tech_arena_enabled = false;
-            music.hard_tech_arena_requested = false;
+            music.set_hard_tech_arena_enabled(false);
             return;
         }
         if self.arena.is_none() && screen != CurrentScreen::SelectMusic {
@@ -438,9 +436,9 @@ impl App {
             }
         }
         if screen == CurrentScreen::SelectMusic {
-            music.hard_tech_arena_enabled = true;
+            music.set_hard_tech_arena_enabled(true);
             let generation = profile::runtime_profile_generation();
-            let joined = select_music::arena_joined_sides(music);
+            let joined = music.arena_joined_sides();
             if entering || generation != runtime.generation || joined != runtime.joined {
                 runtime.joined = joined;
                 runtime.generation = generation;
@@ -449,7 +447,7 @@ impl App {
                     p.sync_profile(side, joined[i], entering);
                 }
             }
-            if std::mem::take(&mut music.hard_tech_arena_requested) {
+            if music.take_hard_tech_arena_requested() {
                 for p in &mut runtime.players {
                     p.page = p.joined.then_some(0);
                     p.opened = p.joined.then(Instant::now);

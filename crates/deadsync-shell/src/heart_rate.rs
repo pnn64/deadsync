@@ -1,10 +1,8 @@
-use crate::{ActiveTheme, app::EvaluationState, player_options::PlayerOptionsState};
-use deadsync_theme::evaluation::ThemeEvaluation;
+use crate::{app::EvaluationState, mounted_theme::InstalledSelectMusic, player_options::PlayerOptionsState};
 use deadsync_theme::player_options::{
     HeartRateDeviceView, HeartRateDevicesView, HeartRateReadingView,
 };
 use deadsync_theme::views::{GameplayLivePresentation, HeartRatePlayerView, HeartRateView};
-use deadsync_theme_simply_love::screens::select_music;
 
 /// Game-thread owner for heart-rate configuration invalidation.
 ///
@@ -68,7 +66,7 @@ impl Runtime {
 
     pub(crate) fn refresh_select_music(
         &mut self,
-        state: &mut select_music::State,
+        state: &mut InstalledSelectMusic,
         enabled: bool,
     ) -> bool {
         let key = readings_view_key(enabled, heart_rate_view_generation);
@@ -81,7 +79,7 @@ impl Runtime {
             HeartRateView::default()
         };
         self.select_music_view_key = Some(key);
-        select_music::set_heart_rate_view(state, view);
+        state.set_heart_rate_view(view);
         true
     }
 }
@@ -143,7 +141,7 @@ fn readings_view() -> HeartRateView {
 
 pub(crate) fn refresh_evaluation(state: &mut EvaluationState, enabled: bool) -> bool {
     let generation = readings_view_key(enabled, heart_rate_view_generation);
-    if ActiveTheme::evaluation_heart_rate_generation(state) == Some(generation) {
+    if state.heart_rate_generation() == Some(generation) {
         return false;
     }
     let view = if enabled {
@@ -151,7 +149,7 @@ pub(crate) fn refresh_evaluation(state: &mut EvaluationState, enabled: bool) -> 
     } else {
         HeartRateView::default()
     };
-    ActiveTheme::sync_evaluation_heart_rate(state, generation, view);
+    state.sync_heart_rate(generation, view);
     true
 }
 

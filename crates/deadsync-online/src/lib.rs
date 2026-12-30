@@ -28,6 +28,44 @@ pub mod srpg_shop;
 pub mod stepmaniaonline;
 pub mod twitch;
 
+/// Bundled per-frame online snapshots consumed by the Content Browser screen.
+#[derive(Clone, Debug)]
+pub struct ContentBrowserSnapshots {
+    pub catalog: std::sync::Arc<stepmaniaonline::Snapshot>,
+    pub details: std::sync::Arc<smo_details::DetailsSnapshot>,
+    pub itgdb: std::sync::Arc<itgdb::ItgdbSnapshot>,
+    pub page: std::sync::Arc<pack_page::PageSnapshot>,
+    pub search: std::sync::Arc<smo_search::SearchSnapshot>,
+    pub popular: std::sync::Arc<popular_packs::PopularSnapshot>,
+    pub beginner: std::sync::Arc<beginner::BeginnerSnapshot>,
+    pub describe: std::sync::Arc<smo_describe::DescribeSnapshot>,
+    pub song_preview: std::sync::Arc<smo_songs::PreviewSnapshot>,
+    pub song_installs: std::sync::Arc<smo_songs::SongInstallsSnapshot>,
+    pub rip: std::sync::Arc<rip_packs::RipSnapshot>,
+    pub rip_authors: std::sync::Arc<rip_packs::AuthorsSnapshot>,
+    pub banner_failed: std::sync::Arc<std::collections::HashSet<u64>>,
+}
+
+impl Default for ContentBrowserSnapshots {
+    fn default() -> Self {
+        Self {
+            catalog: std::sync::Arc::new(stepmaniaonline::Snapshot::default()),
+            details: std::sync::Arc::new(smo_details::DetailsSnapshot::default()),
+            itgdb: std::sync::Arc::new(itgdb::ItgdbSnapshot::default()),
+            page: std::sync::Arc::new(pack_page::PageSnapshot::default()),
+            search: std::sync::Arc::new(smo_search::SearchSnapshot::default()),
+            popular: std::sync::Arc::new(popular_packs::PopularSnapshot::default()),
+            beginner: std::sync::Arc::new(beginner::BeginnerSnapshot::default()),
+            describe: std::sync::Arc::new(smo_describe::DescribeSnapshot::default()),
+            song_preview: std::sync::Arc::new(smo_songs::PreviewSnapshot::default()),
+            song_installs: std::sync::Arc::new(smo_songs::SongInstallsSnapshot::default()),
+            rip: std::sync::Arc::new(rip_packs::RipSnapshot::default()),
+            rip_authors: std::sync::Arc::new(rip_packs::AuthorsSnapshot::default()),
+            banner_failed: std::sync::Arc::new(std::collections::HashSet::new()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnlineRequestError {
     Timeout,

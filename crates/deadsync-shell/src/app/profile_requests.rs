@@ -1,13 +1,10 @@
 use super::{App, CurrentScreen, music_session_view, prepare_music_profile_selection};
-use crate::ActiveTheme;
 use crate::local_profiles::{configured_default_profiles, machine_player_options_fallback};
 use crate::screen_flow::profile_selection_target;
 use deadsync_config as config;
 use deadsync_profile::compat as profile;
 use deadsync_profile::requests::{ProfileRequest, ProfileSelection, select_profiles};
 use deadsync_profile::{PlayerSide, player_side_index};
-use deadsync_theme::profile_picker::ThemeProfilePicker;
-use deadsync_theme_simply_love::screens::{manage_local_profiles, select_music};
 
 impl App {
     pub(super) fn handle_profile_request(&mut self, request: ProfileRequest) {
@@ -110,34 +107,34 @@ impl App {
             } => profile::mark_packs_known(&profile_ids, pack_names.iter().map(String::as_str)),
             ProfileRequest::CreateLocalProfile { display_name } => {
                 let event = crate::local_profiles::create(&display_name);
-                manage_local_profiles::apply_local_profile_event(
-                    &mut self.state.screens.manage_local_profiles_state,
-                    event,
-                );
+                self.state
+                    .screens
+                    .manage_local_profiles_state
+                    .apply_local_profile_event(event);
             }
             ProfileRequest::RenameLocalProfile {
                 profile_id,
                 display_name,
             } => {
                 let event = crate::local_profiles::rename(&profile_id, &display_name);
-                manage_local_profiles::apply_local_profile_event(
-                    &mut self.state.screens.manage_local_profiles_state,
-                    event,
-                );
+                self.state
+                    .screens
+                    .manage_local_profiles_state
+                    .apply_local_profile_event(event);
             }
             ProfileRequest::SetDefaultLocalProfile { side, profile_id } => {
                 let event = crate::local_profiles::set_default(side, profile_id);
-                manage_local_profiles::apply_local_profile_event(
-                    &mut self.state.screens.manage_local_profiles_state,
-                    event,
-                );
+                self.state
+                    .screens
+                    .manage_local_profiles_state
+                    .apply_local_profile_event(event);
             }
             ProfileRequest::DeleteLocalProfile { profile_id } => {
                 let event = crate::local_profiles::delete(&profile_id);
-                manage_local_profiles::apply_local_profile_event(
-                    &mut self.state.screens.manage_local_profiles_state,
-                    event,
-                );
+                self.state
+                    .screens
+                    .manage_local_profiles_state
+                    .apply_local_profile_event(event);
             }
             ProfileRequest::DiscoverItgProfiles => self.profile_import.discover(),
             ProfileRequest::BrowseItgProfiles { title } => self.profile_import.browse(title),
@@ -187,12 +184,11 @@ impl App {
                 selection.preferred_difficulties,
             );
             self.sync_select_music_runtime_view(self.select_music_policy);
-            let current_color_index =
-                ActiveTheme::profile_picker_color_index(&self.state.screens.select_profile_state);
+            let current_color_index = self.state.screens.select_profile_state.color_index();
             let sm = &mut self.state.screens.select_music_state;
-            sm.active_color_index = current_color_index;
-            select_music::apply_profile_preferences(sm, preference_updates);
-            self.state.session.preferred_difficulty_index = sm.preferred_difficulty_index;
+            sm.set_color_index(current_color_index);
+            sm.apply_profile_preferences(preference_updates);
+            self.state.session.preferred_difficulty_index = sm.step_slots()[0].1;
         } else {
             self.state.session.preferred_difficulty_index =
                 selection.preferred_difficulties[player_side_index(selection.active_side)];

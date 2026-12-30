@@ -34,62 +34,7 @@ use std::time::Duration;
 mod host;
 mod paging;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PadCommand {
-    SensorThresholdPair {
-        device: PadDeviceId,
-        button: usize,
-        sensor: usize,
-        press: u16,
-        release: u16,
-    },
-    HostControl {
-        device: PadDeviceId,
-        action: HostPadAction,
-    },
-    Threshold {
-        device: PadDeviceId,
-        button: usize,
-        sensor: Option<usize>,
-        value: u16,
-    },
-    ThresholdPair {
-        device: PadDeviceId,
-        button: usize,
-        press: u16,
-        release: u16,
-    },
-    SensorEnabled {
-        device: PadDeviceId,
-        button: usize,
-        sensor: usize,
-        enabled: bool,
-    },
-    AutoRecalibration {
-        device: PadDeviceId,
-        enabled: bool,
-    },
-    Debounce {
-        device: PadDeviceId,
-        micros: u16,
-    },
-}
-
-impl PadCommand {
-    #[inline(always)]
-    #[must_use]
-    pub const fn device(self) -> PadDeviceId {
-        match self {
-            Self::SensorThresholdPair { device, .. }
-            | Self::HostControl { device, .. }
-            | Self::Threshold { device, .. }
-            | Self::ThresholdPair { device, .. }
-            | Self::SensorEnabled { device, .. }
-            | Self::AutoRecalibration { device, .. }
-            | Self::Debounce { device, .. } => device,
-        }
-    }
-}
+pub type PadCommand = deadsync_theme::service_screens::PadCommand<PadDeviceId, HostPadAction>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditResult {
@@ -109,15 +54,7 @@ pub struct SaveDraft {
 
 pub type ProfileListEntry = deadsync_theme::views::PadProfileEntry;
 
-#[derive(Clone, Copy, Default)]
-pub enum PadFilter {
-    #[default]
-    All,
-    Sides {
-        p1: bool,
-        p2: bool,
-    },
-}
+pub use deadsync_theme::service_screens::PadFilter;
 
 /// Which of a load-cell button's two thresholds a Simple-view cursor stop
 /// edits. Pads without a separate release threshold only use `Press`.
@@ -2296,7 +2233,7 @@ fn queue_unique(state: &mut State, cmd: PadCommand) {
 }
 
 fn same_target(a: &PadCommand, b: &PadCommand) -> bool {
-    use PadCommand::*;
+    use deadsync_theme::service_screens::PadCommand::*;
     match (a, b) {
         (
             SensorThresholdPair {

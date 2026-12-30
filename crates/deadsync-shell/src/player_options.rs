@@ -1,18 +1,16 @@
-use crate::ActiveTheme;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_profile as profile_data;
 use deadsync_profile::compat as profile;
 use deadsync_profile_gameplay::stage_options::{
     JudgmentPaletteChoiceView, PlayerOptionsPlayerView, PlayerOptionsPolicyView, PlayerOptionsView,
 };
-use deadsync_theme::color::ThemeJudgmentPalette;
+use deadsync_theme::color::JudgmentPalettePreset;
 pub(crate) use crate::mounted_player_options::PlayerOptionsState;
 
-pub(crate) fn init_view() -> PlayerOptionsView {
+pub(crate) fn init_view(judgment_preset: JudgmentPalettePreset) -> PlayerOptionsView {
     let config = deadsync_config::runtime::get();
     let session = profile::get_session_snapshot();
-    let palette_catalog =
-        deadsync_config::judgment_palettes::runtime_catalog(ActiveTheme::JUDGMENT_PRESET);
+    let palette_catalog = deadsync_config::judgment_palettes::runtime_catalog(judgment_preset);
     PlayerOptionsView {
         policy: PlayerOptionsPolicyView::from_config(
             &config,

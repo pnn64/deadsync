@@ -336,3 +336,373 @@ mod tests {
         ));
     }
 }
+
+impl deadsync_theme::selection::ThemeSelectionFlow for crate::SimplyLoveTheme {
+    type SelectStyleState = crate::screens::select_style::State;
+    type SelectModeState = crate::screens::select_mode::State;
+    type SelectColorState = crate::screens::select_color::State;
+    type ProfileLoadState = crate::screens::profile_load::State;
+    type SelectFlowRuntime = crate::views::SelectFlowRuntimeView;
+    type SelectFlowInput = deadsync_input::InputEvent;
+    type SelectFlowVisualPolicy = crate::views::SimplyLoveVisualPolicyView;
+
+    fn init_select_style(runtime: Self::SelectFlowRuntime) -> Self::SelectStyleState {
+        crate::screens::select_style::init(runtime)
+    }
+
+    fn select_style_color_index(state: &Self::SelectStyleState) -> i32 {
+        state.active_color_index
+    }
+
+    fn set_select_style_color_index(state: &mut Self::SelectStyleState, color_index: i32) {
+        state.active_color_index = color_index;
+    }
+
+    fn sync_select_style_runtime(
+        state: &mut Self::SelectStyleState,
+        runtime: Self::SelectFlowRuntime,
+    ) {
+        crate::screens::select_style::sync_runtime_view(state, runtime);
+    }
+
+    fn set_select_style_selected_index(state: &mut Self::SelectStyleState, index: usize) {
+        crate::screens::select_style::set_selected_index(state, index);
+    }
+
+    fn update_select_style(
+        state: &mut Self::SelectStyleState,
+        delta_time: f32,
+    ) -> Option<crate::SimplyLoveEffect> {
+        crate::screens::select_style::update(state, delta_time)
+    }
+
+    fn handle_select_style_input(
+        state: &mut Self::SelectStyleState,
+        input: &Self::SelectFlowInput,
+    ) -> crate::SimplyLoveEffect {
+        crate::screens::select_style::handle_input(state, input)
+    }
+
+    fn with_select_style_view(
+        state: &Self::SelectStyleState,
+        draw: impl FnOnce(deadsync_theme::views::PlaySelectionView<'_>),
+    ) {
+        crate::screens::select_style::with_play_selection_view(state, draw);
+    }
+
+    fn push_select_style_actors(
+        actors: &mut Vec<Self::Actor>,
+        state: &Self::SelectStyleState,
+        visual_policy: Self::SelectFlowVisualPolicy,
+    ) {
+        crate::screens::select_style::push_actors(actors, state, visual_policy);
+    }
+
+    fn init_select_mode(runtime: Self::SelectFlowRuntime) -> Self::SelectModeState {
+        crate::screens::select_mode::init(runtime)
+    }
+
+    fn select_mode_color_index(state: &Self::SelectModeState) -> i32 {
+        state.active_color_index
+    }
+
+    fn set_select_mode_color_index(state: &mut Self::SelectModeState, color_index: i32) {
+        state.active_color_index = color_index;
+    }
+
+    fn on_enter_select_mode(state: &mut Self::SelectModeState) {
+        crate::screens::select_mode::on_enter(state);
+    }
+
+    fn set_select_mode_menu(
+        state: &mut Self::SelectModeState,
+        menu: &'static deadsync_theme::selection::PlayModeMenu,
+        preferred_difficulty: usize,
+    ) {
+        crate::screens::select_mode::set_menu(state, menu, preferred_difficulty);
+    }
+
+    fn sync_select_mode_runtime(
+        state: &mut Self::SelectModeState,
+        runtime: Self::SelectFlowRuntime,
+    ) {
+        crate::screens::select_mode::sync_runtime_view(state, runtime);
+    }
+
+    fn update_select_mode(
+        state: &mut Self::SelectModeState,
+        delta_time: f32,
+    ) -> Option<crate::SimplyLoveEffect> {
+        crate::screens::select_mode::update(state, delta_time)
+    }
+
+    fn handle_select_mode_input(
+        state: &mut Self::SelectModeState,
+        input: &Self::SelectFlowInput,
+    ) -> crate::SimplyLoveEffect {
+        crate::screens::select_mode::handle_input(state, input)
+    }
+
+    fn with_select_mode_view(
+        state: &Self::SelectModeState,
+        draw: impl FnOnce(deadsync_theme::views::PlaySelectionView<'_>),
+    ) {
+        crate::screens::select_mode::with_play_selection_view(state, draw);
+    }
+
+    fn push_select_mode_actors(
+        actors: &mut Vec<Self::Actor>,
+        state: &Self::SelectModeState,
+        assets: &dyn deadlib_assets::AssetView,
+        visual_policy: Self::SelectFlowVisualPolicy,
+    ) {
+        crate::screens::select_mode::push_actors(actors, state, assets, visual_policy);
+    }
+
+    fn init_select_color(runtime: Self::SelectFlowRuntime) -> Self::SelectColorState {
+        crate::screens::select_color::init(runtime)
+    }
+
+    fn select_color_index(state: &Self::SelectColorState) -> i32 {
+        state.active_color_index
+    }
+
+    fn on_enter_select_color(state: &mut Self::SelectColorState) {
+        crate::screens::select_color::on_enter(state);
+    }
+
+    fn sync_select_color_runtime(
+        state: &mut Self::SelectColorState,
+        runtime: Self::SelectFlowRuntime,
+    ) {
+        crate::screens::select_color::sync_runtime_view(state, runtime);
+    }
+
+    fn update_select_color(state: &mut Self::SelectColorState, delta_time: f32) {
+        crate::screens::select_color::update(state, delta_time);
+    }
+
+    fn handle_select_color_input(
+        state: &mut Self::SelectColorState,
+        input: &Self::SelectFlowInput,
+    ) -> crate::SimplyLoveEffect {
+        crate::screens::select_color::handle_input(state, input)
+    }
+
+    fn push_select_color_actors(
+        actors: &mut Vec<Self::Actor>,
+        state: &Self::SelectColorState,
+        alpha_multiplier: f32,
+        visual_policy: Self::SelectFlowVisualPolicy,
+    ) {
+        crate::screens::select_color::push_actors(actors, state, alpha_multiplier, visual_policy);
+    }
+
+    fn init_profile_load() -> Self::ProfileLoadState {
+        crate::screens::profile_load::init()
+    }
+
+    fn profile_load_color_index(state: &Self::ProfileLoadState) -> i32 {
+        state.active_color_index
+    }
+
+    fn set_profile_load_color_index(state: &mut Self::ProfileLoadState, color_index: i32) {
+        state.active_color_index = color_index;
+    }
+
+    fn profile_load_elapsed_seconds(state: &Self::ProfileLoadState) -> f32 {
+        crate::screens::profile_load::elapsed_seconds(state)
+    }
+
+    fn sync_profile_load_ready(state: &mut Self::ProfileLoadState, next: Self::Screen) {
+        crate::screens::profile_load::sync_ready(state, next);
+    }
+
+    fn update_profile_load(
+        state: &mut Self::ProfileLoadState,
+        delta_time: f32,
+    ) -> Option<crate::SimplyLoveEffect> {
+        crate::screens::profile_load::update(state, delta_time)
+    }
+
+    fn handle_profile_load_input(
+        state: &mut Self::ProfileLoadState,
+        input: &Self::SelectFlowInput,
+    ) -> crate::SimplyLoveEffect {
+        crate::screens::profile_load::handle_input(state, input)
+    }
+
+    fn push_profile_load_actors(
+        actors: &mut Vec<Self::Actor>,
+        state: &Self::ProfileLoadState,
+        visual_policy: Self::SelectFlowVisualPolicy,
+    ) {
+        crate::screens::profile_load::push_actors(actors, state, visual_policy);
+    }
+}
+
+impl deadsync_theme::post_game::ThemePostSong for crate::SimplyLoveTheme {
+    type EvaluationSummaryState = crate::screens::evaluation_summary::State;
+    type InitialsState = crate::screens::initials::State;
+    type GameOverState = crate::screens::gameover::State;
+    type PostSongRuntime = crate::views::PostSongRuntimeView;
+    type PostSongInput = deadsync_input::InputEvent;
+    type PostSongVisualPolicy = crate::views::SimplyLoveVisualPolicyView;
+
+    fn init_evaluation_summary(runtime: Self::PostSongRuntime) -> Self::EvaluationSummaryState {
+        crate::screens::evaluation_summary::init(runtime)
+    }
+
+    fn init_evaluation_summary_for_return(
+        runtime: Self::PostSongRuntime,
+        return_to: Self::Screen,
+    ) -> Self::EvaluationSummaryState {
+        crate::screens::evaluation_summary::init_for_return(runtime, return_to)
+    }
+
+    fn evaluation_summary_color_index(state: &Self::EvaluationSummaryState) -> i32 {
+        state.active_color_index
+    }
+
+    fn set_evaluation_summary_color_index(
+        state: &mut Self::EvaluationSummaryState,
+        color_index: i32,
+    ) {
+        state.active_color_index = color_index;
+    }
+
+    fn mark_evaluation_summary_rows_dirty(state: &mut Self::EvaluationSummaryState) {
+        crate::screens::evaluation_summary::mark_stage_rows_dirty(state);
+    }
+
+    fn sync_evaluation_summary_rows(
+        state: &mut Self::EvaluationSummaryState,
+        stages: deadsync_theme::post_game::PostSelectStageView<'_>,
+    ) {
+        crate::screens::evaluation_summary::sync_stage_rows(state, stages);
+    }
+
+    fn update_evaluation_summary(state: &mut Self::EvaluationSummaryState, delta_time: f32) {
+        crate::screens::evaluation_summary::update(state, delta_time);
+    }
+
+    fn handle_evaluation_summary_input(
+        state: &mut Self::EvaluationSummaryState,
+        num_stages: usize,
+        input: &Self::PostSongInput,
+    ) -> crate::SimplyLoveEffect {
+        crate::screens::evaluation_summary::handle_input(state, num_stages, input)
+    }
+
+    fn push_evaluation_summary_actors(
+        actors: &mut Vec<Self::Actor>,
+        state: &Self::EvaluationSummaryState,
+        stages: deadsync_theme::post_game::PostSelectStageView<'_>,
+        assets: &dyn deadlib_assets::AssetView,
+        visual_policy: Self::PostSongVisualPolicy,
+    ) {
+        crate::screens::evaluation_summary::push_actors(
+            actors,
+            state,
+            stages,
+            assets,
+            visual_policy,
+        );
+    }
+
+    fn init_initials(runtime: Self::PostSongRuntime) -> Self::InitialsState {
+        crate::screens::initials::init(runtime)
+    }
+
+    fn initials_color_index(state: &Self::InitialsState) -> i32 {
+        state.active_color_index
+    }
+
+    fn set_initials_color_index(state: &mut Self::InitialsState, color_index: i32) {
+        state.active_color_index = color_index;
+    }
+
+    fn set_initials_highscore_lists(
+        state: &mut Self::InitialsState,
+        stages: &[deadsync_score::stage_stats::StageSummary],
+    ) {
+        crate::screens::initials::set_highscore_lists(state, stages);
+    }
+
+    fn mark_initials_texts_dirty(state: &mut Self::InitialsState) {
+        crate::screens::initials::mark_stage_texts_dirty(state);
+    }
+
+    fn sync_initials_texts(
+        state: &mut Self::InitialsState,
+        stages: deadsync_theme::post_game::PostSelectStageView<'_>,
+    ) {
+        crate::screens::initials::sync_stage_texts(state, stages);
+    }
+
+    fn update_initials(
+        state: &mut Self::InitialsState,
+        delta_time: f32,
+        effects: &mut Vec<crate::SimplyLoveEffect>,
+    ) {
+        crate::screens::initials::update(state, delta_time, effects);
+    }
+
+    fn handle_initials_input(
+        state: &mut Self::InitialsState,
+        input: &Self::PostSongInput,
+    ) -> crate::SimplyLoveEffect {
+        crate::screens::initials::handle_input(state, input)
+    }
+
+    fn push_initials_actors(
+        actors: &mut Vec<Self::Actor>,
+        state: &Self::InitialsState,
+        assets: &dyn deadlib_assets::AssetView,
+        visual_policy: Self::PostSongVisualPolicy,
+    ) {
+        crate::screens::initials::push_actors(actors, state, assets, visual_policy);
+    }
+
+    fn init_gameover(runtime: Self::PostSongRuntime) -> Self::GameOverState {
+        crate::screens::gameover::init(runtime)
+    }
+
+    fn gameover_color_index(state: &Self::GameOverState) -> i32 {
+        state.active_color_index
+    }
+
+    fn set_gameover_color_index(state: &mut Self::GameOverState, color_index: i32) {
+        state.active_color_index = color_index;
+    }
+
+    fn sync_gameover_text(
+        state: &mut Self::GameOverState,
+        stages: &[deadsync_score::stage_stats::StageSummary],
+    ) {
+        crate::screens::gameover::sync_text(state, stages);
+    }
+
+    fn update_gameover(
+        state: &mut Self::GameOverState,
+        delta_time: f32,
+    ) -> Option<crate::SimplyLoveEffect> {
+        crate::screens::gameover::update(state, delta_time)
+    }
+
+    fn handle_gameover_input(
+        state: &mut Self::GameOverState,
+        input: &Self::PostSongInput,
+    ) -> crate::SimplyLoveEffect {
+        crate::screens::gameover::handle_input(state, input)
+    }
+
+    fn push_gameover_actors(
+        actors: &mut Vec<Self::Actor>,
+        state: &Self::GameOverState,
+        assets: &dyn deadlib_assets::AssetView,
+        visual_policy: Self::PostSongVisualPolicy,
+    ) {
+        crate::screens::gameover::push_actors(actors, state, assets, visual_policy);
+    }
+}

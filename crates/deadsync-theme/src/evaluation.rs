@@ -11,6 +11,88 @@ use deadsync_core::{input::MAX_PLAYERS, session_flow::EvaluationOrigin};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::color::JudgmentPalette;
+use crate::views::ScoreboxSideView;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GrooveStatsService {
+    #[default]
+    GrooveStats,
+    BoogieStats,
+}
+
+/// One Evaluation footer/online-availability player prepared by the shell.
+#[derive(Clone, Debug)]
+pub struct EvaluationPlayerView {
+    pub joined: bool,
+    pub guest: bool,
+    pub avatar_texture_key: Option<String>,
+    pub display_name: String,
+    pub groovestats_linked: bool,
+    pub arrowcloud_linked: bool,
+    pub judgment_palette: JudgmentPalette,
+}
+
+impl EvaluationPlayerView {
+    #[must_use]
+    pub fn with_palette(judgment_palette: JudgmentPalette) -> Self {
+        Self {
+            joined: false,
+            guest: false,
+            avatar_texture_key: None,
+            display_name: String::new(),
+            groovestats_linked: false,
+            arrowcloud_linked: false,
+            judgment_palette,
+        }
+    }
+}
+
+/// Theme-neutral session and profile context supplied by the shell to Evaluation.
+#[derive(Clone, Debug)]
+pub struct EvaluationHostContext<Style, Side> {
+    pub play_style: Style,
+    pub player_side: Side,
+    pub players: [EvaluationPlayerView; MAX_PLAYERS],
+}
+
+/// One player's shell-prepared score-submission state for Evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct EvaluationSubmissionView {
+    pub groovestats_status: Option<deadsync_score::GrooveStatsSubmitUiStatus>,
+    pub arrowcloud_status: Option<deadsync_score::ArrowCloudSubmitUiStatus>,
+    pub event_progress: Vec<deadsync_score::EventProgress>,
+    pub record_banner: Option<deadsync_score::GrooveStatsSubmitRecordBanner>,
+    pub groovestats_next_retry_secs: Option<u32>,
+    pub arrowcloud_next_retry_secs: Option<u32>,
+    pub groovestats_next_retry_is_auto: bool,
+    pub arrowcloud_next_retry_is_auto: bool,
+}
+
+/// Theme-neutral shell-prepared runtime updates for Evaluation.
+#[derive(Clone, Debug)]
+pub struct EvaluationHostRuntime<Style, Side, Lobby> {
+    pub context: Option<EvaluationHostContext<Style, Side>>,
+    pub lobby: Option<Lobby>,
+    pub groovestats_service: Option<GrooveStatsService>,
+    pub submissions: Option<[EvaluationSubmissionView; MAX_PLAYERS]>,
+    pub scoreboxes: Option<[ScoreboxSideView; MAX_PLAYERS]>,
+    pub favorites: Option<[bool; MAX_PLAYERS]>,
+}
+
+impl<Style, Side, Lobby> Default for EvaluationHostRuntime<Style, Side, Lobby> {
+    fn default() -> Self {
+        Self {
+            context: None,
+            lobby: None,
+            groovestats_service: None,
+            submissions: None,
+            scoreboxes: None,
+            favorites: None,
+        }
+    }
+}
+
 pub struct EvaluationCaptureView {
     pub elapsed: f32,
     pub overview: bool,

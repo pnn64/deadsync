@@ -83,6 +83,7 @@ impl App {
                             judgment.grade,
                             judgment.blue_fantastic,
                             now - judgment.at_screen_s,
+                            self.theme_palette.judgment_rgba,
                         );
                         for (out, value) in frames[player].judgment[panel].iter_mut().zip(color) {
                             *out = (*out).max(value);
@@ -114,7 +115,12 @@ fn panel_for_column(
     };
     (player < 2).then_some((player, local % 4))
 }
-fn judgment_color(grade: deadsync_rules::judgment::JudgeGrade, blue: bool, age: f32) -> [u8; 3] {
+fn judgment_color(
+    grade: deadsync_rules::judgment::JudgeGrade,
+    blue: bool,
+    age: f32,
+    palette: [[f32; 4]; 6],
+) -> [u8; 3] {
     if !(0.0..0.25).contains(&age) {
         return [0; 3];
     }
@@ -122,7 +128,7 @@ fn judgment_color(grade: deadsync_rules::judgment::JudgeGrade, blue: bool, age: 
     let color = if index == 0 && !blue {
         [1.0; 4]
     } else {
-        deadsync_theme_simply_love::color::JUDGMENT_RGBA[index]
+        palette[index]
     };
     let fade = 1.0 - age / 0.25;
     std::array::from_fn(|i| (color[i] * fade * 255.0).round() as u8)
@@ -142,12 +148,22 @@ mod tests {
     #[test]
     fn judgment_fades_and_expired_or_future_events_are_black() {
         use deadsync_rules::judgment::JudgeGrade;
-        assert_eq!(judgment_color(JudgeGrade::Fantastic, false, 0.0), [255; 3]);
+        let palette = [[0.0, 0.5, 1.0, 1.0]; 6];
         assert_eq!(
-            judgment_color(JudgeGrade::Fantastic, false, 0.125),
+            judgment_color(JudgeGrade::Fantastic, false, 0.0, palette),
+            [255; 3]
+        );
+        assert_eq!(
+            judgment_color(JudgeGrade::Fantastic, false, 0.125, palette),
             [128; 3]
         );
-        assert_eq!(judgment_color(JudgeGrade::Fantastic, false, 0.25), [0; 3]);
-        assert_eq!(judgment_color(JudgeGrade::Miss, false, -1.0), [0; 3]);
+        assert_eq!(
+            judgment_color(JudgeGrade::Fantastic, false, 0.25, palette),
+            [0; 3]
+        );
+        assert_eq!(
+            judgment_color(JudgeGrade::Miss, false, -1.0, palette),
+            [0; 3]
+        );
     }
 }

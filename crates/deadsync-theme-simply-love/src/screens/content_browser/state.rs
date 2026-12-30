@@ -93,28 +93,7 @@ pub(super) enum Zone {
 }
 
 /// One pack already in the library.
-///
-/// The browser cannot ask the catalogue about these: a pack can be in the
-/// library without ever having come from the site. So the name and the song
-/// count come from the game's own song cache, and anything richer -- artwork,
-/// a date, a size -- only if the catalogue happens to know the name too.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstalledPack {
-    pub name: String,
-    /// The name lowercased, which is what matching is done on.
-    pub lower: String,
-    pub songs: usize,
-    /// What this pack's own `Pack.ini` declares, as the engine read it.
-    /// `Default` means it declares nothing and the machine setting decides.
-    pub sync: SyncPref,
-    /// The pack's banner on this machine, as a texture key.
-    ///
-    /// The library grid draws this rather than the catalogue's copy. The pack
-    /// is on disk and so is its artwork; fetching a picture of a pack the
-    /// player already has, over the network, from a site that may not even
-    /// list it, is work with nothing to show for it.
-    pub banner: Option<String>,
-}
+pub use deadsync_theme::service_screens::BrowserInstalledPack as InstalledPack;
 
 /// What is known about how a pack was synced, and what can be done about it.
 ///
@@ -861,6 +840,36 @@ pub struct Services {
     /// sync review both answer to them.
     pub only_dedicated_menu_buttons: bool,
     pub three_key_navigation: bool,
+}
+
+impl Services {
+    #[must_use]
+    pub fn from_host(
+        host: deadsync_theme::service_screens::BrowserServicesView<
+            deadsync_online::ContentBrowserSnapshots,
+        >,
+    ) -> Self {
+        let online = host.online;
+        Self {
+            catalog: online.catalog,
+            details: online.details,
+            itgdb: online.itgdb,
+            page: online.page,
+            search: online.search,
+            popular: online.popular,
+            beginner: online.beginner,
+            describe: online.describe,
+            song_preview: online.song_preview,
+            song_installs: online.song_installs,
+            rip: online.rip,
+            rip_authors: online.rip_authors,
+            banner_failed: online.banner_failed,
+            pack_ini_offsets_on: host.pack_ini_offsets_on,
+            pack_sync_confidence: host.pack_sync_confidence,
+            only_dedicated_menu_buttons: host.only_dedicated_menu_buttons,
+            three_key_navigation: host.three_key_navigation,
+        }
+    }
 }
 
 impl Default for Services {

@@ -211,7 +211,7 @@ fn play_route(app: &mut App, event_loop: &ActiveEventLoop, theme: ThemeFlag) {
         if theme == ThemeFlag::StepMania395 && next == CurrentScreen::SelectMusic {
             let (actors, _, _) = app.get_current_actors(0.0, app.frame_policy);
             assert_native_p2_badge(&actors);
-            select_mode::with_play_selection_view(&app.state.screens.select_play_mode_state, |view| {
+            app.state.screens.select_play_mode_state.with_view(|view| {
                 assert_eq!(view.choices.len(), 8);
                 assert_eq!(view.selected, 2);
                 assert!(view.choices[..5].iter().all(|choice| choice.enabled));
@@ -223,13 +223,13 @@ fn play_route(app: &mut App, event_loop: &ActiveEventLoop, theme: ThemeFlag) {
         settle(app, event_loop, next);
     }
     if theme == ThemeFlag::StepMania395 {
-        assert_eq!(app.state.screens.select_music_state.p2_preferred_difficulty_index, 3);
+        assert_eq!(app.state.screens.select_music_state.step_slots()[1].1, 3);
     }
     assert!(config::runtime::get().machine_show_select_color, "screen availability must not rewrite the saved preference");
     let (actors, _, _) = app.get_current_actors(0.0, app.frame_policy);
     assert!(actor_tree_has_text(&actors, SONG_TITLE));
     if theme == ThemeFlag::StepMania395 {
-        let view = select_music::select_music_view(&app.state.screens.select_music_state, 1, None);
+        let view = app.state.screens.select_music_state.select_music_view(1, None);
         assert_eq!(view.song.unwrap().display_bpm_range, Some((135.0, 175.0)));
         assert_eq!(view.session_style.primary_side, 1);
         assert!(actors.iter().any(|actor| matches!(actor,
@@ -277,23 +277,40 @@ fn play_route(app: &mut App, event_loop: &ActiveEventLoop, theme: ThemeFlag) {
                 .unwrap_or(false)
         );
         press(app, event_loop, VirtualAction::p2_right);
-        let wheel = &app.state.screens.select_music_state;
-        assert!(matches!(
-            wheel.entries[wheel.selected_index],
-            MusicWheelEntry::Random(WheelRandomAction::Reveal)
-        ));
+        {
+            let wheel = app
+                .state
+                .screens
+                .select_music_state
+                .downcast_ref::<deadsync_theme_simply_love::screens::select_music::State>();
+            assert!(matches!(
+                wheel.entries[wheel.selected_index],
+                MusicWheelEntry::Random(WheelRandomAction::Reveal)
+            ));
+        }
         press(app, event_loop, VirtualAction::p2_start);
         assert_eq!(
             app.state.screens.stage_launch.prompt(),
             deadsync_gameplay::stage_launch::StageLaunchPrompt::Hidden,
         );
         assert_eq!(app.state.screens.current_screen, CurrentScreen::SelectMusic);
-        let wheel = &app.state.screens.select_music_state;
-        let revealed_index = wheel.selected_index;
-        assert_eq!(select_music::focused_song(wheel).unwrap().title, SONG_TITLE);
+        let revealed_index = app
+            .state
+            .screens
+            .select_music_state
+            .downcast_ref::<deadsync_theme_simply_love::screens::select_music::State>()
+            .selected_index;
+        assert_eq!(
+            app.state.screens.select_music_state.focused_song().unwrap().title,
+            SONG_TITLE
+        );
         press(app, event_loop, VirtualAction::p2_right);
         assert_eq!(
-            app.state.screens.select_music_state.selected_index,
+            app.state
+                .screens
+                .select_music_state
+                .downcast_ref::<deadsync_theme_simply_love::screens::select_music::State>()
+                .selected_index,
             revealed_index
         );
     }
@@ -460,12 +477,18 @@ fn play_route(app: &mut App, event_loop: &ActiveEventLoop, theme: ThemeFlag) {
         for _ in 0..16 {
             menu_frame(app, event_loop);
         }
-        let wheel = &app.state.screens.select_music_state;
-        assert!(matches!(
-            wheel.entries[wheel.selected_index],
-            MusicWheelEntry::Random(WheelRandomAction::Portal)
-        ));
-        let preview = Arc::clone(select_music::focused_song(wheel).unwrap());
+        {
+            let wheel = app
+                .state
+                .screens
+                .select_music_state
+                .downcast_ref::<deadsync_theme_simply_love::screens::select_music::State>();
+            assert!(matches!(
+                wheel.entries[wheel.selected_index],
+                MusicWheelEntry::Random(WheelRandomAction::Portal)
+            ));
+        }
+        let preview = Arc::clone(app.state.screens.select_music_state.focused_song().unwrap());
         press(app, event_loop, VirtualAction::p2_start);
         assert_eq!(
             app.state.screens.stage_launch.prompt(),
@@ -496,22 +519,23 @@ fn play_native_course_route(app: &mut App, event_loop: &ActiveEventLoop) {
     // Select the native Nonstop card through the mounted mode controller.
     for _ in 0..8 {
         let mut selected = usize::MAX;
-        select_mode::with_play_selection_view(
-            &app.state.screens.select_play_mode_state, |view| selected = view.selected,
-        );
+        app.state
+            .screens
+            .select_play_mode_state
+            .with_view(|view| selected = view.selected);
         if selected == 4 { break; }
         press(app, event_loop, VirtualAction::p2_right);
     }
-    select_mode::with_play_selection_view(&app.state.screens.select_play_mode_state, |view| {
+    app.state.screens.select_play_mode_state.with_view(|view| {
         assert_eq!(view.selected, 4);
     });
     press(app, event_loop, VirtualAction::p2_start);
     settle(app, event_loop, CurrentScreen::SelectCourse);
-    if select_course::selected_course_choice(&app.state.screens.select_course_state).is_none() {
+    if !app.state.screens.select_course_state.has_selected() {
         press(app, event_loop, VirtualAction::p2_start);
         menu_frame(app, event_loop);
     }
-    assert!(select_course::has_selected_course(&app.state.screens.select_course_state));
+    assert!(app.state.screens.select_course_state.has_selected());
     let (actors, _, _) = app.get_current_actors(0.0, app.frame_policy);
     assert!(actor_tree_has_text(&actors, SONG_TITLE));
     assert!(actor_tree_has_text(&actors, "/Route Artist"));

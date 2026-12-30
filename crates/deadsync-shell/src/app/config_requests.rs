@@ -28,6 +28,7 @@ use null_or_die::{BiasKernel, KernelTarget};
 pub(super) fn execute_options(
     request: OptionsConfigRequest,
     input: &mut deadsync_input::keymap::InputState,
+    set_locale: fn(deadsync_assets::language::LanguageBundle),
 ) {
     use OptionsConfigRequest as Request;
 
@@ -37,7 +38,7 @@ pub(super) fn execute_options(
         Request::Language(flag) => {
             config::runtime_update::update_language_flag(flag);
             let locale = deadsync_assets::language::resolve_locale(flag);
-            deadsync_theme_simply_love::i18n::set_locale(deadsync_assets::language::load(&locale));
+            set_locale(deadsync_assets::language::load(&locale));
         }
         Request::LogLevel(level) => config::runtime_update::update_log_level(level),
         Request::LogToFile(enabled) => config::runtime_update::update_log_to_file(enabled),
