@@ -122,7 +122,6 @@ pub fn bundled_music_asset_paths(theme: ThemeFlag) -> Vec<&'static str> {
         }
         ThemeFlag::OpenItg => {
             paths.extend(OpenItgTheme::bundled_music_paths());
-            paths.extend(SimplyLoveTheme::bundled_music_paths());
         }
     }
     paths.into_iter().collect()
@@ -497,7 +496,21 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
                 InstalledMenu::mount::<OpenItgTheme>(index, config, |_| ())
             }),
             startup: |_| Box::new(OpenItgStartup::default()),
-            transitions: FALLBACK_TRANSITIONS,
+            transitions: ScreenTransitionMount {
+                kind: OpenItgTheme::transition_kind,
+                actor_entry_seconds: OpenItgTheme::actor_entry_duration,
+                actor_exit_seconds: OpenItgTheme::actor_exit_duration,
+                skip_entry_fade: OpenItgTheme::skip_global_entry_fade,
+                entry: |screen| OpenItgTheme::in_transition(screen, ()),
+                exit: OpenItgTheme::out_transition,
+                screen_alpha: OpenItgTheme::screen_alpha,
+                music: |from, to, kind, config| {
+                    OpenItgTheme::transition_audio(from, to, kind, config.menu_music)
+                },
+                stop_screen_sfx_on_exit: OpenItgTheme::stop_screen_sfx_on_exit,
+                entry_sound: OpenItgTheme::entry_sound,
+                exit_sound: OpenItgTheme::exit_sound,
+            },
             resources: resources::<OpenItgTheme>(),
             palette: palette::<OpenItgTheme>(),
             locale: BASE_LOCALE,

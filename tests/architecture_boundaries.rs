@@ -695,8 +695,9 @@ fn chart_lua_playback_has_no_theme_dependency() {
     let presentation = production_source(
         &root.join("crates/deadsync-song-lua/src/gameplay_presentation.rs"),
     );
-    let practice = production_source(
+    let practice = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        true,
     );
     assert!(theme.contains("impl GameplayFramePresenter for GameplayPresenter<'_>"));
     let theme_storage = theme.split_once("pub struct GameplayPresentation {").unwrap()
@@ -909,8 +910,9 @@ fn practice_playback_lifecycle_stays_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let controller = production_source(&root.join("crates/deadsync-gameplay/src/practice.rs"));
     let session = production_source(&root.join("crates/deadsync-gameplay/src/practice/session.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        true,
     );
 
     for contract in [
@@ -995,8 +997,9 @@ fn practice_editor_decisions_stay_below_the_theme() {
     let editor = production_source(&root.join("crates/deadsync-gameplay/src/practice/editor.rs"));
     let session = production_source(&root.join("crates/deadsync-gameplay/src/practice/session.rs"));
     let input = production_source(&root.join("crates/deadsync-input/src/practice.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        true,
     );
     for contract in [
         "pub struct PracticeEditor",
@@ -3064,8 +3067,7 @@ fn manage_local_profiles_import_execution_is_shell_owned() {
 fn shared_profile_picker_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love/src");
-    let picker = read_source(theme.join("screens/components/shared/profile_boxes.rs"))
-        .expect("profile picker should be readable");
+    let picker = module_source(&theme.join("screens/components/shared/profile_boxes.rs"), false);
     let catalog = read_source(root.join("crates/deadsync-profile/src/picker.rs"))
         .expect("game profile catalog should be readable");
     let views =
@@ -3130,8 +3132,7 @@ fn shared_profile_picker_runtime_is_shell_prepared() {
 fn practice_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love/src");
-    let practice =
-        read_source(theme.join("screens/practice.rs")).expect("Practice should be readable");
+    let practice = module_source(&theme.join("screens/practice.rs"), false);
     let views =
         read_source(theme.join("views.rs")).expect("Simply Love views should be readable");
     let shell = read_source(root.join("crates/deadsync-shell/src/gameplay_runtime.rs"))
@@ -4764,8 +4765,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
     let options = read_source(screens.join("options/state.rs"))
         .expect("Options state should be readable");
     assert!(options.contains("audio_options: AudioOptionsView"));
-    let practice =
-        read_source(screens.join("practice.rs")).expect("Practice should be readable");
+    let practice = module_source(&screens.join("practice.rs"), false);
     let practice_editor =
         production_source(&root.join("crates/deadsync-gameplay/src/practice/editor.rs"));
     assert!(
@@ -4794,8 +4794,7 @@ fn simply_love_audio_flow_slices_use_ordered_theme_effects() {
     assert!(!select_color.contains("config::runtime_update::update_theme_color"));
     assert!(select_color.contains("SimplyLoveConfigRequest::PersistColor"));
 
-    let profile_boxes = read_source(screens.join("components/shared/profile_boxes.rs"))
-        .expect("profile boxes should be readable");
+    let profile_boxes = module_source(&screens.join("components/shared/profile_boxes.rs"), false);
     assert!(contains_rust(
         &profile_boxes,
         "let [p1_joined, p2_joined] = state.seats.states().map(PickerSeat::joined);",
@@ -7893,9 +7892,10 @@ fn gameplay_config_and_profile_runtime_is_shell_prepared() {
         ),
         false,
     );
-    let practice =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"))
-            .expect("Simply Love Practice source should be readable");
+    let practice = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"),
+        false,
+    );
     let gameplay_checked =
         gameplay.replace("deadsync_profile_gameplay::stage_scores::", "");
     for runtime_read in [
@@ -8895,7 +8895,12 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     let native_mount = registry.split("ThemeFlag::StepMania395 => ThemeMount").nth(1).unwrap()
         .split("ThemeFlag::SimplyLove => ThemeMount").next().unwrap();
     let openitg_mount = registry.split("ThemeFlag::OpenItg => ThemeMount").nth(1).unwrap();
-    assert!(!native_mount.contains("FALLBACK_TRANSITIONS"));
+    for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
+        assert!(
+            !mount_arm.contains("FALLBACK_TRANSITIONS"),
+            "{name} must mount its own native ScreenTransitionMount instead of FALLBACK_TRANSITIONS"
+        );
+    }
     for (name, mount_arm) in [("StepMania395", native_mount), ("OpenItg", openitg_mount)] {
         assert!(
             contains_rust(mount_arm, "profile_picker: standard_profile_picker"),
@@ -8948,6 +8953,15 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
             "theme_registry::bundled_music_asset_paths must dispatch via {expected}"
         );
     }
+    let openitg_music_arm = registry
+        .split("ThemeFlag::OpenItg => {")
+        .nth(1)
+        .and_then(|tail| tail.split('}').next())
+        .expect("bundled_music_asset_paths OpenItg arm");
+    assert!(
+        !openitg_music_arm.contains("SimplyLoveTheme::bundled_music_paths"),
+        "OpenItg bundled_music_asset_paths must not chain Simply Love's bundled music"
+    );
     let noteskin_preview =
         production_source(&root.join("crates/deadsync-assets/src/noteskin_preview.rs"));
     for item in [
@@ -9013,6 +9027,19 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
         );
     }
     assert!(contains_rust(native_mount, "gameplay: STEPMANIA_GAMEPLAY"));
+    for hook in [
+        "kind: OpenItgTheme::transition_kind",
+        "exit: OpenItgTheme::out_transition",
+        "screen_alpha: OpenItgTheme::screen_alpha",
+        "OpenItgTheme::transition_audio(",
+        "entry_sound: OpenItgTheme::entry_sound",
+        "exit_sound: OpenItgTheme::exit_sound",
+    ] {
+        assert!(
+            contains_rust(openitg_mount, hook),
+            "unmounted OpenITG transition: {hook}"
+        );
+    }
     for hook in [
         "kind: StepManiaTheme::transition_kind",
         "exit: StepManiaTheme::out_transition",

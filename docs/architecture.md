@@ -19,8 +19,10 @@ root: it selects the installed theme in `src/theme_registry.rs` and passes its
 dependency of engine, game, or theme crates.
 
 The mount supplies theme resources (including per-theme `bundled_music_paths()`
-for startup ReplayGain prewarm), per-theme palettes (`ThemePalette`), locale
-update hooks, optional theme-specific overlays (`Option<ThemeOverlaysMount>`,
+for startup ReplayGain prewarm with no cross-theme chaining), per-theme palettes
+(`ThemePalette`), per-theme transitions and transition audio (`ThemeTransitions`
+and `ThemeTransitionAudio`, mounted natively on `StepMania395`, `OpenItg`, and
+`SimplyLove`), locale update hooks, optional theme-specific overlays (`Option<ThemeOverlaysMount>`,
 omitted by `StepMania395` and `OpenItg`), startup loading, title, utility,
 flow, stage, optional post-song fallbacks (`Option<PostSongMount>`, omitted
 when a theme provides a native `SessionEndPresentation` such as StepMania

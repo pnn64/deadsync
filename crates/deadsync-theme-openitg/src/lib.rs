@@ -20,9 +20,9 @@ mod stage_loading;
 mod stage_mount;
 mod startup;
 mod system_options;
+mod transitions;
 
-use deadlib_present::actors::Actor;
-use deadsync_theme::{Screen, Theme, ThemeScreenId, ThemeTransitions, TransitionKind};
+use deadsync_theme::{Screen, Theme, ThemeScreenId};
 
 pub use demonstration::{OpenItgTrainingFeedback, push_training_underlay};
 pub use evaluation::{EVALUATION_OVERVIEW_SETTLED_SECONDS, OpenItgEvaluation};
@@ -57,57 +57,6 @@ impl Theme for OpenItgTheme {
             Screen::Options => "ScreenOptionsMenu",
             _ => screen.current_screen_file_name(),
         })
-    }
-}
-
-impl ThemeTransitions for OpenItgTheme {
-    type Actor = Actor;
-    type EntryContext<'a> = ();
-
-    fn transition_kind(from: Self::Screen, to: Self::Screen) -> TransitionKind {
-        if matches!(from, Screen::Menu | Screen::PlayerOptions)
-            || matches!(to, Screen::Menu | Screen::PlayerOptions)
-        {
-            TransitionKind::Actors
-        } else {
-            TransitionKind::Direct
-        }
-    }
-
-    fn actor_entry_duration(screen: Self::Screen) -> Option<f32> {
-        match screen {
-            Screen::Menu => Some(menu::ENTRY_SECONDS),
-            Screen::PlayerOptions => Some(player_options::ENTRY_SECONDS),
-            _ => None,
-        }
-    }
-
-    fn actor_exit_duration(screen: Self::Screen) -> f32 {
-        match screen {
-            Screen::Menu => menu::EXIT_SECONDS,
-            Screen::PlayerOptions => player_options::TRANSITION_SECONDS,
-            _ => 0.0,
-        }
-    }
-
-    fn skip_global_entry_fade(_from: Self::Screen, _to: Self::Screen) -> bool {
-        false
-    }
-
-    fn out_transition(from: Self::Screen, _to: Self::Screen) -> (Vec<Self::Actor>, f32) {
-        let duration = Self::actor_exit_duration(from);
-        let actors = if from == Screen::PlayerOptions {
-            vec![presentation::black_fade(duration, false)]
-        } else {
-            // The title actors fade themselves using the shared clock.
-            Vec::new()
-        };
-        (actors, duration)
-    }
-
-    fn in_transition(screen: Self::Screen, (): Self::EntryContext<'_>) -> (Vec<Self::Actor>, f32) {
-        let duration = Self::actor_entry_duration(screen).unwrap_or_default();
-        (Vec::new(), duration)
     }
 }
 
