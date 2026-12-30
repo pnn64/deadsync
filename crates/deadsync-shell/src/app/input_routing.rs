@@ -281,7 +281,7 @@ impl App {
                 | CurrentScreen::ConfigurePads
         ) {
             let mut menu_ev = ev;
-            menu_ev.action = (self.state.screens.service_screens_mount.menu_action)(
+            menu_ev.action = logical_input::menu_action(
                 ev.action,
                 config::runtime::get().game_flag,
                 input_policy.only_dedicated_menu_buttons,
@@ -488,11 +488,28 @@ impl App {
                 );
                 self.state
                     .screens
-                    .evaluation_summary_state
-                    .handle_input(num_stages, &ev)
+                    .post_song
+                    .as_mut()
+                    .map_or(ThemeEffect::None, |post_song| {
+                        post_song.evaluation_summary.handle_input(num_stages, &ev)
+                    })
             }
-            CurrentScreen::Initials => self.state.screens.initials_state.handle_input(&ev),
-            CurrentScreen::GameOver => self.state.screens.gameover_state.handle_input(&ev),
+            CurrentScreen::Initials => self
+                .state
+                .screens
+                .post_song
+                .as_mut()
+                .map_or(ThemeEffect::None, |post_song| {
+                    post_song.initials.handle_input(&ev)
+                }),
+            CurrentScreen::GameOver => self
+                .state
+                .screens
+                .post_song
+                .as_mut()
+                .map_or(ThemeEffect::None, |post_song| {
+                    post_song.gameover.handle_input(&ev)
+                }),
             CurrentScreen::Sandbox => self.state.screens.sandbox_state.handle_input(&ev),
             CurrentScreen::Init => {
                 use logical_input::VirtualAction;

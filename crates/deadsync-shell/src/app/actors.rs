@@ -690,40 +690,40 @@ impl App {
                 );
             }
             CurrentScreen::EvaluationSummary => {
-                let stages = PostSelectStageView::new(
-                    &self.state.session.played_stages,
-                    &self.post_select_stage_indices,
-                );
-                self.state
-                    .screens
-                    .evaluation_summary_state
-                    .sync_stage_rows(stages);
-                self.state.screens.evaluation_summary_state.push_actors(
-                    &mut actors,
-                    stages,
-                    &self.asset_manager,
-                );
+                if let Some(post_song) = self.state.screens.post_song.as_mut() {
+                    let stages = PostSelectStageView::new(
+                        &self.state.session.played_stages,
+                        &self.post_select_stage_indices,
+                    );
+                    post_song.evaluation_summary.sync_stage_rows(stages);
+                    post_song.evaluation_summary.push_actors(
+                        &mut actors,
+                        stages,
+                        &self.asset_manager,
+                    );
+                }
             }
             CurrentScreen::Initials => {
-                let stages = PostSelectStageView::new(
-                    &self.state.session.played_stages,
-                    &self.post_select_stage_indices,
-                );
-                self.state.screens.initials_state.sync_stage_texts(stages);
-                self.state
-                    .screens
-                    .initials_state
-                    .push_actors(&mut actors, &self.asset_manager);
+                if let Some(post_song) = self.state.screens.post_song.as_mut() {
+                    let stages = PostSelectStageView::new(
+                        &self.state.session.played_stages,
+                        &self.post_select_stage_indices,
+                    );
+                    post_song.initials.sync_stage_texts(stages);
+                    post_song
+                        .initials
+                        .push_actors(&mut actors, &self.asset_manager);
+                }
             }
             CurrentScreen::GameOver => {
-                self.state
-                    .screens
-                    .gameover_state
-                    .sync_text(&self.state.session.played_stages);
-                self.state
-                    .screens
-                    .gameover_state
-                    .push_actors(&mut actors, &self.asset_manager);
+                if let Some(post_song) = self.state.screens.post_song.as_mut() {
+                    post_song
+                        .gameover
+                        .sync_text(&self.state.session.played_stages);
+                    post_song
+                        .gameover
+                        .push_actors(&mut actors, &self.asset_manager);
+                }
             }
         }
 

@@ -39,7 +39,7 @@ pub use crate::mounted_service_screens::{
     InstalledArrowCloudLogin, InstalledCredits, InstalledGrooveStatsLogin,
     InstalledManageLocalProfiles, InstalledMappings, InstalledOverscanAdjustment,
     InstalledSandbox, InstalledSmxAssign, InstalledTestInput, InstalledTestLights,
-    MappingsHostRuntime, MenuActionFn, ServiceScreensMount,
+    MappingsHostRuntime, ServiceScreensMount,
 };
 pub use crate::title_menu::InstalledMenu;
 use deadlib_present::actors::Actor;
@@ -158,7 +158,7 @@ pub struct ThemeMount {
     pub select_music: SelectMusicMount,
     pub player_options_editor: PlayerOptionsEditorMount,
     pub evaluation: EvaluationMount,
-    pub post_song: PostSongMount,
+    pub post_song: Option<PostSongMount>,
     pub service_screens: ServiceScreensMount,
     pub options: OptionsMount,
     pub pad_config: PadConfigMount,

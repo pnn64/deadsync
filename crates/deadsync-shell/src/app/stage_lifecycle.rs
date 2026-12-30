@@ -511,7 +511,7 @@ impl App {
                 .as_mut()
                 .expect("prompt presence checked above"),
             ev.pressed,
-            (self.state.screens.service_screens_mount.menu_action)(
+            logical_input::menu_action(
                 ev.action,
                 config::runtime::get().game_flag,
                 self.state.play_input_policy.only_dedicated_menu_buttons,
@@ -1107,13 +1107,12 @@ impl App {
             &self.state.session.course_individual_stage_indices,
             show_course_individual_scores,
         );
-        if self.state.screens.current_screen == CurrentScreen::EvaluationSummary {
-            self.state
-                .screens
-                .evaluation_summary_state
-                .mark_stage_rows_dirty();
-        } else if self.state.screens.current_screen == CurrentScreen::Initials {
-            self.state.screens.initials_state.mark_stage_texts_dirty();
+        if let Some(post_song) = self.state.screens.post_song.as_mut() {
+            if self.state.screens.current_screen == CurrentScreen::EvaluationSummary {
+                post_song.evaluation_summary.mark_stage_rows_dirty();
+            } else if self.state.screens.current_screen == CurrentScreen::Initials {
+                post_song.initials.mark_stage_texts_dirty();
+            }
         }
         self.post_select_stage_key = Some(key);
         self.post_select_banners_dirty = true;

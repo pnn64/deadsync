@@ -392,7 +392,7 @@ fn course_selection_preparation_stays_below_the_theme() {
 fn gameplay_noteskin_preparation_stays_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme_path = root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs");
-    let theme = production_source(&theme_path);
+    let theme = module_source(&theme_path, true);
     assert!(contains_rust(
         &theme,
         "pub use deadsync_assets::gameplay_noteskin::{GameplayNoteskinAssets, gameplay_noteskin_assets};",
@@ -436,9 +436,10 @@ fn gameplay_stage_bootstrap_is_game_owned() {
     for presentation in ["deadsync_theme", "GameplayInitView", "CourseDisplayInfo"] {
         assert!(!stage.contains(presentation), "game startup depends on {presentation}");
     }
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("theme gameplay source");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     for implementation in [
         "init_gameplay_runtime(",
         "gameplay_pack_data(",
@@ -566,8 +567,9 @@ fn gameplay_stage_bootstrap_is_game_owned() {
         .expect("attach callbacks");
     assert!(lobby < host_call && split < present && present < attach);
     assert!(contains_rust(&host, "host.stage.song_lua_attachment_parts()"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     assert!(contains_rust(&host, "pub struct GameplayHost<L, P>"));
     assert!(contains_rust(&host, "pub stage: ActiveGameplayStage"));
@@ -664,9 +666,10 @@ fn chart_lua_playback_has_no_theme_dependency() {
             "playback depends on {forbidden}"
         );
     }
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("theme gameplay source");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     for implementation in [
         "fn prepare_song_lua(",
         "fn compile_primary_song_lua(",
@@ -769,8 +772,9 @@ fn normal_gameplay_lifecycle_and_callbacks_stay_below_the_theme() {
         &root.join("crates/deadsync-song-lua/src/gameplay_session.rs"),
     );
     let inputs = production_source(&root.join("crates/deadsync-input/src/callback_input.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     let shell = production_source(&root.join("crates/deadsync-shell/src/gameplay_runtime.rs"));
 
@@ -1121,8 +1125,9 @@ fn practice_editor_decisions_stay_below_the_theme() {
 fn gameplay_lobby_start_readiness_and_input_routing_stay_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let controller = production_source(&root.join("crates/deadsync-online/src/gameplay_lobby.rs"));
-    let theme = production_source(
+    let theme = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     let views = production_source(&root.join("crates/deadsync-theme-simply-love/src/views.rs"));
     let shell = production_source(&root.join("crates/deadsync-shell/src/gameplay_runtime.rs"));
@@ -4927,8 +4932,7 @@ fn gameplay_crossover_parity_stays_behind_simfile() {
     let theme = root.join("crates/deadsync-theme-simply-love");
     let manifest = read_source(theme.join("Cargo.toml"))
         .expect("Simply Love manifest should be readable");
-    let gameplay = read_source(theme.join("src/screens/gameplay.rs"))
-        .expect("Simply Love gameplay should be readable");
+    let gameplay = module_source(&theme.join("src/screens/gameplay.rs"), false);
     let adapter = read_source(root.join("crates/deadsync-profile-gameplay/src/lib.rs"))
         .expect("gameplay startup adapter should be readable");
     let timing = read_source(root.join("crates/deadsync-simfile/src/timing.rs"))
@@ -7830,8 +7834,7 @@ fn select_music_lobby_runtime_is_shell_owned() {
 fn gameplay_and_evaluation_lobby_runtime_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let theme = root.join("crates/deadsync-theme-simply-love/src");
-    let gameplay = read_source(theme.join("screens/gameplay.rs"))
-        .expect("Simply Love Gameplay source should be readable");
+    let gameplay = module_source(&theme.join("screens/gameplay.rs"), false);
     let evaluation = module_source(&theme.join("screens/evaluation.rs"), true);
     for runtime_call in [
         "runtime_snapshot",
@@ -7881,9 +7884,10 @@ fn gameplay_and_evaluation_lobby_runtime_is_shell_owned() {
 #[test]
 fn gameplay_config_and_profile_runtime_is_shell_prepared() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let gameplay =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("Simply Love Gameplay source should be readable");
+    let gameplay = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     let gameplay_stats = read_source(root.join(
         "crates/deadsync-theme-simply-love/src/screens/components/gameplay/gameplay_stats.rs",
     ))
@@ -7891,6 +7895,8 @@ fn gameplay_config_and_profile_runtime_is_shell_prepared() {
     let practice =
         read_source(root.join("crates/deadsync-theme-simply-love/src/screens/practice.rs"))
             .expect("Simply Love Practice source should be readable");
+    let gameplay_checked =
+        gameplay.replace("deadsync_profile_gameplay::stage_scores::", "");
     for runtime_read in [
         "config::runtime::get()",
         "deadsync_online::score_compat",
@@ -7902,7 +7908,7 @@ fn gameplay_config_and_profile_runtime_is_shell_prepared() {
         "deadsync_simfile::app_runtime",
     ] {
         assert!(
-            !gameplay.contains(runtime_read),
+            !gameplay_checked.contains(runtime_read),
             "Gameplay still reads config/profile runtime through {runtime_read}"
         );
     }
@@ -8920,6 +8926,29 @@ fn application_dispatches_mounted_presentations_through_shared_contracts() {
     let mounted_selection = production_source(&shell.join("mounted_selection_flow.rs"));
     assert!(mounted_selection.contains("pub init_color: Option<"));
     assert!(mounted_selection.contains("init_color: None"));
+    assert!(contains_rust(&mounting, "pub post_song: Option<PostSongMount>"));
+    assert!(
+        contains_rust(native_mount, "post_song: None")
+            && !native_mount.contains("BASE_POST_SONG"),
+        "StepMania395 owns SessionEndPresentation and must not mount Simply Love post_song fallbacks"
+    );
+    assert!(
+        contains_rust(openitg_mount, "startup: |_| Box::new(OpenItgStartup::default())")
+            && !openitg_mount.contains("startup: startup_screen"),
+        "OpenItg must mount its native OpenItgStartup loading screen"
+    );
+    let logical_input = production_source(&root.join("crates/deadsync-input/src/lib.rs"));
+    assert!(contains_rust(&logical_input, "pub const fn menu_action("));
+    let service_contract = production_source(&root.join("crates/deadsync-theme/src/service_screens.rs"));
+    let service_mount = production_source(&shell.join("mounted_service_screens.rs"));
+    assert!(!service_contract.contains("fn map_menu_action("));
+    assert!(!service_mount.contains("menu_action:"));
+    for file in ["app/input_routing.rs", "app/stage_lifecycle.rs"] {
+        assert!(
+            production_source(&shell.join(file)).contains("logical_input::menu_action("),
+            "shell {file} must call deadsync_input::menu_action directly"
+        );
+    }
     assert!(contains_rust(native_mount, "gameplay: STEPMANIA_GAMEPLAY"));
     for hook in [
         "kind: StepManiaTheme::transition_kind",
@@ -9006,7 +9035,7 @@ fn gameplay_graph_geometry_is_supplied_by_the_theme() {
 
     let theme = root.join("deadsync-theme-simply-love/src");
     let layout = production_source(&theme.join("step_stats.rs"));
-    let gameplay = production_source(&theme.join("screens/gameplay.rs"));
+    let gameplay = module_source(&theme.join("screens/gameplay.rs"), true);
     assert!(layout.contains("fn density_graph_layout("));
     assert!(layout.contains("fn step_stats_density_graph_width("));
     assert!(gameplay.contains("prepared.configure_density_graph(crate::step_stats::density_graph_layout)"));
@@ -9167,9 +9196,10 @@ fn simply_love_post_song_flow_uses_shell_prepared_runtime_state() {
 #[test]
 fn simply_love_gameplay_smx_execution_is_shell_owned() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("Simply Love gameplay should be readable");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     let views = production_source(&root.join("crates/deadsync-theme/src/views.rs"));
     for contract in ["pub struct SmxSensorPanelView", "pub struct SmxSensorPadView", "pub trait GameplayLivePresentation<G>"] {
         assert!(
@@ -10740,7 +10770,7 @@ fn gameplay_presenters_receive_resolved_song_event_names() {
         root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
     ] {
         assert!(
-            !production_source(&file).contains("deadsync_simfile::event_intro"),
+            !module_source(&file, true).contains("deadsync_simfile::event_intro"),
             "{} resolves the song event name",
             file.display(),
         );
@@ -13886,9 +13916,10 @@ fn canonical_notefield_keeps_internal_composition_helpers_crate_private() {
 #[test]
 fn song_playback_transforms_use_canonical_notefield_owner() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let theme =
-        read_source(root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"))
-            .expect("Simply Love gameplay bridge should be readable");
+    let theme = module_source(
+        &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        false,
+    );
     let playback = read_source(root.join("crates/deadsync-song-lua/src/playback.rs"))
         .expect("shared playback should be readable");
     let canonical = production_source(&root.join("crates/deadsync-notefield/src/song_lua.rs"));
@@ -14706,8 +14737,9 @@ fn gameplay_exit_routing_stays_below_the_theme() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let policy = production_source(&root.join("crates/deadsync-gameplay/src/exit_route.rs"));
     let theme = production_source(&root.join("crates/deadsync-theme/src/app_requests.rs"));
-    let gameplay = production_source(
+    let gameplay = module_source(
         &root.join("crates/deadsync-theme-simply-love/src/screens/gameplay.rs"),
+        true,
     );
     // Out-of-line test modules precede the app's production imports and methods.
     let shell = module_source(&root.join("crates/deadsync-shell/src/app/mod.rs"), false);

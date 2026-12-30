@@ -17,7 +17,7 @@ use deadsync_config::app_config::Config;
 use deadsync_config::judgment_palettes::JudgmentPaletteCatalog;
 use deadsync_config::theme::GameFlag;
 use deadsync_input::fsr::{HostPadAction, PadDeviceId, PadView};
-use deadsync_input::{InputEvent, VirtualAction};
+use deadsync_input::InputEvent;
 use deadsync_online::ContentBrowserSnapshots;
 use deadsync_online::requestline::Status as RequestlineStatus;
 use deadsync_online::rip_packs::RipOptions;
@@ -48,7 +48,6 @@ use std::sync::Arc;
 impl ThemeServiceScreens for SimplyLoveTheme {
     type ServiceVisualPolicy = SimplyLoveVisualPolicyView;
     type ServiceInput = InputEvent;
-    type ServiceVirtualAction = VirtualAction;
     type ServiceRawKey = RawKeyboardEvent;
     type ServiceRawPad = PadEvent;
     type ServiceGame = GameFlag;
@@ -69,14 +68,6 @@ impl ThemeServiceScreens for SimplyLoveTheme {
     type GrooveStatsLoginState = groovestats_login::State;
     type MappingsState = mappings::State;
     type ManageLocalProfilesState = manage_local_profiles::State;
-
-    fn map_menu_action(
-        action: VirtualAction,
-        game: GameFlag,
-        only_dedicated_menu_buttons: bool,
-    ) -> VirtualAction {
-        input_screen::menu_action(action, game, only_dedicated_menu_buttons)
-    }
 
     // --- Credits ---
     fn init_credits() -> Self::CreditsState {

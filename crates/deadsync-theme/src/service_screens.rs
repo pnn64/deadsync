@@ -159,7 +159,6 @@ pub struct BrowserServicesView<Online> {
 pub trait ThemeServiceScreens: ThemeTransitions {
     type ServiceVisualPolicy: Copy;
     type ServiceInput;
-    type ServiceVirtualAction;
     type ServiceRawKey;
     type ServiceRawPad;
     type ServiceGame: Copy;
@@ -180,12 +179,6 @@ pub trait ThemeServiceScreens: ThemeTransitions {
     type GrooveStatsLoginState;
     type MappingsState;
     type ManageLocalProfilesState;
-
-    fn map_menu_action(
-        action: Self::ServiceVirtualAction,
-        game: Self::ServiceGame,
-        only_dedicated_menu_buttons: bool,
-    ) -> Self::ServiceVirtualAction;
 
     // --- Credits ---
     fn init_credits() -> Self::CreditsState;

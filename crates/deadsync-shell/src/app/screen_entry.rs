@@ -536,12 +536,11 @@ impl App {
         self.state.screens.input_state.set_color_index(idx);
         self.state.screens.pad_config_state.set_color_index(idx);
         self.state.screens.test_lights_state.set_color_index(idx);
-        self.state
-            .screens
-            .evaluation_summary_state
-            .set_color_index(idx);
-        self.state.screens.initials_state.set_color_index(idx);
-        self.state.screens.gameover_state.set_color_index(idx);
+        if let Some(post_song) = self.state.screens.post_song.as_mut() {
+            post_song.evaluation_summary.set_color_index(idx);
+            post_song.initials.set_color_index(idx);
+            post_song.gameover.set_color_index(idx);
+        }
         if let Some(gs) = self.state.screens.gameplay_state.as_mut() {
             gs.set_color_indices(idx, idx);
         }
@@ -1410,31 +1409,26 @@ impl App {
         }
 
         if target == CurrentScreen::EvaluationSummary {
-            let color_idx = match prev {
-                CurrentScreen::SelectMusic => {
-                    self.state.screens.select_music_state.color_index()
-                }
-                CurrentScreen::SelectCourse => {
-                    self.state.screens.select_course_state.color_index()
-                }
-                CurrentScreen::Evaluation => self.state.screens.evaluation_state.color_index(),
-                _ => self.state.screens.evaluation_summary_state.color_index(),
-            };
             let return_to = evaluation_summary_return_to(
                 prev,
                 std::mem::take(&mut self.state.session.pending_post_select_summary_exit),
             );
             let cfg = config::runtime::get();
-            self.state.screens.evaluation_summary_state =
-                (self.state.screens.post_song_mount.init_summary_for_return)(
+            let screens = &mut self.state.screens;
+            if let Some(post_song) = screens.post_song.as_mut() {
+                let color_idx = match prev {
+                    CurrentScreen::SelectMusic => screens.select_music_state.color_index(),
+                    CurrentScreen::SelectCourse => screens.select_course_state.color_index(),
+                    CurrentScreen::Evaluation => screens.evaluation_state.color_index(),
+                    _ => post_song.evaluation_summary.color_index(),
+                };
+                post_song.evaluation_summary = (post_song.mount.init_summary_for_return)(
                     crate::post_song::runtime_view(self.theme_palette.judgment_preset),
                     return_to,
                     &cfg,
                 );
-            self.state
-                .screens
-                .evaluation_summary_state
-                .set_color_index(color_idx);
+                post_song.evaluation_summary.set_color_index(color_idx);
+            }
 
             let display_stages = self
                 .post_select_display_stages(cfg.show_course_individual_scores)
@@ -1459,19 +1453,6 @@ impl App {
         }
 
         if target == CurrentScreen::Initials {
-            let color_idx = match prev {
-                CurrentScreen::EvaluationSummary => {
-                    self.state.screens.evaluation_summary_state.color_index()
-                }
-                CurrentScreen::SelectMusic => {
-                    self.state.screens.select_music_state.color_index()
-                }
-                CurrentScreen::SelectCourse => {
-                    self.state.screens.select_course_state.color_index()
-                }
-                CurrentScreen::Evaluation => self.state.screens.evaluation_state.color_index(),
-                _ => self.state.screens.initials_state.color_index(),
-            };
             let cfg = config::runtime::get();
             let display_stages = self
                 .post_select_display_stages(cfg.show_course_individual_scores)
@@ -1494,13 +1475,19 @@ impl App {
                     records,
                 );
             }
-            self.state.screens.initials_state =
-                (self.state.screens.post_song_mount.init_initials)(Some(runtime), &cfg);
-            self.state.screens.initials_state.set_color_index(color_idx);
-            self.state
-                .screens
-                .initials_state
-                .set_highscore_lists(&display_stages);
+            let screens = &mut self.state.screens;
+            if let Some(post_song) = screens.post_song.as_mut() {
+                let color_idx = match prev {
+                    CurrentScreen::EvaluationSummary => post_song.evaluation_summary.color_index(),
+                    CurrentScreen::SelectMusic => screens.select_music_state.color_index(),
+                    CurrentScreen::SelectCourse => screens.select_course_state.color_index(),
+                    CurrentScreen::Evaluation => screens.evaluation_state.color_index(),
+                    _ => post_song.initials.color_index(),
+                };
+                post_song.initials = (post_song.mount.init_initials)(Some(runtime), &cfg);
+                post_song.initials.set_color_index(color_idx);
+                post_song.initials.set_highscore_lists(&display_stages);
+            }
 
             if let Some(backend) = self.backend.as_mut() {
                 for stage in display_stages.iter() {
@@ -1517,28 +1504,25 @@ impl App {
             if let Some(ending) = self.state.screens.session_end.as_mut() {
                 ending.enter_game_over();
             }
-            let color_idx = match prev {
-                CurrentScreen::Initials => self.state.screens.initials_state.color_index(),
-                CurrentScreen::EvaluationSummary => {
-                    self.state.screens.evaluation_summary_state.color_index()
-                }
-                CurrentScreen::SelectMusic => {
-                    self.state.screens.select_music_state.color_index()
-                }
-                CurrentScreen::SelectCourse => {
-                    self.state.screens.select_course_state.color_index()
-                }
-                CurrentScreen::Evaluation => self.state.screens.evaluation_state.color_index(),
-                _ => self.state.screens.gameover_state.color_index(),
-            };
             let cfg = config::runtime::get();
-            self.state.screens.gameover_state = (self.state.screens.post_song_mount.init_gameover)(
-                Some(crate::post_song::gameover_runtime_view(
-                    self.theme_palette.judgment_preset,
-                )),
-                &cfg,
-            );
-            self.state.screens.gameover_state.set_color_index(color_idx);
+            let screens = &mut self.state.screens;
+            if let Some(post_song) = screens.post_song.as_mut() {
+                let color_idx = match prev {
+                    CurrentScreen::Initials => post_song.initials.color_index(),
+                    CurrentScreen::EvaluationSummary => post_song.evaluation_summary.color_index(),
+                    CurrentScreen::SelectMusic => screens.select_music_state.color_index(),
+                    CurrentScreen::SelectCourse => screens.select_course_state.color_index(),
+                    CurrentScreen::Evaluation => screens.evaluation_state.color_index(),
+                    _ => post_song.gameover.color_index(),
+                };
+                post_song.gameover = (post_song.mount.init_gameover)(
+                    Some(crate::post_song::gameover_runtime_view(
+                        self.theme_palette.judgment_preset,
+                    )),
+                    &cfg,
+                );
+                post_song.gameover.set_color_index(color_idx);
+            }
         }
 
         if target == CurrentScreen::SelectMusic {

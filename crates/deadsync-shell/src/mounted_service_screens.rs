@@ -6,7 +6,7 @@ use deadlib_platform::input::{PadEvent, RawKeyboardEvent};
 use deadlib_present::actors::Actor;
 use deadsync_config::app_config::Config;
 use deadsync_config::theme::GameFlag;
-use deadsync_input::{InputEvent, Keymap, VirtualAction};
+use deadsync_input::{InputEvent, Keymap};
 use deadsync_theme::ThemeInputResult;
 use deadsync_theme::app_requests::{
     AppEffect, LocalProfileEvent, ProfileImportEvent, QrLoginEvent, QrLoginRequest, RuntimeRequest,
@@ -18,11 +18,9 @@ use deadsync_theme::service_screens::{
 use deadsync_theme::views::{GamepadSystemView, LightsTestView, SmxAssignmentView};
 
 pub type MappingsHostRuntime = MappingsHostView<Keymap, GameFlag>;
-pub type MenuActionFn = fn(VirtualAction, GameFlag, bool) -> VirtualAction;
 
 #[derive(Clone, Copy)]
 pub struct ServiceScreensMount {
-    pub menu_action: MenuActionFn,
     pub init_credits: fn(&Config) -> InstalledCredits,
     pub init_sandbox: fn(&Config) -> InstalledSandbox,
     pub init_overscan_adjustment: fn(&Config) -> InstalledOverscanAdjustment,

@@ -17,6 +17,7 @@ mod select_music;
 mod selection_presentation;
 mod stage_loading;
 mod stage_mount;
+mod startup;
 mod system_options;
 
 use deadlib_present::actors::Actor;
@@ -38,6 +39,7 @@ pub use select_music::{
 pub use selection_presentation::OpenItgSelectionPresentation;
 pub use stage_loading::push_stage_loading_actors;
 pub use stage_mount::OpenItgStagePresentation;
+pub use startup::OpenItgStartup;
 pub use system_options::OpenItgSystemOptions;
 
 /// The OpenITG-inspired theme.

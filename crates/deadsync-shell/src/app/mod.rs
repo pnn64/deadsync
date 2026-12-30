@@ -739,10 +739,14 @@ pub struct ScreensState {
     evaluation_stage: Option<EvaluationStage>,
     evaluation_capture: EvaluationCapture,
     course_evaluation: evaluation_views::CourseEvaluationPages,
-    post_song_mount: PostSongMount,
-    evaluation_summary_state: InstalledEvaluationSummary,
-    initials_state: InstalledInitials,
-    gameover_state: InstalledGameOver,
+    post_song: Option<PostSongScreens>,
+}
+
+struct PostSongScreens {
+    mount: PostSongMount,
+    evaluation_summary: InstalledEvaluationSummary,
+    initials: InstalledInitials,
+    gameover: InstalledGameOver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1318,9 +1322,11 @@ impl ScreensState {
             color.refresh_visual_policy(config);
         }
         self.profile_load_state.refresh_visual_policy(config);
-        self.evaluation_summary_state.refresh_visual_policy(config);
-        self.initials_state.refresh_visual_policy(config);
-        self.gameover_state.refresh_visual_policy(config);
+        if let Some(post_song) = self.post_song.as_mut() {
+            post_song.evaluation_summary.refresh_visual_policy(config);
+            post_song.initials.refresh_visual_policy(config);
+            post_song.gameover.refresh_visual_policy(config);
+        }
         self.content_browser_state.refresh_visual_policy(config);
         self.credits_state.refresh_visual_policy(config);
         self.manage_local_profiles_state
@@ -1466,14 +1472,31 @@ impl ScreensState {
         let evaluation_state =
             (evaluation_mount.init)(Default::default(), None, cfg, color_index);
 
-        let mut evaluation_summary_state = (post_song_mount.init_summary)(None, cfg);
-        evaluation_summary_state.set_color_index(color_index);
+        debug_assert!(
+            mount.session_end.is_some() || post_song_mount.is_some(),
+            "theme must provide either session_end or post_song",
+        );
+        let post_song = if mount.session_end.is_none() {
+            post_song_mount.map(|mount| {
+                let mut evaluation_summary = (mount.init_summary)(None, cfg);
+                evaluation_summary.set_color_index(color_index);
 
-        let mut initials_state = (post_song_mount.init_initials)(None, cfg);
-        initials_state.set_color_index(color_index);
+                let mut initials = (mount.init_initials)(None, cfg);
+                initials.set_color_index(color_index);
 
-        let mut gameover_state = (post_song_mount.init_gameover)(None, cfg);
-        gameover_state.set_color_index(color_index);
+                let mut gameover = (mount.init_gameover)(None, cfg);
+                gameover.set_color_index(color_index);
+
+                PostSongScreens {
+                    mount,
+                    evaluation_summary,
+                    initials,
+                    gameover,
+                }
+            })
+        } else {
+            None
+        };
 
         Self {
             current_screen: CurrentScreen::Init,
@@ -1535,10 +1558,7 @@ impl ScreensState {
             evaluation_stage: None,
             evaluation_capture: EvaluationCapture::default(),
             course_evaluation: Default::default(),
-            post_song_mount,
-            evaluation_summary_state,
-            initials_state,
-            gameover_state,
+            post_song,
         }
     }
 
@@ -1677,14 +1697,23 @@ impl ScreensState {
                 (Some(self.evaluation_state.update(delta_time)), false)
             }
             CurrentScreen::EvaluationSummary => {
-                self.evaluation_summary_state.update(delta_time);
+                if let Some(post_song) = self.post_song.as_mut() {
+                    post_song.evaluation_summary.update(delta_time);
+                }
                 (None, false)
             }
             CurrentScreen::Initials => {
-                self.initials_state.update(delta_time, effects);
+                if let Some(post_song) = self.post_song.as_mut() {
+                    post_song.initials.update(delta_time, effects);
+                }
                 (None, false)
             }
-            CurrentScreen::GameOver => (self.gameover_state.update(delta_time), false),
+            CurrentScreen::GameOver => (
+                self.post_song
+                    .as_mut()
+                    .and_then(|post_song| post_song.gameover.update(delta_time)),
+                false,
+            ),
             CurrentScreen::SelectMusic => {
                 let (session_elapsed, _) = self.select_music_state.elapsed_times();
                 let session_elapsed = session.session_start_time.map_or(session_elapsed, |start| {
