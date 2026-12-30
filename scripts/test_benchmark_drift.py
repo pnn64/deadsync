@@ -32,7 +32,7 @@ class DisplayTimingTests(unittest.TestCase):
         result = dict(
             expected_runtime=dict(renderer="Vulkan", vsync=False, max_fps=0,
                                   present_mode="mailbox", display_refresh_millihertz=200000),
-            measured_frames=len(frames), music_rate=1.0,
+            measured_frames=len(frames), warmup_frames=1, music_rate=1.0,
             build=dict(version="test", executable_sha256="test"),
             pacing=dict(present_mode="mailbox"),
         )
@@ -42,6 +42,98 @@ class DisplayTimingTests(unittest.TestCase):
     def report(self, outliers=None):
         drift.write_csv(self.directory / "display.csv", self.events)
         return drift.analyze(self.directory, 0, 8, outliers)[0]
+
+    def set_renderer(self, renderer):
+        path = self.directory / "results/result.json"
+        result = json.loads(path.read_bytes())
+        result["expected_runtime"]["renderer"] = renderer
+        path.write_text(json.dumps(result))
+
+    def test_interpolate_song_at_display_without_extrapolation(self):
+        frames = [dict(audio_sample_host_ns=t, music_ns=m)
+                  for t, m in [(10, 0), (20, 10), (30, 18)]]
+        events = [(11, 25, ""), (21, 32, "")]
+        self.assertEqual(list(drift.displayed_song_lags(frames, events, [0, 1])), [14])
+        row = self.report()
+        self.assertEqual(row["interpolated"], 1599)
+        self.assertEqual(row["song_lag_p50_ms"], 9)
+
+    def test_directx_deferred_draw_is_not_an_image(self):
+        self.set_renderer("DirectX")
+        _, frames = drift.read_frames(self.directory)
+        for i, frame in enumerate(frames):
+            frame["flags"] = 32 if i == 500 else 0
+        drift.write_csv(self.directory / "results/frames.csv", frames)
+        del self.events[500]
+        row = self.report()
+        self.assertEqual(row["attempts"], 1600)
+        self.assertEqual(row["deferred"], 1)
+        self.assertEqual(row["shown"], 1599)
+        self.assertEqual(row["song_lag_p50_ms"], 9)
+        self.assertEqual(row["motion_error_max_ms"], 0)
+
+    def test_dxgi_call_must_overlap_game_present(self):
+        self.set_renderer("DirectX")
+        for event in self.events:
+            event.update(Runtime="DXGI", msInPresentAPI=0.1, AllowsTearing="1")
+        self.events[10]["QPCTime"] -= 700
+        row = self.report()
+        self.assertEqual(row["overlap_only"], 1)
+        self.assertEqual(row["tearing_allowed"], 1600)
+        self.assertEqual(row["display_gap_over_1ms"], "")
+        self.events[10]["msInPresentAPI"] = 0.01
+        with self.assertRaisesRegex(ValueError, "outside present call"):
+            self.report()
+
+    def test_driver_thread_cadence_is_independent_of_draw_pairing(self):
+        for event in self.events:
+            event["QPCTime"] += 5000
+            event["Runtime"] = "DXGI"
+        for renderer in ("OpenGL", "Vulkan (Preview)", "Vulkan"):
+            self.set_renderer(renderer)
+            row = self.report()
+            self.assertEqual(row["matched"], 0)
+            self.assertEqual(row["shown"], 1599)
+            self.assertEqual(row["age_p50_ms"], "")
+            self.assertEqual(row["song_lag_p50_ms"], "")
+
+    def test_driver_order_estimate_preserves_drops_and_rejects_discontinuities(self):
+        self.set_renderer("OpenGL")
+        path = self.directory / "results/result.json"
+        result = json.loads(path.read_bytes())
+        result["warmup_frames"] = 2
+        path.write_text(json.dumps(result))
+        for event in self.events:
+            event.update(msBetweenPresents=5.0, SwapChainAddress="0")
+            event["QPCTime"] += 5000  # Driver event after draw return
+        first = self.events[0]
+        self.events.insert(0, dict(first, QPCTime=first["QPCTime"] - 50_000))
+        self.events[100]["Dropped"] = 1
+        row = self.report()
+        self.assertEqual(row["order_shown"], 1599)
+        self.assertEqual(row["order_two_draw_steps"], 1)
+        self.assertEqual(row["order_song_step_p05_ms"], 5)
+        self.assertEqual(row["order_song_step_p95_ms"], 5)
+        self.assertEqual(row["order_age_p50_ms"], 9.5)
+        self.assertEqual(row["order_motion_p95_ms"], 0)
+        self.assertEqual(row["age_p50_ms"], "")
+        self.events[50]["msBetweenPresents"] = 2
+        self.assertEqual(self.report()["order_age_p50_ms"], "")
+        self.events[50]["msBetweenPresents"] = 5
+        self.events[50]["SwapChainAddress"] = "1"
+        self.assertEqual(self.report()["order_age_p50_ms"], "")
+        del self.events[50]
+        with self.assertRaisesRegex(ValueError, "driver events"):
+            self.report()
+
+    def test_software_without_a_display_trace(self):
+        self.set_renderer("Software")
+        row, _ = drift.analyze(self.directory, 0, 8)
+        self.assertEqual(row["sample_to_draw_return_p50_ms"], 0.4)
+        self.assertEqual(row["audio_change_ms"], 0)
+        self.assertEqual(row["shown"], "")
+        self.assertEqual(row["display_gap_over_1ms"], "")
+        self.assertEqual(row["song_lag_p50_ms"], "")
 
     def test_sustained_shift(self):
         for event in self.events[801:]:
@@ -132,6 +224,22 @@ class DisplayTimingTests(unittest.TestCase):
 
 
 class PerformanceCaseTests(unittest.TestCase):
+    def test_software_capture_uses_explicit_warmup_and_threads(self):
+        def capture(_, env, directory):
+            (directory / "results").mkdir()
+            (directory / "results/result.json").write_text("{}")
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(bench, "BASE", Path(temp)):
+            fixture = Path(temp) / "fixture"
+            fixture.write_bytes(b"test")
+            path = Path(temp) / "cpu"
+            settings = bench.launch("test", "cpu", "Software", "mailbox", 0, 100,
+                                    (fixture, fixture), "display", 240000,
+                                    "[Options]\nSoftwareRendererThreads=1\n", capture,
+                                    warmup=64, software_threads=8)
+            self.assertIn("SoftwareRendererThreads=8", settings)
+            self.assertEqual(json.loads((path / "case.json").read_bytes())["warmup_frames"], 64)
+
     def test_optional_wait_and_display_overrides_are_isolated(self):
         def capture(_, env, directory):
             (directory / "results").mkdir()

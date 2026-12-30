@@ -47,7 +47,8 @@ def digest(path):
 
 
 def launch(exe, name, renderer, mode, cap, count, files, monitor, refresh, template=None,
-           capture=None, *, display="Windowed", size=(1600, 900), vulkan_wait=None):
+           capture=None, *, display="Windowed", size=(1600, 900), vulkan_wait=None,
+           warmup=256, software_threads=None):
     simfile, silence = files
     directory = BASE / name
     dest = directory / "results"
@@ -56,6 +57,8 @@ def launch(exe, name, renderer, mode, cap, count, files, monitor, refresh, templ
     data = directory / "data"
     data.mkdir(parents=True, exist_ok=True)
     config = data / "deadsync.ini"
+    if software_threads is not None and (renderer.lower() != "software" or template is None):
+        raise ValueError("Software threads require a canonical Software configuration")
     width, height = size
     windowed = int(display == "Windowed")
     fullscreen = "Exclusive" if windowed else display
@@ -65,6 +68,11 @@ def launch(exe, name, renderer, mode, cap, count, files, monitor, refresh, templ
                            ("Windowed", windowed), ("FullscreenType", fullscreen),
                            ("DisplayWidth", width), ("DisplayHeight", height)):
             settings = re.sub(rf"(?m)^{key}=[^\r\n]*", f"{key}={value}", settings)
+        if software_threads is not None:
+            settings, changed = re.subn(r"(?m)^SoftwareRendererThreads=[^\r\n]*",
+                                        f"SoftwareRendererThreads={software_threads}", settings)
+            if changed != 1:
+                raise ValueError("Expected one SoftwareRendererThreads entry in the template")
         config.write_bytes(settings.encode())
     elif not config.exists():
         config.write_text(
@@ -80,7 +88,7 @@ def launch(exe, name, renderer, mode, cap, count, files, monitor, refresh, templ
         music_sha256=digest(silence), play_style="single", player_side="p1",
         joined=[True, False], chart_difficulties=["Challenge"] * 2,
         chart_hashes=["3baa5d6dd4127e16"] * 2, music_rate=1.0, autoplay=True,
-        warmup_frames=256, measured_frames=count,
+        warmup_frames=warmup, measured_frames=count,
         expected_runtime=dict(
             renderer=renderer, vsync=False, max_fps=cap, present_mode=mode,
             display_mode=display, display_monitor=0, display_name=monitor,

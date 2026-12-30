@@ -10,6 +10,7 @@ import re
 import statistics
 import subprocess
 import time
+from typing import NamedTuple
 
 from benchmark_present import BASE, ROOT, fixture, launch, quantiles
 
@@ -82,7 +83,24 @@ def track_client(game, x, directory):
         raise RuntimeError(f"Client moved during the capture. See {directory / 'client.json'}")
 
 
+def wait_for_game(game, directory, client_x, observe_client):
+    try:
+        tracking = client_x is not None or observe_client
+        if tracking:
+            track_client(game, client_x, directory)
+        if game.wait(timeout=2 if tracking else 120):
+            raise RuntimeError(f"Game failed. See {directory / 'data/deadsync.log'}")
+    except BaseException:
+        if game.poll() is None:
+            game.kill()
+        raise
+
+
 def capture(monitor, command, env, directory, *, client_x=None, observe_client=False):
+    if monitor is None:
+        with subprocess.Popen(command, env=env) as game:
+            wait_for_game(game, directory, client_x, observe_client)
+        return
     frequency = ctypes.c_longlong()
     if not ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(frequency)):
         raise OSError("QueryPerformanceFrequency failed")
@@ -96,15 +114,7 @@ def capture(monitor, command, env, directory, *, client_x=None, observe_client=F
             "--timed", "125", "--terminate_after_timed", "--terminate_on_proc_exit",
         ], stdout=log, stderr=log)
         try:
-            tracking = client_x is not None or observe_client
-            if tracking:
-                track_client(game, client_x, directory)
-            if game.wait(timeout=2 if tracking else 120):
-                raise RuntimeError(f"Game failed. See {directory / 'data/deadsync.log'}")
-        except BaseException:
-            if game.poll() is None:
-                game.kill()
-            raise
+            wait_for_game(game, directory, client_x, observe_client)
         finally:
             # A non-elevated ETW session can miss the process exit event.
             try:
@@ -118,14 +128,19 @@ def capture(monitor, command, env, directory, *, client_x=None, observe_client=F
 
 
 def run(name, exe, renderer, mode, count, template, monitor, refresh, presentmon,
-        *, display="Windowed", size=(1600, 900), vulkan_wait=None, client_x=None, observe_client=False):
+        *, display="Windowed", size=(1600, 900), vulkan_wait=None, client_x=None,
+        observe_client=False, warmup=256, software_threads=None):
     if client_x is not None and observe_client:
         raise ValueError("Passive observation cannot reposition the client")
     if client_x is not None and display != "Windowed":
         raise ValueError("Client positioning requires windowed mode")
+    # The software framebuffer has no PresentMon swap chain.
+    if renderer.lower() == "software":
+        presentmon = None
     launch(exe, name, renderer, mode, 0, count, fixture(), monitor, refresh, template,
            lambda *args: capture(presentmon, *args, client_x=client_x, observe_client=observe_client),
-           display=display, size=size, vulkan_wait=vulkan_wait)
+           display=display, size=size, vulkan_wait=vulkan_wait, warmup=warmup,
+           software_threads=software_threads)
 
 
 def read_frames(directory):
@@ -141,7 +156,7 @@ def read_frames(directory):
         frames = [{k: int(v) for k, v in r.items()} for r in csv.DictReader(stream)]
     if len(frames) != result["measured_frames"]:
         raise ValueError(f"Incomplete gameplay trace in {directory}")
-    # 0.6.1641 has both the backported clock trace and per-draw queue stats.
+    # Later tags have both the backported clock trace and per-draw queue stats.
     # Check row identity before combining them. 0.6.177 only has the former.
     if path.name == "drift.csv" and (results / "frames.csv").exists():
         with (results / "frames.csv").open(newline="") as stream:
@@ -149,17 +164,25 @@ def read_frames(directory):
                 if int(raw["frame"]) != i or any(frame[key] != int(raw[key])
                                                  for key in ("present_us", "gpu_wait_us")):
                     raise ValueError(f"{directory.name}: mismatched timing rows at {i}")
-                for key in ("submitted", "completed", "in_flight", "acquire_us"):
+                for key in ("submitted", "completed", "in_flight", "acquire_us", "flags"):
                     frame[key] = int(raw[key])
     return result, frames
 
 
-def join_events(directory, frames):
+class EventDetails(NamedTuple):
+    runtime: str
+    tearing: bool
+    api_ns: int
+    chain: str
+    interval_ns: int
+
+
+def join_events(directory, frames, details=None):
     # Match the Present event inside each draw, never the closest frame by
     # time. Missing events must not shift all subsequent matches by one.
     frequency = int((directory / "frequency.txt").read_text())
     starts = [r["draw_start_host_ns"] for r in frames]
-    if not frequency or any(b <= a for a, b in zip(starts, starts[1:])):
+    if frequency <= 0 or any(b <= a for a, b in zip(starts, starts[1:])):
         raise ValueError(f"Invalid timestamps in {directory}")
     matches, trace = {}, []
     with (directory / "display.csv").open(newline="") as stream:
@@ -167,6 +190,12 @@ def join_events(directory, frames):
             present = int(event["QPCTime"]) * 1_000_000_000 // frequency
             delay = round(float(event["msUntilDisplayed"]) * 1e6)
             shown = present + delay if event["Dropped"] == "0" and delay > 0 else None
+            if details is not None:
+                details[present] = EventDetails(
+                    event.get("Runtime", ""), event.get("AllowsTearing") == "1",
+                    round(float(event.get("msInPresentAPI", 0)) * 1e6),
+                    event.get("SwapChainAddress", ""),
+                    round(float(event.get("msBetweenPresents", 0)) * 1e6))
             trace.append((present, shown, event["PresentMode"]))
             i = bisect_right(starts, present) - 1
             if i < 0 or present > frames[i]["draw_return_host_ns"]:
@@ -178,19 +207,103 @@ def join_events(directory, frames):
     return matches, trace
 
 
+def displayed_song_lags(frames, events, shown):
+    """Interpolate the running song clock at display without extrapolating past the trace."""
+    sampled = [r for r in frames if r["audio_sample_host_ns"]]
+    hosts = [r["audio_sample_host_ns"] for r in sampled]
+    if any(b <= a for a, b in zip(hosts, hosts[1:])):
+        raise ValueError("Non-monotonic gameplay sample timestamps")
+    for i in shown:
+        display = events[i][1]
+        j = bisect_right(hosts, display)
+        if j == 0 or j == len(hosts):
+            continue
+        before, after = sampled[j - 1], sampled[j]
+        fraction = (display - hosts[j - 1]) / (hosts[j] - hosts[j - 1])
+        advance = fraction * (after["music_ns"] - before["music_ns"])
+        yield before["music_ns"] - frames[i]["music_ns"] + advance
+
+
+def order_estimate(frames, warmup, selected, trace, details):
+    """Conditional estimate for a driver thread. Never substitute this for a verified join."""
+    empty = dict(order_shown="", order_previous_too_early="", order_age_p50_ms="",
+                 order_motion_p95_ms="", order_motion_over_1ms="",
+                 order_two_draw_steps="", order_song_step_p05_ms="", order_song_step_p95_ms="")
+    # The complete v1 captures here have one fewer event than warmup +
+    # measured draws. Reject a count mismatch, a discontinuity, a second
+    # swap chain or any deferred draw, including outside the analysis window.
+    if (warmup < 2 or len(trace) != len(frames) + warmup - 1
+            or any(r.get("flags", 0) & 32 for r in frames)
+            or len({d.chain for d in details.values()}) != 1
+            or any(b[0] <= a[0] or abs(b[0] - a[0] - details[b[0]].interval_ns) > 1
+                   for a, b in zip(trace, trace[1:]))):
+        return empty
+    # Include dropped presents in the sequence. Require causality for every
+    # draw, and that shifting one event earlier would violate causality.
+    ordered = trace[warmup - 1:]
+    if any(e[0] < r["draw_start_host_ns"] for r, e in zip(frames, ordered)):
+        return empty
+    early = sum(trace[i + warmup - 2][0] < r["audio_sample_host_ns"] for i, r in enumerate(frames))
+    if not early:
+        return empty
+    shown = [i for i in selected if ordered[i][1] is not None]
+    if len(shown) < 100:
+        return empty
+    ages = [ordered[i][1] - frames[i]["audio_sample_host_ns"] for i in shown]
+    phases = [ordered[i][1] - frames[i]["music_ns"] for i in shown]
+    motion = [abs(b - a) for a, b in zip(phases, phases[1:])]
+    steps = sorted(frames[b]["music_ns"] - frames[a]["music_ns"] for a, b in zip(shown, shown[1:]))
+    return dict(order_shown=len(shown), order_previous_too_early=early,
+                order_age_p50_ms=quantiles("age", ages)["age_p50_ms"],
+                order_motion_p95_ms=quantiles("motion", motion)["motion_p95_ms"],
+                order_motion_over_1ms=sum(m > 1e6 for m in motion),
+                order_two_draw_steps=sum(b - a == 2 for a, b in zip(shown, shown[1:])),
+                order_song_step_p05_ms=round(steps[(len(steps) * 5 - 1) // 100] / 1e6, 4),
+                order_song_step_p95_ms=round(steps[(len(steps) * 95 - 1) // 100] / 1e6, 4))
+
+
+def motion_sources(frames, events, shown):
+    """Compare successive images across the three intervals that make up phase."""
+    values = []
+    after = defaultdict(list)
+    for i in shown:
+        sample = frames[i]["audio_sample_host_ns"]
+        event, display, _ = events[i]
+        values.append((frames[i]["music_ns"] - sample, event - sample, display - event))
+        if frames[i].get("flags") is not None:
+            j = i
+            while j and frames[j - 1]["flags"] & 32:
+                j -= 1
+            after[i - j].append(display - sample)
+    steps = [tuple(abs(b - a) for a, b in zip(left, right))
+             for left, right in zip(values, values[1:])]
+    row = {}
+    for j, name in enumerate(("audio", "sample_to_event", "event_to_display")):
+        row[name + "_step_p95_ms"] = quantiles("step", (s[j] for s in steps))["step_p95_ms"]
+    for count in (1, 2):
+        ages = after[count]
+        row[f"after_{count}_deferred"] = len(ages) if shown and "flags" in frames[0] else ""
+        row[f"after_{count}_age_p50_ms"] = quantiles("age", ages)["age_p50_ms"]
+    return row
+
+
 def analyze(directory, start, end, outliers=None):
     result, frames = read_frames(directory)
     if frames[0]["music_ns"] >= start * 10**9 or frames[-1]["music_ns"] < end * 10**9:
         raise ValueError(f"{directory.name} does not cover seconds {start} through {end}")
-    events, trace = join_events(directory, frames)
     config = result["expected_runtime"]
+    software = config["renderer"] == "Software"
+    details = {}
+    events, trace = ({}, []) if software else join_events(directory, frames, details)
     selected = [i for i, frame in enumerate(frames)
                 if frame["audio_sample_host_ns"] and start <= frame["music_ns"] // 10**9 < end]
-    paired = [i for i in selected if events.get(i)]
+    # DXGI can defer a draw before calling Present. A deferred attempt still
+    # samples the song clock but cannot contribute an image to the display.
+    accepted = [i for i in selected if not frames[i].get("flags", 0) & 32]
+    paired = [i for i in accepted if events.get(i)]
     shown = [i for i in paired if events[i][1] is not None]
-    if not selected or len(shown) < 100:
-        raise ValueError(f"{directory.name}: {len(paired)} unique matches for {len(selected)} "
-                         f"game frames and {len(shown)} displayed. Check capture coverage.")
+    if not selected:
+        raise ValueError(f"{directory.name}: no mapped audio samples in the selected window")
     first = frames[selected[0]]["draw_start_host_ns"]
     last = frames[selected[-1]]["draw_return_host_ns"]
     window = [event for event in trace if first <= event[0] <= last]
@@ -199,21 +312,39 @@ def analyze(directory, start, end, outliers=None):
     # CPU draw interval must not be mistaken for a skipped monitor refresh.
     modes = Counter(e[2] for e in displayed)
     gaps = [b[1] - a[1] for a, b in zip(displayed, displayed[1:])]
-    if len(window) != len(selected) or len(displayed) < 100:
-        raise ValueError(f"{directory.name}: {len(window)} events for {len(selected)} draws")
-    # The GL driver can present asynchronously, even outside SwapBuffers.
-    # Omit per-image sample ages when frame identity is uncertain.
-    link = config["renderer"].startswith("Vulkan")
-    if link and (len(paired) != len(selected) or len(shown) != len(displayed)):
+    # OpenGL and the modern Vulkan driver path through DXGI can report
+    # presents outside the CPU draw. Retain their independent event cadence.
+    runtimes = {details[e[0]].runtime for e in window}
+    tearing = sum(details[e[0]].tearing for e in displayed)
+    link = (config["renderer"].startswith("Vulkan") and "DXGI" not in runtimes
+            or config["renderer"] == "DirectX")
+    if not software and (len(displayed) < 100 or (link and len(window) != len(accepted))):
+        raise ValueError(f"{directory.name}: {len(window)} events for {len(accepted)} accepted draws")
+    if not software and not link and len(window) != len(accepted):
+        # A driver-thread event may spill across the window boundary. Check
+        # the complete capture against the observed v1 event count.
+        total = len(frames) + result["warmup_frames"] - 1
+        if len(trace) != total:
+            raise ValueError(f"{directory.name}: {len(trace)} driver events, expected {total}")
+    if link and (len(paired) != len(accepted) or len(shown) != len(displayed)):
         raise ValueError(f"{directory.name}: ambiguous frame identity")
+    overlaps = 0
     if link and "present_return_host_ns" in frames[0]:
         for i in shown:
             dt = frames[i]["present_return_host_ns"] - events[i][0]
-            if not 0 <= dt <= (frames[i]["present_us"] + 1) * 1000:
+            duration = (frames[i]["present_us"] + 1) * 1000
+            # DXGI also records the call duration. The conversion from
+            # Instant to host time uses a separate read after draw return.
+            info = details[events[i][0]]
+            if 0 <= dt <= duration:
+                continue
+            if info.runtime == "DXGI" and duration < dt <= duration + info.api_ns:
+                overlaps += 1
+            else:
                 raise ValueError(f"{directory.name}: event outside present call on frame {i}")
     ages = [events[i][1] - frames[i]["audio_sample_host_ns"] for i in shown] if link else []
     steps = [frames[b]["music_ns"] - frames[a]["music_ns"] for a, b in zip(shown, shown[1:])] if link else []
-    if (ages and min(ages) < 0) or min(gaps) <= 0:
+    if (ages and min(ages) < 0) or (gaps and min(gaps) <= 0):
         raise ValueError(f"Check clock domains and event ordering for {directory.name}")
     # Display QPC and song time have different origins. Within a run at 1x
     # their difference should be constant. Look for shifts even when the
@@ -256,7 +387,7 @@ def analyze(directory, start, end, outliers=None):
     medians, deviations = [], []
     for second in range(start, end):
         indexes = by_second[second]
-        visible = [i for i in indexes if events.get(i) and events[i][1] is not None]
+        visible = [i for i in indexes if i in phase]
         if not indexes or (link and not visible):
             raise ValueError(f"Missing display events at {second}s")
         # Compare change in audio progression with host elapsed time at rate 1.
@@ -283,46 +414,74 @@ def analyze(directory, start, end, outliers=None):
     if (position.get("observe_only") and position["initial"] != [x, y]
             or any(point != [x, y] for point in position.get("samples", []))):
         raise ValueError(f"{directory.name}: window moved during the capture")
+    threads = ""
+    ini = directory / "data/deadsync.ini"
+    if software and ini.exists():
+        match = re.search(r"(?m)^SoftwareRendererThreads=(\d+)$", ini.read_text(encoding="utf-8"))
+        if match:
+            threads = int(match[1])
     row = dict(
         case=directory.name, version=result["build"]["version"],
+        build_hash=result["build"].get("hash", ""),
         exe_sha256=result["build"]["executable_sha256"],
         display_mode=config.get("display_mode", ""), width=config.get("display_width", ""),
         height=config.get("display_height", ""), refresh_millihertz=config["display_refresh_millihertz"],
         wait_override=config.get("vulkan_wait_after_present", ""),
         client_x=x, client_y=y, observe_only=position.get("observe_only", ""),
-        renderer=config["renderer"], policy=config["present_mode"],
-        resolved_mode=result["pacing"]["present_mode"], windows_mode=modes.most_common(1)[0][0],
-        other_modes=len(displayed) - modes.most_common(1)[0][1],
-        start_s=start, end_s=end, attempts=len(selected), matched=len(paired), shown=len(displayed),
-        shown_per_s=round(len(displayed) / (end - start), 2),
+        renderer=config["renderer"], policy=config["present_mode"], software_threads=threads,
+        resolved_mode=result["pacing"]["present_mode"], windows_mode=modes.most_common(1)[0][0] if modes else "",
+        other_modes=len(displayed) - max(modes.values()) if modes else "",
+        start_s=start, end_s=end, warmup=result.get("warmup_frames", ""), captured=len(frames),
+        attempts=len(selected), deferred=len(selected) - len(accepted),
+        draws_per_s=round(len(selected) / (end - start), 2),
+        matched=len(paired) if not software else "", shown=len(displayed) if not software else "",
+        event_count=len(window) if not software else "", tearing_allowed=tearing if displayed else "",
+        overlap_only=overlaps if link and "present_return_host_ns" in frames[0] else "",
+        shown_per_s=round(len(displayed) / (end - start), 2) if not software else "",
         age_change_ms=change("age_ms") if link else "", audio_change_ms=change("audio_change_ms"),
         phase_change_ms=change("phase_ms") if link else "",
         phase_100ms_peak_ms=round(max(abs(statistics.median(v) - baseline)
                                       for v in bins.values()) / 1e6, 4) if link else "",
         phase_over_1ms=sum(v > 1_000_000 for v in offsets) if link else "",
         phase_over_2ms=sum(v > 2_000_000 for v in offsets) if link else "",
-        long_gaps=sum(g * config["display_refresh_millihertz"] > 1_500_000_000_000 for g in gaps),
+        long_gaps=sum(g * config["display_refresh_millihertz"] > 1_500_000_000_000 for g in gaps)
+        if gaps and not tearing else "",
     )
     row.update(quantiles("phase_abs", offsets))
+    for key in ("audio_clock", "audio_sample_rate_hz", "audio_device_period_ns",
+                "audio_buffer_frames", "audio_clock_fallbacks", "audio_sanity_failures",
+                "audio_underruns"):
+        row[key] = result["pacing"].get(key, "")
     row.update(quantiles("age", ages))
+    lags = list(displayed_song_lags(frames, events, shown)) if link else []
+    row["interpolated"] = len(lags) if link else ""
+    row.update(quantiles("song_lag", lags))
+    row.update(quantiles("sample_to_draw_return", (frames[i]["draw_return_host_ns"]
+                                                   - frames[i]["audio_sample_host_ns"] for i in accepted)))
     row.update(quantiles("audio_deviation", deviations))
     row.update(quantiles("display_gap", gaps))
-    row.update(quantiles("motion_error", (abs(s - g) for s, g in zip(steps, gaps))))
+    motion = [abs(s - g) for s, g in zip(steps, gaps)]
+    row.update(quantiles("motion_error", motion))
+    row["motion_over_1ms"] = sum(m > 1e6 for m in motion) if link else ""
+    row.update(motion_sources(frames, events, shown if link else []))
+    row.update(order_estimate(frames, result.get("warmup_frames", 0), selected, trace, details))
     # Keep displayed song progression separate from timestamp irregularity.
     # A short/long display event pair can make the latter look much worse.
     period = 1_000_000_000_000 / config["display_refresh_millihertz"]
-    row.update(quantiles("song_step_error", (abs(s - period) for s in steps)))
-    row.update(quantiles("display_gap_error", (abs(g - period) for g in gaps)))
-    row["display_gap_over_1ms"] = sum(abs(g - period) > 1e6 for g in gaps)
-    row["song_step_over_1ms"] = sum(abs(s - period) > 1e6 for s in steps) if link else ""
+    # Multiple tearing presents can update different portions of one scan.
+    # Comparing each portion with a whole refresh would invent irregularity.
+    row.update(quantiles("song_step_error", (abs(s - period) for s in steps if not tearing)))
+    row.update(quantiles("display_gap_error", (abs(g - period) for g in gaps if not tearing)))
+    row["display_gap_over_1ms"] = sum(abs(g - period) > 1e6 for g in gaps) if gaps and not tearing else ""
+    row["song_step_over_1ms"] = sum(abs(s - period) > 1e6 for s in steps) if link and not tearing else ""
     # Look for pairs that recover on the next image and their recurrence
     # in units of displayed frames, without assuming a second refresh rate.
     pairs = [j for j, (a, b) in enumerate(zip(gaps, gaps[1:]))
-             if a < period - 1e6 and b > period + 1e6]
+             if not tearing and a < period - 1e6 and b > period + 1e6]
     spacing = Counter(b - a for a, b in zip(pairs, pairs[1:]))
-    row["short_long_pairs"] = len(pairs)
+    row["short_long_pairs"] = len(pairs) if gaps and not tearing else ""
     row["pair_spacing_frames"], row["pair_spacing_count"] = (
-        spacing.most_common(1)[0] if spacing else ("", 0))
+        spacing.most_common(1)[0] if spacing else ("", 0 if gaps and not tearing else ""))
     row["pair_median_ms"] = (round(statistics.median(gaps[j] + gaps[j + 1] for j in pairs)
                                    / 1e6, 4) if pairs else "")
     row.update(quantiles("sample_to_event", (events[i][0] - frames[i]["audio_sample_host_ns"] for i in shown if link)))
@@ -363,6 +522,8 @@ def main():
     parser.add_argument("--renderer", default="Vulkan")
     parser.add_argument("--mode", choices=["mailbox", "immediate"], default="mailbox")
     parser.add_argument("--frames", type=int, default=38000)
+    parser.add_argument("--warmup", type=int, default=256)
+    parser.add_argument("--software-threads", type=int)
     parser.add_argument("--monitor", default=r"\\.\DISPLAY1")
     parser.add_argument("--refresh", type=int, default=240000)
     parser.add_argument("--display", choices=["Windowed", "Borderless", "Exclusive"], default="Windowed")
@@ -379,8 +540,15 @@ def main():
     if args.end - args.start < 6 or any(not re.fullmatch(r"[a-zA-Z0-9_-]+", n) for n in args.names):
         parser.error("Use case names containing letters, digits, underscores or dashes and at least 6 seconds")
     if not args.report_only:
-        if len(args.names) != 1 or not args.presentmon.is_file():
-            parser.error("Capture needs one case name and the PresentMon console executable")
+        if len(args.names) != 1:
+            parser.error("Capture needs one case name")
+        if args.renderer.lower() != "software":
+            if not args.presentmon.is_file():
+                parser.error("Capture needs the PresentMon console executable")
+            if args.software_threads is not None:
+                parser.error("--software-threads requires Software")
+        if not 64 <= args.warmup <= 100000:
+            parser.error("--warmup must be between 64 and 100000")
         if args.vulkan_wait is not None and args.renderer.lower() != "vulkan":
             parser.error("The wait override requires native Vulkan")
         if args.client_x is not None and args.display != "Windowed":
@@ -388,15 +556,21 @@ def main():
         name = args.names[0]
         size = args.size or ((1600, 900) if args.display == "Windowed" else (1920, 1080))
         template = launch(args.exe.resolve(), name + "-setup", args.renderer, args.mode, 0,
-                          100, fixture(), args.monitor, args.refresh, display=args.display, size=size)
+                          100, fixture(), args.monitor, args.refresh, display=args.display, size=size,
+                          warmup=args.warmup)
         run(name, args.exe.resolve(), args.renderer, args.mode, args.frames, template,
             args.monitor, args.refresh, args.presentmon.resolve(), display=args.display, size=size,
-            vulkan_wait=args.vulkan_wait, client_x=args.client_x, observe_client=args.observe_client)
+            vulkan_wait=args.vulkan_wait, client_x=args.client_x, observe_client=args.observe_client,
+            warmup=args.warmup, software_threads=args.software_threads)
     rows, timeseries, outliers = [], [], []
     for name in args.names:
         row, seconds = analyze(BASE / name, args.start, args.end, outliers)
         rows.append(row)
         timeseries.extend(seconds)
+        if row["renderer"] == "Software":
+            print(f"{name}  {row['draws_per_s']} draws/s  p95 sample to draw return "
+                  f"{row['sample_to_draw_return_p95_ms']} ms  audio change {row['audio_change_ms']} ms")
+            continue
         detail = (f"median age {row['age_p50_ms']} ms  phase change {row['phase_change_ms']} ms  "
                   f"peak 100 ms shift {row['phase_100ms_peak_ms']} ms  "
                   f"p95 motion error {row['motion_error_p95_ms']} ms"
