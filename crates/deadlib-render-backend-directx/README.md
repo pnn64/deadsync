@@ -182,8 +182,14 @@ Windows x64/x86 (non-win7) build exposes this choice. Driver capability
 checks choose the actual D3D feature level, flip/discard mode and
 retirement mechanism. `Vsync=1` uses interval-one present;
 `PresentModePolicy=immediate` with VSync off requests tearing where
-supported. Mailbox uses interval zero without requesting tearing;
-it is not an explicit DXGI mailbox queue contract.
+supported. Mailbox uses interval zero without requesting tearing.
+On a waitable, nonblocking swap chain, the renderer polls DXGI before
+recording. If the queue is busy, it renders into one reusable RGBA8
+texture and gives DXGI up to 1 ms after recording to accept a copy.
+If the queue stays busy, the next frame replaces that image. Gameplay
+and rendering can run faster than refresh even when the compositor
+accepts only one frame per refresh. Screenshot requests stay pending
+until DXGI accepts a frame.
 
 The application's render facade directly consumes borrowed engine-record
 streams where possible, reuses graph scratch, grows vertex/camera stores
@@ -193,8 +199,9 @@ WRITE_NO_OVERWRITE after complete slot retirement, including camera
 ranges when the driver supports it. Retained model vertices occupy
 never-overwritten ranges in a bounded pre-warmed arena, with one
 batched append upload for newly encountered meshes instead of one
-driver allocation per mesh. A 2 ms explicit admission budget allows busy
-frames to defer. The audio and game clocks are unchanged. A submitted
+driver allocation per mesh. Mailbox allows up to 16 ms for GPU upload
+slot retirement, independently of the shorter presentation wait.
+The audio and game clocks are unchanged. A submitted
 frame or retired GPU query does not imply displayed scanout.
 
 To exercise the production facade with the deterministic scene fixture:

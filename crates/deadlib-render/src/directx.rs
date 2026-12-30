@@ -16,12 +16,18 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-// Slot and DXGI admission waiting are bounded; driver submission may still block.
-// Under VSync (or non-tearing DXGI flip-model which paces to DWM vblank), use
-// a generous budget that avoids spurious deferral storms; in tearing mode use a
-// 16 ms bound so heavy integrated-GPU frames do not spuriously defer.
+// Mailbox bounds DXGI admission separately from GPU slot retirement.
 const FENCE_BUDGET: Duration = Duration::from_millis(16);
 const VSYNC_BUDGET: Duration = Duration::from_millis(250);
+
+fn admission_budget(vsync: bool, policy: PresentModePolicy, tearing_supported: bool) -> Duration {
+    match (vsync, policy, tearing_supported) {
+        (true, _, _) => VSYNC_BUDGET,
+        (false, PresentModePolicy::Mailbox, _) => FENCE_BUDGET,
+        (false, PresentModePolicy::Immediate, true) => FENCE_BUDGET,
+        (false, PresentModePolicy::Immediate, false) => VSYNC_BUDGET,
+    }
+}
 
 pub struct Texture {
     id: scene::TextureId,
@@ -410,14 +416,11 @@ impl State {
     }
     #[inline]
     fn budget(&self) -> Duration {
-        if self.vsync
-            || self.policy != PresentModePolicy::Immediate
-            || !self.renderer.capabilities().tearing
-        {
-            VSYNC_BUDGET
-        } else {
-            FENCE_BUDGET
-        }
+        admission_budget(
+            self.vsync,
+            self.policy,
+            self.renderer.capabilities().tearing,
+        )
     }
     pub(super) fn prepare_frame(&mut self) {
         if self.configuration_error.is_some() || self.size.0 == 0 || self.size.1 == 0 {
@@ -546,7 +549,6 @@ impl State {
         };
         let r = match outcome {
             FrameOutcome::Submitted(r) => {
-                stats.vertices = r.vertices.min(u64::from(u32::MAX)) as u32;
                 stats.present_stats.submitted_present_id = serial_id(r.serial);
                 if self.requested {
                     self.requested = false;
@@ -559,6 +561,8 @@ impl State {
                 report
             }
         };
+        // A Mailbox frame can be rendered even if DXGI is still busy.
+        stats.vertices = r.vertices.min(u64::from(u32::MAX)) as u32;
         stats.gpu_wait_us = ns_us(r.wait_ns);
         stats.acquire_us = ns_us(r.queue_wait_ns);
         stats.backend_upload_us = ns_us(r.upload_ns);
@@ -669,5 +673,29 @@ fn serial_id(serial: u64) -> u32 {
         0
     } else {
         ((serial - 1) % u64::from(u32::MAX) + 1) as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_uses_the_gpu_budget_independent_of_tearing_support() {
+        for tearing in [false, true] {
+            let budget = admission_budget(false, PresentModePolicy::Mailbox, tearing);
+            assert_eq!(budget, FENCE_BUDGET);
+            for policy in [PresentModePolicy::Mailbox, PresentModePolicy::Immediate] {
+                assert_eq!(admission_budget(true, policy, tearing), VSYNC_BUDGET);
+            }
+        }
+        assert_eq!(
+            admission_budget(false, PresentModePolicy::Immediate, true),
+            FENCE_BUDGET
+        );
+        assert_eq!(
+            admission_budget(false, PresentModePolicy::Immediate, false),
+            VSYNC_BUDGET
+        );
     }
 }

@@ -5,6 +5,9 @@ use crate::scene::{
     self as sc, Blend, CameraMode, Depth, DrawOp, Filter, GeometryId, Matrix, MeshSampler,
     OffscreenPass, Sampler, SceneConfig, SceneFrame, TextureData, TextureId, TextureRef, Wrap,
 };
+#[cfg(test)]
+#[path = "scene_d3d/mailbox_tests.rs"]
+mod mailbox_tests;
 #[path = "scene_d3d/record.rs"]
 mod record;
 #[path = "scene_d3d/resources.rs"]
@@ -17,6 +20,9 @@ const RGBA16F: u32 = 10;
 const D16: u32 = 55;
 const D24S8: u32 = 45;
 const BIND_DEPTH: u32 = 64;
+// Allow a short GPU completion wait after recording, even when the caller
+// has a much longer deadline for reusing an in-flight upload slot.
+const MAILBOX_WAIT: Duration = Duration::from_millis(1);
 const BIND_CONSTANT: u32 = 4;
 const GEN_MIPS: u32 = 1;
 
@@ -203,6 +209,7 @@ impl SceneSlot {
 pub struct SceneRenderer {
     surface: Surface,
     target: Option<Target>,
+    mailbox_target: Option<Target>,
     main_depth: Option<Com>,
     staging: Option<Com>,
     programs: Programs,
@@ -331,6 +338,7 @@ impl SceneRenderer {
         Ok(Self {
             surface,
             target,
+            mailbox_target: None,
             main_depth,
             staging: None,
             programs,
@@ -728,6 +736,7 @@ impl SceneRenderer {
         &mut self,
         deadline: Instant,
         r: &mut FrameReport,
+        poll_queue: bool,
     ) -> Result<Option<DeferredReason>> {
         if self.poisoned {
             return Err(Error::Poisoned);
@@ -743,7 +752,7 @@ impl SceneRenderer {
         }
         if let Surface::Window(s) = &mut self.surface {
             let start = Instant::now();
-            let status = s.prepare(deadline)?;
+            let status = s.prepare(if poll_queue { start } else { deadline })?;
             r.queue_wait_ns = r.queue_wait_ns.saturating_add(ns(start.elapsed()));
             return Ok(status);
         }
@@ -751,7 +760,7 @@ impl SceneRenderer {
     }
     pub fn prepare_frame(&mut self, deadline: Instant) -> Result<Option<DeferredReason>> {
         let mut report = FrameReport::default();
-        let r = self.prepare(deadline, &mut report);
+        let r = self.prepare(deadline, &mut report, false);
         if r.is_err() {
             self.poisoned = true;
         }
@@ -817,6 +826,7 @@ impl SceneRenderer {
         self.unbind_views();
         self.unbind_target();
         self.target = None;
+        self.mailbox_target = None;
         self.main_depth = None;
         self.staging = None;
         self.captured = None;
@@ -886,6 +896,30 @@ impl SceneRenderer {
         self.captured = Some(data);
         Ok(())
     }
+
+    // Present(0) without tearing can leave the DXGI latency handle unsignaled
+    // until vblank. Render into one reusable texture while the queue is full.
+    // The immediate context orders each copy before the next overwrite.
+    fn publish_mailbox(
+        &mut self,
+        deadline: Instant,
+        report: &mut FrameReport,
+    ) -> Result<Option<DeferredReason>> {
+        let Surface::Window(window) = &mut self.surface else {
+            unreachable!("only a window can defer queue admission");
+        };
+        let start = Instant::now();
+        let status = window.prepare(deadline.min(start + MAILBOX_WAIT))?;
+        report.queue_wait_ns = report.queue_wait_ns.saturating_add(ns(start.elapsed()));
+        if status.is_none() {
+            let src = &self.mailbox_target.as_ref().ok_or(Error::Poisoned)?.texture;
+            let dst = &self.target.as_ref().ok_or(Error::Poisoned)?.texture;
+            self.unbind_target();
+            call!(self.ctx,47,(Raw,Raw)->(),dst.raw(),src.raw());
+        }
+        Ok(status)
+    }
+
     pub fn draw(
         &mut self,
         f: &SceneFrame<'_>,
@@ -897,12 +931,21 @@ impl SceneRenderer {
         let mut r = self.prepared_report.take().unwrap_or_default();
         r.slot = i;
         r.sprites = sprites;
-        let ready = self.prepare(deadline, &mut r);
+        let mailbox = !self.config.surface.vsync
+            && matches!(&self.surface, Surface::Window(w)
+                if !w.allow_tearing && w.capabilities.nonblocking && w.capabilities.waitable);
+        let ready = self.prepare(deadline, &mut r, mailbox);
         if ready.is_err() {
             self.poisoned = true;
         }
-        if let Some(reason) = ready? {
-            return Ok(FrameOutcome::Deferred { reason, report: r });
+        let use_mailbox_target = match ready? {
+            Some(DeferredReason::QueueBusy) if mailbox => true,
+            Some(reason) => return Ok(FrameOutcome::Deferred { reason, report: r }),
+            None => false,
+        };
+        if use_mailbox_target && self.mailbox_target.is_none() {
+            let (w, h) = self.extent();
+            self.mailbox_target = Some(Target::new(&self.device, &Surface::Offscreen, w, h)?);
         }
         self.poisoned = true;
         let upload_start = Instant::now();
@@ -975,8 +1018,13 @@ impl SceneRenderer {
         } else {
             ptr::null_mut()
         };
+        let target = if use_mailbox_target {
+            &self.mailbox_target
+        } else {
+            &self.target
+        };
         recorder.begin(
-            self.target.as_ref().ok_or(Error::Poisoned)?.view.raw(),
+            target.as_ref().ok_or(Error::Poisoned)?.view.raw(),
             dsv,
             [self.config.surface.width, self.config.surface.height],
             Some([f.clear_color[0], f.clear_color[1], f.clear_color[2], 1.0]),
@@ -996,7 +1044,13 @@ impl SceneRenderer {
         if let Some(t) = &slot.sprite.timing {
             t.end(&self.ctx);
         }
-        if capture {
+        let queue_wait_before = r.queue_wait_ns;
+        let pending = if use_mailbox_target {
+            self.publish_mailbox(deadline, &mut r)?
+        } else {
+            None
+        };
+        if capture && pending.is_none() {
             self.capture_texture()?;
         }
         let serial = self
@@ -1014,18 +1068,20 @@ impl SceneRenderer {
         self.next = (i + 1) % self.slots.len();
         r.serial = serial;
         let present_start = Instant::now();
-        r.record_ns = ns(present_start.duration_since(record_start));
-        let deferred = match &mut self.surface {
-            Surface::Offscreen => {
-                call!(self.ctx,111,()->());
-                None
-            }
-            Surface::Window(s) => {
+        r.record_ns = ns(present_start.duration_since(record_start))
+            .saturating_sub(r.queue_wait_ns - queue_wait_before);
+        let deferred = match (&mut self.surface, pending) {
+            (Surface::Window(s), None) => {
                 let result = s.present(self.config.surface.vsync)?;
                 if result.is_some() {
                     call!(self.ctx,111,()->());
                 }
                 result
+            }
+            // Without a Present, flush the recorded commands and slot fence.
+            (_, status) => {
+                call!(self.ctx,111,()->());
+                status
             }
         };
         r.present_ns = ns(present_start.elapsed());
@@ -1044,6 +1100,7 @@ impl Drop for SceneRenderer {
     fn drop(&mut self) {
         call!(self.ctx,110,()->());
         drop(self.target.take());
+        drop(self.mailbox_target.take());
         drop(self.main_depth.take());
         drop(self.staging.take());
         drop(std::mem::replace(&mut self.surface, Surface::Offscreen));
