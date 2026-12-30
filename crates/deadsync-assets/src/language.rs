@@ -17,6 +17,21 @@ pub struct LanguageBundle {
     pub locale: String,
 }
 
+impl LanguageBundle {
+    /// Look up a localized string in the active locale table with English fallback.
+    #[must_use]
+    pub fn lookup(&self, section: &str, key: &str) -> Option<&Arc<str>> {
+        self.active
+            .get(section)
+            .and_then(|entries| entries.get(key))
+            .or_else(|| {
+                self.fallback
+                    .get(section)
+                    .and_then(|entries| entries.get(key))
+            })
+    }
+}
+
 const OS_LOCALE_ENV_KEYS: [&str; 4] = ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"];
 
 fn languages_dir_path() -> PathBuf {
@@ -225,5 +240,17 @@ mod tests {
         assert!(!locale_file_exists(&dir, "missing"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bundle_lookup_prefers_active_and_falls_back_to_english() {
+        let bundle = LanguageBundle {
+            active: map::parse_language_map("[Common]\nLoading=Cargando\n"),
+            fallback: map::parse_language_map("[Common]\nLoading=Loading\nYes=Yes\n"),
+            locale: "es".to_string(),
+        };
+        assert_eq!(bundle.lookup("Common", "Loading").map(Arc::as_ref), Some("Cargando"));
+        assert_eq!(bundle.lookup("Common", "Yes").map(Arc::as_ref), Some("Yes"));
+        assert_eq!(bundle.lookup("Common", "Missing"), None);
     }
 }

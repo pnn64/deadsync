@@ -18,16 +18,18 @@ root: it selects the installed theme in `src/theme_registry.rs` and passes its
 `ThemeMount` to `deadsync-shell`. Neither `deadsync` nor `deadsync-shell` is a
 dependency of engine, game, or theme crates.
 
-The mount supplies theme resources, palettes, locale hooks, overlays, title,
-utility, flow, stage, post-song, Practice, Options, Player Options,
-Select Course, Select Music, Evaluation, attract, and chat presentations. The
-shell passes game state, elapsed time, input intent, and ready media through
-contracts in `deadsync-theme` and opaque mounted handles in `deadsync-shell`.
-Themes own the layout, animation, resource choices, and presentation state.
-All concrete theme crates (`deadsync-theme-simply-love`,
-`deadsync-theme-openitg`, and `deadsync-theme-stepmania-395`) are production
-dependencies of the `deadsync` executable alone. Shell integration tests
-exercise the same registry as the executable.
+The mount supplies theme resources, per-theme palettes (`ThemePalette`),
+locale update hooks, theme-specific overlays, title, utility, flow, stage,
+post-song, Practice, Options, Player Options, Select Course, Select Music,
+Evaluation, attract, and chat presentations. Host diagnostic and system
+overlays (FPS/timing stats, frame-stats histogram, build-version watermark,
+and system message toast) and startup/runtime loading-label lookup live in
+`deadsync-shell` directly so every theme gets them without borrowing them from
+Simply Love. `src/main.rs` has no direct concrete theme imports; all concrete
+theme crates (`deadsync-theme-simply-love`, `deadsync-theme-openitg`, and
+`deadsync-theme-stepmania-395`) are composed solely in `src/theme_registry.rs`
+and are production dependencies of the `deadsync` executable alone. Shell
+integration tests exercise the same registry as the executable.
 
 The transition mount also supplies screen opacity and optional fixed entry/exit
 effects. Effects are prepared with the theme's resource manifest and played once

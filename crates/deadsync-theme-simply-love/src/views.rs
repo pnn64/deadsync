@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use deadsync_theme::views::{
     AudioTimingView, CourseGraphStageView, CourseStageView, DensityGraphView, EvaluationView,
-    FrameStatsSample, ScoreboxSideView, SelectedCourseView, TimingHealthView,
+    ScoreboxSideView, SelectedCourseView, TimingHealthView,
 };
 
 /// Concrete evaluation view used by the Simply Love screens.
@@ -1148,27 +1148,6 @@ pub use deadsync_theme::system_options::{
     UpdaterView as SimplyLoveUpdaterView, WorkshopPhase as SimplyLoveWorkshopPhase,
 };
 
-/// Number of bins in Simply Love's frame-interval histogram.
-pub const HISTOGRAM_BINS: usize = 32;
-
-/// Fill `out` with Simply Love's frame-interval histogram. The final bin
-/// absorbs overflow.
-pub fn frame_histogram(
-    samples: &[FrameStatsSample],
-    out: &mut [u32; HISTOGRAM_BINS],
-    bin_width_us: u32,
-) {
-    *out = [0; HISTOGRAM_BINS];
-    let bin_width_us = bin_width_us.max(1);
-    for sample in samples {
-        if sample.is_empty() {
-            continue;
-        }
-        let idx = (sample.frame_us / bin_width_us).min(HISTOGRAM_BINS as u32 - 1) as usize;
-        out[idx] = out[idx].saturating_add(1);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1195,27 +1174,6 @@ mod tests {
         assert_eq!(policy.zmod_rating_box_text, config.zmod_rating_box_text);
         assert_eq!(policy.show_bpm_decimal, config.show_bpm_decimal);
         assert_eq!(policy.bpm_position, config.gameplay_bpm_position);
-    }
-
-    #[test]
-    fn histogram_ignores_empty_samples_and_absorbs_overflow() {
-        let samples = [
-            FrameStatsSample::empty(),
-            FrameStatsSample {
-                host_nanos: 1,
-                frame_us: 1_500,
-                ..FrameStatsSample::empty()
-            },
-            FrameStatsSample {
-                host_nanos: 2,
-                frame_us: 100_000,
-                ..FrameStatsSample::empty()
-            },
-        ];
-        let mut bins = [0; HISTOGRAM_BINS];
-        frame_histogram(&samples, &mut bins, 1_000);
-        assert_eq!(bins[1], 1);
-        assert_eq!(bins[HISTOGRAM_BINS - 1], 1);
     }
 }
 

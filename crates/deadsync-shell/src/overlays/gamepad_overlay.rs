@@ -1,4 +1,4 @@
-use crate::act;
+use super::act;
 use deadlib_present::actors::{Actor, TextContent};
 use deadlib_present::space::{screen_center_x, screen_width, widescale};
 use std::sync::Arc;
@@ -22,15 +22,6 @@ fn message_salt(message: &str) -> u64 {
         salt = salt.wrapping_mul(0x0100_0000_01b3);
     }
     salt
-}
-
-/// Builds the actors for a temporary system message overlay at the top of the screen.
-/// The actors manage their own lifecycle (fade-in, hold, fade-out) via tweens.
-#[must_use]
-pub fn build(params: Params) -> Vec<Actor> {
-    let mut actors = Vec::with_capacity(2);
-    push(&mut actors, params);
-    actors
 }
 
 /// Appends a system-message overlay using text retained by the interaction state.

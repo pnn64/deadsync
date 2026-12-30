@@ -106,3 +106,88 @@ impl ThemeTransitions for OpenItgTheme {
         (Vec::new(), duration)
     }
 }
+
+const OPENITG_JUDGMENT_RGBA: [[f32; 4]; 6] = [
+    deadlib_present::color::rgba_hex("#21CCE8"),
+    deadlib_present::color::rgba_hex("#FBBE03"),
+    deadlib_present::color::rgba_hex("#56FF48"),
+    deadlib_present::color::rgba_hex("#B45CFF"),
+    deadlib_present::color::rgba_hex("#C9855E"),
+    deadlib_present::color::rgba_hex("#FF3030"),
+];
+
+const OPENITG_JUDGMENT_PALETTE: deadsync_theme::color::JudgmentPalette =
+    deadsync_theme::color::JudgmentPalette::new(
+        [
+            OPENITG_JUDGMENT_RGBA[0],
+            deadlib_present::color::rgba_hex("#FFFFFF"),
+            OPENITG_JUDGMENT_RGBA[1],
+            OPENITG_JUDGMENT_RGBA[2],
+            OPENITG_JUDGMENT_RGBA[3],
+            OPENITG_JUDGMENT_RGBA[4],
+            OPENITG_JUDGMENT_RGBA[5],
+        ],
+        [
+            deadlib_present::color::rgba_hex("#0C4E59"),
+            deadlib_present::color::rgba_hex("#595959"),
+            deadlib_present::color::rgba_hex("#594301"),
+            deadlib_present::color::rgba_hex("#1E5919"),
+            deadlib_present::color::rgba_hex("#3F2059"),
+            deadlib_present::color::rgba_hex("#593B29"),
+            deadlib_present::color::rgba_hex("#591010"),
+        ],
+        [
+            deadlib_present::color::rgba_hex("#08363E"),
+            deadlib_present::color::rgba_hex("#444444"),
+            deadlib_present::color::rgba_hex("#433301"),
+            deadlib_present::color::rgba_hex("#174413"),
+            deadlib_present::color::rgba_hex("#301844"),
+            deadlib_present::color::rgba_hex("#352319"),
+            deadlib_present::color::rgba_hex("#440C0C"),
+        ],
+    );
+
+impl deadsync_theme::color::ThemeJudgmentPalette for OpenItgTheme {
+    const JUDGMENT_PRESET: deadsync_theme::color::JudgmentPalettePreset =
+        deadsync_theme::color::JudgmentPalettePreset {
+            id: "openitg",
+            name: "OpenITG",
+            palette: OPENITG_JUDGMENT_PALETTE,
+            dim_peaks: [0x59, 0x44],
+        };
+}
+
+impl deadsync_theme::color::ThemePalette for OpenItgTheme {
+    const JUDGMENT_RGBA: [[f32; 4]; 6] = OPENITG_JUDGMENT_RGBA;
+
+    fn accent_rgba(_active_color_index: i32) -> [f32; 4] {
+        deadlib_present::color::rgba_hex("#FBBE03")
+    }
+
+    fn underglow_rgba(_active_color_index: i32, lone_pad: bool) -> [[f32; 4]; 2] {
+        let p1 = deadlib_present::color::rgba_hex("#FBBE03");
+        let p2 = if lone_pad {
+            p1
+        } else {
+            deadlib_present::color::rgba_hex("#56FF48")
+        };
+        [p1, p2]
+    }
+
+    fn difficulty_rgba(
+        difficulty_name: &str,
+        _active_color_index: i32,
+        _scheme: deadsync_theme::color::DifficultyColorScheme,
+    ) -> [f32; 4] {
+        const COLORS: [[f32; 4]; 6] = [
+            deadlib_present::color::rgba_hex("#E2ABF5"),
+            deadlib_present::color::rgba_hex("#B2FFB5"),
+            deadlib_present::color::rgba_hex("#F2F2AA"),
+            deadlib_present::color::rgba_hex("#EBA4AB"),
+            deadlib_present::color::rgba_hex("#AADCF2"),
+            deadlib_present::color::rgba_hex("#F7F7F7"),
+        ];
+        let (row, _, _) = select_music::difficulty_style(difficulty_name);
+        COLORS[row.min(COLORS.len() - 1)]
+    }
+}

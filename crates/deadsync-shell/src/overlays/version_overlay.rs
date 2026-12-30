@@ -8,7 +8,7 @@
 //! `Config.show_version_overlay`; the render-loop hook in
 //! `app/mod.rs` checks it each frame.
 
-use crate::act;
+use super::act;
 use deadlib_present::actors::Actor;
 use deadlib_present::space::{screen_height, screen_width};
 use deadsync_config::theme::{LogLevel, VersionOverlaySide};
@@ -57,24 +57,6 @@ const fn log_warning_text(level: LogLevel) -> Option<&'static str> {
         LogLevel::Trace => Some("log: trace"),
         LogLevel::Error | LogLevel::Warn | LogLevel::Info => None,
     }
-}
-
-/// Builds the version watermark actor list. Returns a text actor
-/// anchored to the bottom-left or bottom-right of the window based on
-/// `side`, plus an optional amber log-level warning stacked just above
-/// it when `log_level` is verbose (Debug/Trace). The vector wrapper
-/// matches the convention used by other shared overlay components
-/// (`stats_overlay`, `gamepad_overlay`).
-#[must_use]
-pub fn build(
-    side: VersionOverlaySide,
-    log_level: LogLevel,
-    compiled_version: &'static str,
-    build_hash: Option<&'static str>,
-) -> Vec<Actor> {
-    let mut actors = Vec::with_capacity(2);
-    push(&mut actors, side, log_level, compiled_version, build_hash);
-    actors
 }
 
 /// Appends the version watermark directly into a caller-retained frame buffer.

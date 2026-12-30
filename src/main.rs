@@ -11,7 +11,6 @@ use deadlib_platform::logging::{self, StartupBuildInfo};
 use deadsync_config as config;
 use deadsync_profile::compat as profile;
 use deadsync_shell::{app, mounted_theme};
-use deadsync_theme_simply_love::{i18n, visual_styles};
 use std::backtrace::Backtrace;
 use std::panic::PanicHookInfo;
 
@@ -263,9 +262,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Initialize localization after config (which provides the language preference)
-    // and before profile/audio/screens which may use tr() for display strings.
+    // and before profile/audio/screens which may use localized strings.
     let locale = deadsync_assets::language::resolve_locale(cfg.language_flag);
-    i18n::init(deadsync_assets::language::load(&locale));
+    let language_bundle = deadsync_assets::language::load(&locale);
+    let loading_label = language_bundle
+        .lookup("Common", "Loading")
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::from("Loading"));
+    theme_registry::init_locale(language_bundle);
 
     #[cfg(windows)]
     let _windows_timing = deadlib_platform::windows_rt::boost_main_thread_timing();
@@ -307,8 +311,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Startup has initialized both the ReplayGain workers and audio output.
             if cfg.enable_replaygain && live_case.is_none() {
                 deadsync_audio_replaygain::prewarm_paths(
-                    visual_styles::bundled_music_asset_paths()
-                        .collect::<std::collections::BTreeSet<_>>()
+                    theme_registry::bundled_music_asset_paths(cfg.theme_flag)
                         .into_iter()
                         .map(deadsync_assets::resolve_asset_path),
                     deadsync_audio_replaygain::Priority::Background,
@@ -333,7 +336,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let audio = audio.with_music_gain_lookup(deadsync_audio_replaygain::get_or_queue_gain_linear);
 
-    app::run(dirs, audio, music_clock, live_case, |config| {
+    app::run(dirs, audio, music_clock, live_case, loading_label, |config| {
         theme_registry::mount(config.theme_flag)
     })
 }

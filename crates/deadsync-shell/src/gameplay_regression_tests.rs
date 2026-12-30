@@ -8008,7 +8008,7 @@ return Def.ActorFrame{
                     true,
                     false,
                     || {
-                        use deadsync_theme_simply_love::screens::components::shared::stats_overlay;
+                        use crate::overlays::stats_overlay;
 
                         let metrics = space::Metrics::centered(640.0, 480.0);
                         space::set_current_metrics(metrics);

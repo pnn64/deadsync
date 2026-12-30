@@ -48,6 +48,7 @@ mod mappings;
 mod navigation;
 mod offset_prompt;
 mod options_runtime;
+mod overlays;
 mod pad_config;
 mod player_options;
 mod post_song;

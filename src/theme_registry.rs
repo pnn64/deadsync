@@ -17,7 +17,7 @@ use super::mounted_theme::{
     standard_gameplay_settings,
 };
 use deadsync_config::theme::ThemeFlag;
-use deadsync_theme::color::ThemeJudgmentPalette;
+use deadsync_theme::color::ThemePalette;
 use deadsync_theme::evaluation::ThemeEvaluation;
 use deadsync_theme::player_options::ThemePlayerOptions;
 use deadsync_theme::select_music::{ThemeSelectCourse, ThemeSelectMusic};
@@ -28,10 +28,7 @@ use deadsync_theme_openitg::{
     OpenItgSystemOptions, OpenItgTheme,
 };
 use deadsync_theme_simply_love::SimplyLoveTheme;
-use deadsync_theme_simply_love::screens::components::shared::{
-    frame_stats_overlay, gamepad_overlay, hard_tech_arena, stats_overlay, version_overlay,
-    visual_style_bg,
-};
+use deadsync_theme_simply_love::screens::components::shared::{hard_tech_arena, visual_style_bg};
 use deadsync_theme_simply_love::screens::{transition_audio::TransitionAudioContext, transitions};
 use deadsync_theme_simply_love::views::{
     EvaluationContextView, EvaluationRuntimeView, MappingsRuntimeView, PostSongRuntimeView,
@@ -97,28 +94,35 @@ const FALLBACK_TRANSITIONS: ScreenTransitionMount = ScreenTransitionMount {
     exit_sound: SimplyLoveTheme::exit_sound,
 };
 
-const BASE_PALETTE: ThemePaletteMount = ThemePaletteMount {
-    judgment_preset: SimplyLoveTheme::JUDGMENT_PRESET,
-    judgment_rgba: deadsync_theme_simply_love::color::JUDGMENT_RGBA,
-    accent_rgba: deadsync_theme_simply_love::color::simply_love_rgba,
-    underglow_rgba: deadsync_theme_simply_love::color::underglow_rgba,
-    difficulty_rgba: deadsync_theme_simply_love::color::difficulty_rgba_with_scheme,
-};
+const fn palette<T: ThemePalette>() -> ThemePaletteMount {
+    ThemePaletteMount {
+        judgment_preset: T::JUDGMENT_PRESET,
+        judgment_rgba: T::JUDGMENT_RGBA,
+        accent_rgba: T::accent_rgba,
+        underglow_rgba: T::underglow_rgba,
+        difficulty_rgba: T::difficulty_rgba,
+    }
+}
 
 const BASE_LOCALE: ThemeLocaleMount = ThemeLocaleMount {
     set_locale: deadsync_theme_simply_love::i18n::set_locale,
-    loading_label: || deadsync_theme_simply_love::i18n::tr("Common", "Loading"),
 };
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn init_locale(bundle: deadsync_assets::language::LanguageBundle) {
+    deadsync_theme_simply_love::i18n::init(bundle);
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn bundled_music_asset_paths(_theme: ThemeFlag) -> Vec<&'static str> {
+    deadsync_theme_simply_love::visual_styles::bundled_music_asset_paths()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
 
 const BASE_OVERLAYS: ThemeOverlaysMount = ThemeOverlaysMount {
     hard_tech_arena: hard_tech_arena::push,
-    stats: stats_overlay::push,
-    stutter: stats_overlay::push_stutter,
-    version: version_overlay::push,
-    system_message: |actors, message| {
-        gamepad_overlay::push(actors, gamepad_overlay::Params { message });
-    },
-    frame_stats: frame_stats_overlay::push,
     tick_background: visual_style_bg::tick_global,
     set_background_video_key: visual_style_bg::set_srpg_background_key,
     background_video: |config, enabled| {
@@ -418,7 +422,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
                 exit_sound: StepManiaTheme::exit_sound,
             },
             resources: resources::<StepManiaTheme>(),
-            palette: BASE_PALETTE,
+            palette: palette::<StepManiaTheme>(),
             locale: BASE_LOCALE,
             overlays: BASE_OVERLAYS,
             profile_picker,
@@ -458,7 +462,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             startup: startup_screen,
             transitions: FALLBACK_TRANSITIONS,
             resources: base_resources(),
-            palette: BASE_PALETTE,
+            palette: palette::<SimplyLoveTheme>(),
             locale: BASE_LOCALE,
             overlays: BASE_OVERLAYS,
             profile_picker,
@@ -494,7 +498,7 @@ pub(crate) fn mount(theme: ThemeFlag) -> ThemeMount {
             startup: startup_screen,
             transitions: FALLBACK_TRANSITIONS,
             resources: resources::<OpenItgTheme>(),
-            palette: BASE_PALETTE,
+            palette: palette::<OpenItgTheme>(),
             locale: BASE_LOCALE,
             overlays: BASE_OVERLAYS,
             profile_picker,

@@ -42,7 +42,6 @@ pub use crate::mounted_service_screens::{
 pub use crate::title_menu::InstalledMenu;
 use deadlib_present::actors::Actor;
 use deadlib_present::actors::TextContent;
-use deadlib_render_core::BackendType;
 use deadsync_assets::gameplay_presentation::{
     GameplayPresentationInit, GameplayRenderView, GameplayScreen, PracticeGameplayHud,
     PracticeTimingLabels,
@@ -61,8 +60,7 @@ use std::fmt;
 use deadsync_assets::language::LanguageBundle;
 use deadsync_assets::progress::LibraryLoadView;
 use deadsync_config::app_config::Config;
-use deadsync_config::frame_pacing::VisibleStutterSample;
-use deadsync_config::theme::{LogLevel, MachineFont, VersionOverlaySide};
+use deadsync_config::theme::MachineFont;
 use deadsync_core::input::MAX_PLAYERS;
 use deadsync_online::gameplay_lobby::GameplayLobbySession;
 use deadsync_profile_gameplay::stage_scores::GameplayScoreSnapshots;
@@ -72,8 +70,7 @@ use deadsync_song_lua::playback::{FrameScratch, GameplayActorSegments};
 use deadsync_theme::attract::AttractPresentation;
 use deadsync_theme::color::{DifficultyColorScheme, JudgmentPalettePreset};
 use deadsync_theme::views::{
-    FrameStatsSample, FrameStatsSummary, GameplayHud, GameplayLivePresentation, HardTechArenaView,
-    HeartRateView, OverlayAnchor, OverlayStyle, SmxSensorPadView,
+    GameplayHud, GameplayLivePresentation, HardTechArenaView, HeartRateView, SmxSensorPadView,
 };
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -124,25 +121,11 @@ pub struct ThemePaletteMount {
 #[derive(Clone, Copy)]
 pub struct ThemeLocaleMount {
     pub set_locale: fn(LanguageBundle),
-    pub loading_label: fn() -> Arc<str>,
 }
 
 #[derive(Clone, Copy)]
 pub struct ThemeOverlaysMount {
     pub hard_tech_arena: HardTechArenaOverlayFn,
-    pub stats: fn(&mut Vec<Actor>, BackendType, f32, u32, Option<crate::diagnostics::TimingHealth>),
-    pub stutter: fn(&mut Vec<Actor>, &[VisibleStutterSample]),
-    pub version: fn(&mut Vec<Actor>, VersionOverlaySide, LogLevel, &'static str, Option<&'static str>),
-    pub system_message: fn(&mut Vec<Actor>, Arc<str>),
-    pub frame_stats: fn(
-        &mut Vec<Actor>,
-        &[FrameStatsSample],
-        FrameStatsSummary,
-        OverlayAnchor,
-        bool,
-        OverlayStyle,
-        [f32; 2],
-    ),
     pub tick_background: fn(f32),
     pub set_background_video_key: fn(Option<Arc<str>>),
     pub background_video: fn(&Config, bool) -> Option<&'static str>,

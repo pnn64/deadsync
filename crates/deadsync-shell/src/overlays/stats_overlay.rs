@@ -1,5 +1,5 @@
-use crate::act;
-use crate::views::TimingHealth;
+use super::act;
+use crate::diagnostics::TimingHealth;
 use deadlib_present::actors::Actor;
 use deadlib_present::cache::{TextCache, cached_text, text_cache_with_capacity};
 use deadlib_present::space::{screen_height, screen_width};
