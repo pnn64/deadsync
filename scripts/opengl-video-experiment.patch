@@ -1,0 +1,129 @@
+diff --git a/crates/deadlib-render-backend-gl/src/scene.rs b/crates/deadlib-render-backend-gl/src/scene.rs
+index a9d18e2883..7532e4612f 100644
+--- a/crates/deadlib-render-backend-gl/src/scene.rs
++++ b/crates/deadlib-render-backend-gl/src/scene.rs
+@@ -562,0 +563,5 @@ pub struct SceneRenderer {
++    // Benchmark only. Share one persistent upload buffer between video textures.
++    video_staging: Store,
++    video_limit: usize,
++    video_serial: u64,
++    video_stats: [u32; 3],
+@@ -948,0 +954,4 @@ impl SceneRenderer {
++            video_staging: Store::EMPTY,
++            video_limit: 0,
++            video_serial: 0,
++            video_stats: [0; 3],
+@@ -1158,0 +1168 @@ impl SceneRenderer {
++    /// The diagnostic policies below apply to this benchmark's full YUV updates only.
+@@ -1164,0 +1175,27 @@ impl SceneRenderer {
++        if let TextureData::Yuv420 { y, u, v, .. } = update.data {
++            self.video_stats[0] += 1;
++            // The fence after the *next* draw covers this transfer. Never wait for
++            // this buffer or reuse memory the GPU could still be reading.
++            if self.video_limit >= y.len() + u.len() + v.len()
++                && self.video_serial <= self.completed
++            {
++                self.video_serial = self.serial + 1;
++                self.video_stats[1] += 1;
++                const PIXEL_UNPACK_BUFFER: u32 = 0x88ec;
++                unsafe { (self.gl.bind_buffer)(PIXEL_UNPACK_BUFFER, self.video_staging.buffer) };
++                // SAFETY: A successful persistent mapping covers all validated planes.
++                // The prior transfer has retired and the buffer is bound for unpacking.
++                let uploaded = unsafe {
++                    self.textures.update_video(
++                        &self.gl,
++                        update,
++                        self.completed,
++                        Some(self.video_staging.mapped),
++                    )
++                };
++                unsafe { (self.gl.bind_buffer)(PIXEL_UNPACK_BUFFER, 0) };
++                return uploaded;
++            }
++        } else {
++            self.video_stats[2] += 1;
++        }
+@@ -1176,0 +1214,14 @@ impl SceneRenderer {
++        if let TextureData::Yuv420 { y, u, v, .. } = data
++            && self.video_limit == 0
++            && self.mode == UploadMode::Persistent
++            && std::env::var("DEADSYNC_GL_VIDEO")
++                .unwrap_or_default()
++                .contains("pbo")
++        {
++            let bytes = y.len() + u.len() + v.len();
++            self.video_staging
++                .create(&self.gl, bytes as isize, self.mode)?;
++            // Store creation bound a temporary VAO. Force the next draw to rebind.
++            self.state.vao = 0;
++            self.video_limit = bytes;
++        }
+@@ -1982,0 +2034,7 @@ impl Drop for SceneRenderer {
++            self.video_staging.destroy(g);
++            if let Some(path) = std::env::var_os("DEADSYNC_GL_SCHEDULE") {
++                let _ = std::fs::write(
++                    std::path::PathBuf::from(path).with_extension("video"),
++                    format!("{:?}", self.video_stats),
++                );
++            }
+diff --git a/crates/deadlib-render-backend-gl/src/scene/textures.rs b/crates/deadlib-render-backend-gl/src/scene/textures.rs
+index 0a924f64d6..859658d071 100644
+--- a/crates/deadlib-render-backend-gl/src/scene/textures.rs
++++ b/crates/deadlib-render-backend-gl/src/scene/textures.rs
+@@ -125,0 +126 @@ pub(super) struct TextureArena {
++    video_ring: bool,
+@@ -145,0 +147,3 @@ impl TextureArena {
++            video_ring: std::env::var("DEADSYNC_GL_VIDEO")
++                .unwrap_or_default()
++                .contains("ring"),
+@@ -184 +188,2 @@ impl TextureArena {
+-            || asset.count != 1
++            || (asset.count != 1
++                && !(self.video_ring && shape.kind == Kind::Yuv && shape == asset.shape))
+@@ -221 +226,3 @@ impl TextureArena {
+-        let count = if dynamic && self.versions == TextureVersions::Ring {
++        let count = if self.video_ring && dynamic && shape.kind == Kind::Yuv {
++            2
++        } else if dynamic && self.versions == TextureVersions::Ring {
+@@ -299,0 +307,14 @@ impl TextureArena {
++        // SAFETY: With no unpack buffer the driver consumes the borrowed bytes.
++        unsafe { self.update_video(g, u, completed, None) }
++    }
++    /// # Safety
++    /// If supplied, pbo is an idle coherent mapping of the bound pixel unpack
++    /// buffer with room for all planes. Otherwise no unpack buffer may be bound.
++    pub(super) unsafe fn update_video(
++        &mut self,
++        g: &Gl,
++        u: TextureUpdate<'_>,
++        completed: u64,
++        pbo: Option<*mut u8>,
++    ) -> Result<()> {
++        let ring = self.video_ring;
+@@ -301,3 +322,9 @@ impl TextureArena {
+-        let version = asset
+-            .choose(completed)
+-            .ok_or(Error::Invalid("all texture versions still in flight"))?;
++        // This experiment only replaces full video images. GL still serializes
++        // commands if the previous draw uses the chosen texture.
++        let version = if ring && asset.shape.kind == Kind::Yuv && asset.count == 2 {
++            1 - asset.current
++        } else {
++            asset
++                .choose(completed)
++                .ok_or(Error::Invalid("all texture versions still in flight"))?
++        };
+@@ -304,0 +332 @@ impl TextureArena {
++        let mut offset = 0usize;
+@@ -311,0 +340,8 @@ impl TextureArena {
++            let pixels = if let Some(base) = pbo {
++                std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(offset), bytes.len());
++                let ptr = offset as *const std::ffi::c_void;
++                offset += bytes.len();
++                ptr
++            } else {
++                bytes.as_ptr().cast()
++            };
+@@ -321 +357 @@ impl TextureArena {
+-                bytes.as_ptr().cast(),
++                pixels,

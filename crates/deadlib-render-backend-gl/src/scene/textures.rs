@@ -295,13 +295,23 @@ impl TextureArena {
         }
         Ok(())
     }
-    /// Called only after prevalidation and a successful frame-slot retire.
-    pub(super) fn update(&mut self, g: &Gl, u: TextureUpdate<'_>, completed: u64) -> Result<()> {
+    /// The optional unpack buffer holds the validated planes in Y, U, V order.
+    pub(super) fn update(
+        &mut self,
+        g: &Gl,
+        u: TextureUpdate<'_>,
+        completed: u64,
+        unpack: Option<u32>,
+    ) -> Result<()> {
         let asset = self.get_mut(u.texture)?;
         let version = asset
             .choose(completed)
             .ok_or(Error::Invalid("all texture versions still in flight"))?;
         let names = asset.images[version].names;
+        if let Some(buffer) = unpack {
+            unsafe { (g.bind_buffer)(gl::PIXEL_UNPACK_BUFFER, buffer) };
+        }
+        let mut offset = 0;
         for_planes(g, u.data, |i, w, h, format, _, bytes| unsafe {
             (g.bind_texture)(gl::TEXTURE_2D, names[i]);
             // Native additive sampling inherits the most recently applied
@@ -309,6 +319,14 @@ impl TextureArena {
             if i == 0 && version != asset.current {
                 super::apply_sampler(g, &mut asset.images[version].sampler, asset.logical_sampler);
             }
+            let pixels = if unpack.is_some() {
+                // GL interprets this parameter as a byte offset while a PBO is bound.
+                let address = std::ptr::without_provenance(offset);
+                offset += bytes.len();
+                address
+            } else {
+                bytes.as_ptr().cast()
+            };
             (g.tex_sub_image_2d)(
                 gl::TEXTURE_2D,
                 0,
@@ -318,9 +336,12 @@ impl TextureArena {
                 h as i32,
                 format,
                 gl::UNSIGNED_BYTE,
-                bytes.as_ptr().cast(),
+                pixels,
             );
         });
+        if unpack.is_some() {
+            unsafe { (g.bind_buffer)(gl::PIXEL_UNPACK_BUFFER, 0) };
+        }
         asset.current = version;
         asset.update_coefficients(u.data);
         Ok(())

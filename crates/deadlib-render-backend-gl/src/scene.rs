@@ -3,6 +3,7 @@
 mod compat;
 mod targets;
 mod textures;
+mod video;
 #[cfg(windows)]
 use crate::WglOptions;
 use crate::{
@@ -577,6 +578,7 @@ pub struct SceneRenderer {
     indices: u32,
     slots: [Slot; 3],
     textures: TextureArena,
+    video: Option<video::VideoBuffer>,
     targets: Vec<targets::Target>,
     target_limit: u32,
     depth_enabled: bool,
@@ -955,6 +957,7 @@ impl SceneRenderer {
             indices: 0,
             slots: [Slot::EMPTY; 3],
             textures,
+            video: None,
             targets: Vec::with_capacity(cfg.max_targets),
             target_limit,
             depth_enabled: false,
@@ -1148,7 +1151,7 @@ impl SceneRenderer {
     }
     /// Consume a borrowed client-pixel upload immediately on the same GL
     /// stream. Single images rely on normal GL read/write command ordering;
-    /// no borrowed bytes escape, no CPU staging copy or full-context wait.
+    /// no borrowed bytes escape. A busy video buffer falls back to a direct upload.
     /// Frame-coupled version rings should use `SceneFrame::updates` instead.
     pub fn update_texture_now(&mut self, update: TextureUpdate<'_>) -> Result<()> {
         if self.poisoned {
@@ -1156,7 +1159,13 @@ impl SceneRenderer {
         }
         self.textures.validate_immediate_update(update)?;
         self.state.invalidate_textures();
-        self.textures.update(&self.gl, update, self.completed)
+        let unpack = self
+            .video
+            .as_mut()
+            .filter(|_| !self.cfg.vsync)
+            .and_then(|video| video.stage(update.data, self.serial, self.completed));
+        self.textures
+            .update(&self.gl, update, self.completed, unpack)
     }
     pub fn create_texture(
         &mut self,
@@ -1168,7 +1177,21 @@ impl SceneRenderer {
             return Err(Error::Poisoned);
         }
         self.state.invalidate_textures();
-        self.textures.create(&self.gl, data, sampler, dynamic)
+        let id = self.textures.create(&self.gl, data, sampler, dynamic)?;
+        // On NVIDIA's threaded WGL path a client-memory upload can block the
+        // game after it samples the song clock. Share a single optional buffer
+        // across videos. Older GL implementations retain direct uploads.
+        if dynamic
+            && matches!(data, TextureData::Yuv420 { .. })
+            && self.video.is_none()
+            && !self.cfg.vsync
+            && self.mode == UploadMode::Persistent
+            && self.device.starts_with("NVIDIA ")
+            && !matches!(self.surface, Surface::Borrowed(_))
+        {
+            self.video = video::VideoBuffer::try_create(&self.gl, data);
+        }
+        Ok(id)
     }
     pub fn delete_texture(&mut self, id: TextureId) -> Result<()> {
         self.textures.remove(&self.gl, id)
@@ -1498,7 +1521,7 @@ impl SceneRenderer {
         if !frame.updates.is_empty() {
             self.state.invalidate_textures();
             for u in frame.updates {
-                if let Err(e) = self.textures.update(g, *u, self.completed) {
+                if let Err(e) = self.textures.update(g, *u, self.completed, None) {
                     self.poisoned = true;
                     return Err(e);
                 }
@@ -1997,6 +2020,9 @@ impl Drop for SceneRenderer {
             }
         }
         targets::destroy(g, &mut self.targets);
+        if let Some(video) = self.video.take() {
+            video.destroy(g);
+        }
         self.textures.destroy(g);
     }
 }

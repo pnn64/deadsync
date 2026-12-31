@@ -274,6 +274,7 @@ pub(crate) const COMPILE_STATUS: u32 = 0x8B81;
 pub(crate) const LINK_STATUS: u32 = 0x8B82;
 pub(crate) const INFO_LOG_LENGTH: u32 = 0x8B84;
 pub(crate) const ARRAY_BUFFER: u32 = 0x8892;
+pub(crate) const PIXEL_UNPACK_BUFFER: u32 = 0x88ec;
 pub(crate) const ELEMENT_ARRAY_BUFFER: u32 = 0x8893;
 pub(crate) const STREAM_DRAW: u32 = 0x88E0;
 pub(crate) const STATIC_DRAW: u32 = 0x88E4;

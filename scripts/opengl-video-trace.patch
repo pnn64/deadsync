@@ -1,0 +1,29 @@
+diff --git a/crates/deadlib-render-backend-gl/src/scene.rs b/crates/deadlib-render-backend-gl/src/scene.rs
+--- a/crates/deadlib-render-backend-gl/src/scene.rs
++++ b/crates/deadlib-render-backend-gl/src/scene.rs
+@@ -3,0 +4 @@
++mod schedule;
+@@ -561,0 +563,2 @@
++    schedule: Option<schedule::Probe>,
++    video_stats: [u32; 3],
+@@ -940,0 +944,2 @@
++            schedule: schedule::Probe::open(),
++            video_stats: [0; 3],
+@@ -1166,0 +1172,6 @@
++        if matches!(update.data, TextureData::Yuv420 { .. }) {
++            self.video_stats[0] += 1;
++            self.video_stats[1] += u32::from(unpack.is_some());
++        } else {
++            self.video_stats[2] += 1;
++        }
+@@ -1642,0 +1654 @@
++        let before = self.schedule.as_ref().map(schedule::Probe::read);
+@@ -1645,0 +1658,3 @@
++        }
++        if let (Some(probe), Some(before)) = (&mut self.schedule, before) {
++            probe.record(before, &self.surface, serial, slot_index, gpu);
+@@ -2026,0 +2042,4 @@
++        if let Some(path) = std::env::var_os("DEADSYNC_GL_SCHEDULE") {
++            let counts = std::path::PathBuf::from(path).with_extension("video");
++            let _ = std::fs::write(counts, format!("{:?}", self.video_stats));
++        }
