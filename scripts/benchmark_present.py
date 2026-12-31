@@ -48,7 +48,7 @@ def digest(path):
 
 def launch(exe, name, renderer, mode, cap, count, files, monitor, refresh, template=None,
            capture=None, *, display="Windowed", size=(1600, 900), vulkan_wait=None,
-           warmup=256, software_threads=None):
+           warmup=256, software_threads=None, chart_hash="3baa5d6dd4127e16"):
     simfile, silence = files
     directory = BASE / name
     dest = directory / "results"
@@ -87,7 +87,7 @@ def launch(exe, name, renderer, mode, cap, count, files, monitor, refresh, templ
         config_sha256=digest(config), simfile=str(simfile), simfile_sha256=digest(simfile),
         music_sha256=digest(silence), play_style="single", player_side="p1",
         joined=[True, False], chart_difficulties=["Challenge"] * 2,
-        chart_hashes=["3baa5d6dd4127e16"] * 2, music_rate=1.0, autoplay=True,
+        chart_hashes=[chart_hash] * 2, music_rate=1.0, autoplay=True,
         warmup_frames=warmup, measured_frames=count,
         expected_runtime=dict(
             renderer=renderer, vsync=False, max_fps=cap, present_mode=mode,

@@ -1,0 +1,253 @@
+diff --git a/crates/deadlib-render-backend-vulkan/Cargo.toml b/crates/deadlib-render-backend-vulkan/Cargo.toml
+index 308e676ef2..a2ddec17eb 100644
+--- a/crates/deadlib-render-backend-vulkan/Cargo.toml
++++ b/crates/deadlib-render-backend-vulkan/Cargo.toml
+@@ -10 +10 @@ deadlib-render-core = { path = "../deadlib-render-core" }
+-deadlib-vulkan-wsi = { path = "wsi" }
++deadlib-vulkan-wsi = { path = "wsi", features = ["standalone"] }
+diff --git a/crates/deadlib-render-backend-vulkan/src/api.rs b/crates/deadlib-render-backend-vulkan/src/api.rs
+index 8b7640dd76..782fd6b31c 100644
+--- a/crates/deadlib-render-backend-vulkan/src/api.rs
++++ b/crates/deadlib-render-backend-vulkan/src/api.rs
+@@ -299,0 +300,4 @@ impl Device {
++    pub(crate) fn benchmark_handle(&self) -> *mut c_void {
++        self.handle.as_raw() as *mut c_void
++    }
++
+diff --git a/crates/deadlib-render-backend-vulkan/src/paced/clear.rs b/crates/deadlib-render-backend-vulkan/src/paced/clear.rs
+index f4bee9243e..e74110a070 100644
+--- a/crates/deadlib-render-backend-vulkan/src/paced/clear.rs
++++ b/crates/deadlib-render-backend-vulkan/src/paced/clear.rs
+@@ -952 +952 @@ impl NativeClear {
+-        match sc.present()? {
++        match sc.present(present_id)? {
+diff --git a/crates/deadlib-render-backend-vulkan/src/paced/context.rs b/crates/deadlib-render-backend-vulkan/src/paced/context.rs
+index b6ecf3e5f3..089690f282 100644
+--- a/crates/deadlib-render-backend-vulkan/src/paced/context.rs
++++ b/crates/deadlib-render-backend-vulkan/src/paced/context.rs
+@@ -169 +169,2 @@ impl Context {
+-        let probe_modern = instance_has(interop::SURFACE_CAPABILITIES_EXTENSION)
++        let probe_modern = std::env::var_os("DEADSYNC_VK_LEGACY").is_none()
++            && instance_has(interop::SURFACE_CAPABILITIES_EXTENSION)
+@@ -432,0 +434,18 @@ impl Context {
++    pub(super) fn benchmark_probe(
++        &self,
++        swap: vk::SwapchainKHR,
++        path: std::path::PathBuf,
++    ) -> Result<deadlib_vulkan_wsi::Probe> {
++        Ok(unsafe {
++            deadlib_vulkan_wsi::Probe::new(
++                self.modern_present.ok_or("modern device required")?,
++                self.physical.as_raw() as *mut c_void,
++                self.surface().as_raw(),
++                self._entry
++                    .proc_addr(&self.instance, c"vkGetDeviceProcAddr"),
++                self.device().benchmark_handle(),
++                swap.as_raw(),
++                path,
++            )?
++        })
++    }
+diff --git a/crates/deadlib-render-backend-vulkan/src/paced/swapchain.rs b/crates/deadlib-render-backend-vulkan/src/paced/swapchain.rs
+index ded566e4c5..95ad5554d9 100644
+--- a/crates/deadlib-render-backend-vulkan/src/paced/swapchain.rs
++++ b/crates/deadlib-render-backend-vulkan/src/paced/swapchain.rs
+@@ -394,0 +395 @@ pub(super) struct Swapchain {
++    probe: Option<deadlib_vulkan_wsi::Probe>,
+@@ -441,0 +443,16 @@ impl Swapchain {
++        // Isolate image count and swapchain flags from the device and slot policy.
++        if let Ok(images) = std::env::var("DEADSYNC_VK_IMAGES") {
++            let n = images.parse::<u32>()?;
++            if n < config.minimum_images
++                || (config.maximum_images != 0 && n > config.maximum_images)
++            {
++                return Err("unsupported image count".into());
++            }
++            config.requested_images = n;
++        }
++        let flags = if std::env::var_os("DEADSYNC_VK_NO_FLAGS").is_some() {
++            vk::SwapchainCreateFlagsKHR::empty()
++        } else {
++            flags
++        };
++        deadlib_log::info!("benchmark swapchain flags={}", flags.as_raw());
+@@ -459,0 +477 @@ impl Swapchain {
++            probe: None,
+@@ -469,0 +488,6 @@ impl Swapchain {
++        if let Some(path) = std::env::var_os("DEADSYNC_VK_TIMING_CSV") {
++            if flags.is_empty() {
++                return Err("timing probe requires modern swapchain flags".into());
++            }
++            sc.probe = Some(sc.ctx.benchmark_probe(raw, path.into())?);
++        }
+@@ -513 +537 @@ impl Swapchain {
+-        println!(
++        deadlib_log::info!(
+@@ -634 +658 @@ impl Swapchain {
+-    pub(super) fn present(&mut self) -> Result<PresentOutcome> {
++    pub(super) fn present(&mut self, id: u32) -> Result<PresentOutcome> {
+@@ -649 +673,18 @@ impl Swapchain {
+-        match unsafe { self.ctx.device().queue_present(self.ctx.queue, &info) } {
++        let result = if let Some(probe) = &mut self.probe {
++            let device = self.ctx.device();
++            unsafe {
++                probe.present(
++                    device.benchmark_handle(),
++                    self.raw.as_raw(),
++                    u64::from(id),
++                    |head| {
++                        let mut info = info;
++                        info.p_next = head;
++                        device.queue_present(self.ctx.queue, &info)
++                    },
++                )?
++            }
++        } else {
++            unsafe { self.ctx.device().queue_present(self.ctx.queue, &info) }
++        };
++        match result {
+@@ -672,0 +714,5 @@ impl Drop for Swapchain {
++            if let Some(probe) = &mut self.probe {
++                if let Err(e) = probe.finish(device.benchmark_handle(), self.raw.as_raw()) {
++                    eprintln!("benchmark feedback failed: {e}");
++                }
++            }
+diff --git a/crates/deadlib-render-backend-vulkan/wsi/src/interop.rs b/crates/deadlib-render-backend-vulkan/wsi/src/interop.rs
+index ed25d9c374..42e648a63c 100644
+--- a/crates/deadlib-render-backend-vulkan/wsi/src/interop.rs
++++ b/crates/deadlib-render-backend-vulkan/wsi/src/interop.rs
+@@ -33 +33 @@ pub struct ModernPresentation {
+-    surface_query: PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR,
++    pub(crate) surface_query: PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR,
+diff --git a/crates/deadlib-render-backend-vulkan/wsi/src/lib.rs b/crates/deadlib-render-backend-vulkan/wsi/src/lib.rs
+index f41dca4825..e333fc7667 100644
+--- a/crates/deadlib-render-backend-vulkan/wsi/src/lib.rs
++++ b/crates/deadlib-render-backend-vulkan/wsi/src/lib.rs
+@@ -26 +26 @@ pub use dispatch::Library as VulkanLoader;
+-pub use presentation::{FeedbackBackend, FeedbackStatus, PresentationFeedback, TimeDomain};
++pub use presentation::{FeedbackBackend, FeedbackStatus, PresentationFeedback, Probe, TimeDomain};
+diff --git a/crates/deadlib-render-backend-vulkan/wsi/src/presentation.rs b/crates/deadlib-render-backend-vulkan/wsi/src/presentation.rs
+index 7fb58b324a..f433043f2c 100644
+--- a/crates/deadlib-render-backend-vulkan/wsi/src/presentation.rs
++++ b/crates/deadlib-render-backend-vulkan/wsi/src/presentation.rs
+@@ -726,0 +727,120 @@ impl SwapTiming {
++// Historical benchmark only. No target time, wait or schedule request.
++pub struct Probe {
++    f: ExtTimingFns,
++    state: SwapTiming,
++    rows: Vec<PresentationFeedback>,
++    path: std::path::PathBuf,
++}
++
++use std::ffi::c_void;
++impl Probe {
++    /// # Safety
++    /// All handles and the function pointer belong to this enabled, live device.
++    pub unsafe fn new(
++        modern: crate::interop::ModernPresentation,
++        physical: *mut c_void,
++        surface: u64,
++        proc_addr: *const c_void,
++        device: *mut c_void,
++        swap: u64,
++        path: std::path::PathBuf,
++    ) -> Result<Self> {
++        let caps = crate::interop::surface_caps(modern.surface_query, physical, surface)?
++            .ok_or(Error::Unavailable("timing support"))?;
++        let stages = VK_PRESENT_STAGE_QUEUE_OPERATIONS_END_BIT_EXT
++            | VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
++        if caps.presentStageQueries & stages != stages {
++            return Err(Error::Unavailable("first pixel out and queue end"));
++        }
++        let get = unsafe { dispatch::function(proc_addr, "vkGetDeviceProcAddr")? };
++        let f = unsafe { ExtTimingFns::load(get, device, false, 0)? };
++        check(
++            unsafe { (f.size)(device, swap, QUEUE_CAPACITY) },
++            "size feedback queue",
++        )?;
++        let mut state = SwapTiming::default();
++        state.status.supported_stages = stages;
++        state.refresh_domains(f, device, swap)?;
++        state.refresh_properties(f, device, swap)?;
++        Ok(Self {
++            f,
++            state,
++            rows: Vec::with_capacity(64000),
++            path,
++        })
++    }
++
++    fn poll(&mut self, device: VkDevice, swap: u64) -> Result<usize> {
++        let mut rows = [PresentationFeedback::default(); QUERY_BATCH];
++        let n = self.state.poll_ext(self.f, device, swap, &mut rows)?;
++        self.rows.extend_from_slice(&rows[..n]);
++        Ok(n)
++    }
++
++    /// # Safety
++    /// Use the original device and swapchain, strictly increasing nonzero IDs
++    /// and consume the pNext chain synchronously in the queue present call.
++    pub unsafe fn present<R>(
++        &mut self,
++        device: *mut c_void,
++        swap: u64,
++        id: u64,
++        send: impl FnOnce(*const c_void) -> R,
++    ) -> Result<R> {
++        if id % 16 == 0 {
++            self.poll(device, swap)?;
++        }
++        let domain = self
++            .state
++            .domain
++            .ok_or(Error::Unavailable("timing domain"))?;
++        if self.state.status.unreported >= u64::from(QUEUE_CAPACITY) {
++            return Err(Error::Unavailable("timing queue saturated"));
++        }
++        let timing = VkPresentTimingInfoEXT {
++            timeDomainId: domain.id,
++            presentStageQueries: self.state.status.supported_stages,
++            ..VkPresentTimingInfoEXT::new()
++        };
++        let timings = VkPresentTimingsInfoEXT {
++            swapchainCount: 1,
++            pTimingInfos: &timing,
++            ..VkPresentTimingsInfoEXT::new()
++        };
++        let ids = VkPresentId2KHR {
++            pNext: std::ptr::from_ref(&timings).cast(),
++            swapchainCount: 1,
++            pPresentIds: &id,
++            ..VkPresentId2KHR::new()
++        };
++        self.state.status.unreported += 1;
++        Ok(send(std::ptr::from_ref(&ids).cast()))
++    }
++
++    /// # Safety
++    /// The original device and swapchain must still be live and idle.
++    pub unsafe fn finish(
++        &mut self,
++        device: *mut c_void,
++        swap: u64,
++    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
++        use std::io::Write;
++        while self.poll(device, swap)? > 0 {}
++        // The window can replace its initial swapchain before its first draw.
++        if self.rows.is_empty() {
++            return Ok(());
++        }
++        let mut out = std::io::BufWriter::new(std::fs::File::create_new(&self.path)?);
++        writeln!(out, "id,domain,domain_id,queue_end_ns,first_pixel_out_ns")?;
++        for r in &self.rows {
++            writeln!(
++                out,
++                "{},{:?},{},{},{}",
++                r.id, r.domain, r.domain_id, r.queue_end_ns, r.first_pixel_out_ns
++            )?;
++        }
++        out.flush()?;
++        Ok(())
++    }
++}
++

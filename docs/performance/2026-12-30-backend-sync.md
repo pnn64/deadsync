@@ -18,6 +18,10 @@ phase change was 0.136 ms. No capture reported an audio underrun, clock
 fallback or sanity failure. These are short Windows tests. All reported
 times below are in milliseconds unless stated otherwise.
 
+The [dense gameplay comparison](2026-12-31-dense-gameplay.md) repeats
+Vulkan and OpenGL across three display modes with video, animated Lua
+effects and a faster stream of notes. It also examines rare stalls.
+
 ## A clock change predates the renderer switch
 
 The [December 1 WASAPI experiment](2026-12-01-wasapi-device-clock.md) compared
@@ -187,9 +191,10 @@ odd draws it was 3.90–4.43 ms. The less regular sequence started on
 even draws in some captures and odd draws in others. In all four runs
 the order estimate selected the less regular sequence.
 
-This is a candidate explanation for uneven motion with a stable FPS
-counter. The driver can report events outside the draw call. A frame ID
-captured at scanout would give stronger evidence.
+The [Vulkan Mailbox follow-up](2026-12-31-vulkan-mailbox.md) checked
+this estimate against per-image driver feedback on 1698. It reproduced
+uneven song steps at a steady output cadence and tested the image count
+and swapchain flags independently.
 
 **Immediate.** Windows reported 1,723 updates/s with tearing allowed on
 1698 and 240/s through composed copy on the current build. The difference

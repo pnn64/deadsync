@@ -2,6 +2,7 @@
 import argparse
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 import csv
 import ctypes
 import json
@@ -15,7 +16,7 @@ from typing import NamedTuple
 from benchmark_present import BASE, ROOT, fixture, launch, quantiles
 
 
-def track_client(game, x, directory):
+def track_client(game, x, directory, *, visibility=False):
     """Observe the benchmark window. Only reposition when given a target x."""
     from ctypes import wintypes as w
 
@@ -69,13 +70,28 @@ def track_client(game, x, directory):
     after = origin()
     expected = initial if x is None else (x, before[1])
     samples = [after]
+    focus = []
+    if visibility:
+        user.GetForegroundWindow.restype = user.WindowFromPoint.restype = w.HWND
+        user.WindowFromPoint.argtypes = [w.POINT]
+        width, height = expected_size
+        dx, dy = min(100, width // 4), min(80, height // 4)
     deadline = time.monotonic() + 110
     while game.poll() is None and time.monotonic() < deadline:
         try:
-            game.wait(timeout=1)
+            game.wait(timeout=0.5 if visibility else 1)
         except subprocess.TimeoutExpired:
             if user.IsWindowVisible(window):
                 samples.append(origin())
+                if visibility:
+                    left, top = samples[-1]
+                    visible = sum(user.WindowFromPoint(w.POINT(left + i, top + j)) == window.value
+                                  for i in (dx, width // 2, width - dx)
+                                  for j in (dy, height // 2, height - dy))
+                    focus.append((time.perf_counter_ns(), int(user.GetForegroundWindow() == window.value), visible))
+    if visibility:
+        with (directory / "focus.csv").open("w", newline="") as stream:
+            csv.writer(stream).writerows(focus)
     (directory / "client.json").write_text(json.dumps(
         dict(initial=initial, before=before, after=after, size=expected_size, samples=samples,
              observe_only=x is None)))
@@ -83,11 +99,11 @@ def track_client(game, x, directory):
         raise RuntimeError(f"Client moved during the capture. See {directory / 'client.json'}")
 
 
-def wait_for_game(game, directory, client_x, observe_client):
+def wait_for_game(game, directory, client_x, observe_client, *, visibility=False):
     try:
         tracking = client_x is not None or observe_client
         if tracking:
-            track_client(game, client_x, directory)
+            track_client(game, client_x, directory, visibility=visibility)
         if game.wait(timeout=2 if tracking else 120):
             raise RuntimeError(f"Game failed. See {directory / 'data/deadsync.log'}")
     except BaseException:
@@ -96,25 +112,68 @@ def wait_for_game(game, directory, client_x, observe_client):
         raise
 
 
-def capture(monitor, command, env, directory, *, client_x=None, observe_client=False):
-    if monitor is None:
+@contextmanager
+def game_process(command, env, cpu_mask=None):
+    """Constrain only the game on Windows. The recorders keep their normal CPU access."""
+    if cpu_mask is None:
         with subprocess.Popen(command, env=env) as game:
-            wait_for_game(game, directory, client_x, observe_client)
+            yield game
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    bits = ctypes.c_size_t
+
+    def affinity(handle):
+        process, system = bits(), bits()
+        if not kernel.GetProcessAffinityMask(ctypes.c_void_p(handle), ctypes.byref(process), ctypes.byref(system)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return process.value
+
+    def assign(mask):
+        if not kernel.SetProcessAffinityMask(ctypes.c_void_p(-1), bits(mask)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    original = affinity(-1)
+    if cpu_mask <= 0 or cpu_mask & original != cpu_mask:
+        raise ValueError(f"CPU mask must be a nonempty subset of {original:#x}")
+    # Windows inherits the launching process's affinity. Restore it immediately
+    # after CreateProcess, including when the executable fails to start.
+    assign(cpu_mask)
+    try:
+        game = subprocess.Popen(command, env=env)
+    finally:
+        assign(original)
+    with game:
+        try:
+            if affinity(game._handle) != cpu_mask:
+                raise RuntimeError("Game did not inherit requested CPU mask")
+            yield game
+        except BaseException:
+            if game.poll() is None:
+                game.kill()
+            raise
+
+
+def capture(monitor, command, env, directory, *, client_x=None, observe_client=False,
+            track_gpu=False, wait=wait_for_game, cpu_mask=None):
+    if monitor is None:
+        with game_process(command, env, cpu_mask) as game:
+            wait(game, directory, client_x, observe_client)
         return
     frequency = ctypes.c_longlong()
     if not ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(frequency)):
         raise OSError("QueryPerformanceFrequency failed")
     (directory / "frequency.txt").write_text(str(frequency.value))
-    with subprocess.Popen(command, env=env) as game, (directory / "presentmon.log").open("w") as log:
+    with game_process(command, env, cpu_mask) as game, (directory / "presentmon.log").open("w") as log:
         session = ["--session_name", f"DeadSync-{game.pid}-{time.perf_counter_ns()}"]
         recorder = subprocess.Popen([
             monitor, *session, "--process_id", str(game.pid), "--v1_metrics", "--qpc_time",
-            "--no_console_stats", "--no_track_gpu", "--set_circular_buffer_size", "16384",
+            "--no_console_stats", *([] if track_gpu else ["--no_track_gpu"]),
+            "--set_circular_buffer_size", "16384",
             "--output_file", directory / "display.csv",
             "--timed", "125", "--terminate_after_timed", "--terminate_on_proc_exit",
         ], stdout=log, stderr=log)
         try:
-            wait_for_game(game, directory, client_x, observe_client)
+            wait(game, directory, client_x, observe_client)
         finally:
             # A non-elevated ETW session can miss the process exit event.
             try:
@@ -166,6 +225,9 @@ def read_frames(directory):
                     raise ValueError(f"{directory.name}: mismatched timing rows at {i}")
                 for key in ("submitted", "completed", "in_flight", "acquire_us", "flags"):
                     frame[key] = int(raw[key])
+                for key in ("vertices", "asset_upload_us"):
+                    if key in raw:
+                        frame[key] = int(raw[key])
     return result, frames
 
 
@@ -227,7 +289,7 @@ def displayed_song_lags(frames, events, shown):
 def order_estimate(frames, warmup, selected, trace, details):
     """Conditional estimate for a driver thread. Never substitute this for a verified join."""
     empty = dict(order_shown="", order_previous_too_early="", order_age_p50_ms="",
-                 order_motion_p95_ms="", order_motion_over_1ms="",
+                 order_motion_p95_ms="", order_motion_p999_ms="", order_motion_over_1ms="",
                  order_two_draw_steps="", order_song_step_p05_ms="", order_song_step_p95_ms="")
     # The complete v1 captures here have one fewer event than warmup +
     # measured draws. Reject a count mismatch, a discontinuity, a second
@@ -253,9 +315,11 @@ def order_estimate(frames, warmup, selected, trace, details):
     phases = [ordered[i][1] - frames[i]["music_ns"] for i in shown]
     motion = [abs(b - a) for a, b in zip(phases, phases[1:])]
     steps = sorted(frames[b]["music_ns"] - frames[a]["music_ns"] for a, b in zip(shown, shown[1:]))
+    errors = quantiles("motion", motion)
     return dict(order_shown=len(shown), order_previous_too_early=early,
                 order_age_p50_ms=quantiles("age", ages)["age_p50_ms"],
-                order_motion_p95_ms=quantiles("motion", motion)["motion_p95_ms"],
+                order_motion_p95_ms=errors["motion_p95_ms"],
+                order_motion_p999_ms=errors["motion_p999_ms"],
                 order_motion_over_1ms=sum(m > 1e6 for m in motion),
                 order_two_draw_steps=sum(b - a == 2 for a, b in zip(shown, shown[1:])),
                 order_song_step_p05_ms=round(steps[(len(steps) * 5 - 1) // 100] / 1e6, 4),
@@ -287,14 +351,21 @@ def motion_sources(frames, events, shown):
     return row
 
 
-def analyze(directory, start, end, outliers=None):
+def load_capture(directory):
+    """Load and join once when comparing multiple song intervals from one run."""
     result, frames = read_frames(directory)
+    details = {}
+    software = result["expected_runtime"]["renderer"] == "Software"
+    events, trace = ({}, []) if software else join_events(directory, frames, details)
+    return result, frames, events, trace, details
+
+
+def analyze(directory, start, end, outliers=None, *, capture=None, startup_draws=0):
+    result, frames, events, trace, details = capture or load_capture(directory)
     if frames[0]["music_ns"] >= start * 10**9 or frames[-1]["music_ns"] < end * 10**9:
         raise ValueError(f"{directory.name} does not cover seconds {start} through {end}")
     config = result["expected_runtime"]
     software = config["renderer"] == "Software"
-    details = {}
-    events, trace = ({}, []) if software else join_events(directory, frames, details)
     selected = [i for i, frame in enumerate(frames)
                 if frame["audio_sample_host_ns"] and start <= frame["music_ns"] // 10**9 < end]
     # DXGI can defer a draw before calling Present. A deferred attempt still
@@ -323,7 +394,7 @@ def analyze(directory, start, end, outliers=None):
     if not software and not link and len(window) != len(accepted):
         # A driver-thread event may spill across the window boundary. Check
         # the complete capture against the observed v1 event count.
-        total = len(frames) + result["warmup_frames"] - 1
+        total = len(frames) + result["warmup_frames"] + startup_draws - 1
         if len(trace) != total:
             raise ValueError(f"{directory.name}: {len(trace)} driver events, expected {total}")
     if link and (len(paired) != len(accepted) or len(shown) != len(displayed)):
@@ -464,7 +535,8 @@ def analyze(directory, start, end, outliers=None):
     row.update(quantiles("motion_error", motion))
     row["motion_over_1ms"] = sum(m > 1e6 for m in motion) if link else ""
     row.update(motion_sources(frames, events, shown if link else []))
-    row.update(order_estimate(frames, result.get("warmup_frames", 0), selected, trace, details))
+    row.update(order_estimate(frames, result.get("warmup_frames", 0) + startup_draws,
+                              selected, trace, details))
     # Keep displayed song progression separate from timestamp irregularity.
     # A short/long display event pair can make the latter look much worse.
     period = 1_000_000_000_000 / config["display_refresh_millihertz"]

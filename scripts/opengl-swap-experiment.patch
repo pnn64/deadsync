@@ -1,0 +1,83 @@
+diff --git a/crates/deadlib-render-backend-gl/src/gl.rs b/crates/deadlib-render-backend-gl/src/gl.rs
+index b9084ff2a8..a2a3ed2f5d 100644
+--- a/crates/deadlib-render-backend-gl/src/gl.rs
++++ b/crates/deadlib-render-backend-gl/src/gl.rs
+@@ -146,0 +147 @@ table! { Gl {
++    flush: "glFlush"();
+diff --git a/crates/deadlib-render-backend-gl/src/scene.rs b/crates/deadlib-render-backend-gl/src/scene.rs
+index b315170551..1a6c8828d9 100644
+--- a/crates/deadlib-render-backend-gl/src/scene.rs
++++ b/crates/deadlib-render-backend-gl/src/scene.rs
+@@ -560,0 +561,4 @@ pub struct SceneRenderer {
++    bench_after: bool,
++    bench_flush: bool,
++    bench_flush_after: bool,
++    bench_finish: bool,
+@@ -937,0 +942 @@ impl SceneRenderer {
++        let bench = std::env::var("DEADSYNC_GL_TEST").unwrap_or_default();
+@@ -938,0 +944,4 @@ impl SceneRenderer {
++            bench_after: bench.split(',').any(|p| p == "after"),
++            bench_flush: bench.split(',').any(|p| p == "flush"),
++            bench_flush_after: bench.split(',').any(|p| p == "postflush"),
++            bench_finish: bench.split(',').any(|p| p == "finish"),
+@@ -1597,4 +1606,6 @@ impl SceneRenderer {
+-            slot.fence = unsafe { (api.fence)(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
+-            if slot.fence.is_null() {
+-                self.poisoned = true;
+-                return Err(Error::Unavailable("scene GPU fence"));
++            if !self.bench_after {
++                slot.fence = unsafe { (api.fence)(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
++                if slot.fence.is_null() {
++                    self.poisoned = true;
++                    return Err(Error::Unavailable("scene GPU fence"));
++                }
+@@ -1619 +1630,4 @@ impl SceneRenderer {
+-        let swap_start = if capture { Instant::now() } else { present_start };
++        if self.bench_flush {
++            unsafe { (g.flush)() };
++        }
++        let swap_start = Instant::now();
+@@ -1625,0 +1640,13 @@ impl SceneRenderer {
++        if self.bench_after && let Some(api) = &g.modern {
++            slot.fence = unsafe { (api.fence)(gl::SYNC_GPU_COMMANDS_COMPLETE, 0) };
++            if slot.fence.is_null() {
++                self.poisoned = true;
++                return Err(Error::Unavailable("post-swap GPU fence"));
++            }
++        }
++        if self.bench_flush_after {
++            unsafe { (g.flush)() };
++        }
++        if self.bench_finish {
++            unsafe { (g.finish)() };
++        }
+diff --git a/crates/deadlib-render/src/opengl.rs b/crates/deadlib-render/src/opengl.rs
+index 009d5c0bd7..e97280f40a 100644
+--- a/crates/deadlib-render/src/opengl.rs
++++ b/crates/deadlib-render/src/opengl.rs
+@@ -372 +372,2 @@ impl State {
+-        let config = scene::SceneConfig {
++        let bench = std::env::var("DEADSYNC_GL_TEST").unwrap_or_default();
++        let mut config = scene::SceneConfig {
+@@ -377,0 +379,9 @@ impl State {
++        for flag in bench.split(',') {
++            match flag {
++                "one" => config.slots = 1,
++                "three" => config.slots = 3,
++                "control" | "" | "early" | "flush" | "postflush" | "after" | "finish" => {}
++                _ => return Err(format!("unknown benchmark policy {flag}").into()),
++            }
++        }
++        deadlib_log::info!("GL experiment policy={bench} slots={}", config.slots);
+diff --git a/crates/deadsync-shell/src/app/mod.rs b/crates/deadsync-shell/src/app/mod.rs
+index e433dd67ec..d678820a6b 100644
+--- a/crates/deadsync-shell/src/app/mod.rs
++++ b/crates/deadsync-shell/src/app/mod.rs
+@@ -1327 +1327,6 @@ impl ApplicationHandler<UserEvent> for App {
+-                if self.state.shell.vsync_enabled
++                static EARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let early = *EARLY.get_or_init(|| {
++                    std::env::var("DEADSYNC_GL_TEST")
++                        .is_ok_and(|flags| flags.split(',').any(|p| p == "early"))
++                });
++                if (self.state.shell.vsync_enabled || early)

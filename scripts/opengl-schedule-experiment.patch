@@ -1,0 +1,176 @@
+diff --git a/crates/deadlib-render-backend-gl/src/scene.rs b/crates/deadlib-render-backend-gl/src/scene.rs
+index b31517055..a9d18e288 100644
+--- a/crates/deadlib-render-backend-gl/src/scene.rs
++++ b/crates/deadlib-render-backend-gl/src/scene.rs
+@@ -3,0 +4,2 @@ mod compat;
++#[cfg(windows)]
++mod schedule;
+@@ -560,0 +563,2 @@ pub struct SceneRenderer {
++    #[cfg(windows)]
++    schedule: Option<schedule::Probe>,
+@@ -938,0 +943,2 @@ impl SceneRenderer {
++            #[cfg(windows)]
++            schedule: schedule::Probe::open(),
+@@ -1619,0 +1626,2 @@ impl SceneRenderer {
++        #[cfg(windows)]
++        let before = self.schedule.as_ref().map(schedule::Probe::read);
+@@ -1623,0 +1632,4 @@ impl SceneRenderer {
++        #[cfg(windows)]
++        if let (Some(probe), Some(before)) = (&mut self.schedule, before) {
++            probe.record(before, &self.surface, serial, slot_index, gpu);
++        }
+diff --git a/crates/deadlib-render/src/opengl.rs b/crates/deadlib-render/src/opengl.rs
+index 009d5c0bd..5d8978aa5 100644
+--- a/crates/deadlib-render/src/opengl.rs
++++ b/crates/deadlib-render/src/opengl.rs
+@@ -372,0 +373 @@ impl State {
++            gpu_timing: std::env::var_os("DEADSYNC_GL_ELAPSED").is_some(),
+diff --git a/crates/deadlib-render-backend-gl/src/scene/schedule.rs b/crates/deadlib-render-backend-gl/src/scene/schedule.rs
+new file mode 100644
+index 000000000..0281e0569
+--- /dev/null
++++ b/crates/deadlib-render-backend-gl/src/scene/schedule.rs
+@@ -0,0 +1,143 @@
++//! Benchmark-only, Windows thread dispatch data bracketing each WGL swap.
++use super::Surface;
++use std::ffi::c_void;
++use std::io::{BufWriter, Write};
++
++type Handle = *mut c_void;
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetCurrentThread() -> Handle;
++    fn EnableThreadProfiling(thread: Handle, flags: u32, counters: u64, out: *mut Handle) -> u32;
++    fn ReadThreadProfilingData(profile: Handle, flags: u32, out: *mut PerformanceData) -> u32;
++    fn DisableThreadProfiling(profile: Handle) -> u32;
++    fn QueryPerformanceCounter(ticks: *mut i64) -> i32;
++    fn QueryPerformanceFrequency(ticks: *mut i64) -> i32;
++}
++
++// Windows SDK winnt.h PERFORMANCE_DATA, version 1. No hardware counters.
++#[repr(C)]
++struct PerformanceData {
++    size: u16,
++    version: u8,
++    counters: u8,
++    switches: u32,
++    reasons: u64,
++    cycles: u64,
++    retries: u32,
++    reserved: u32,
++    unused: [[u64; 2]; 16],
++}
++
++pub(super) struct Snapshot {
++    qpc: i64,
++    cycles: u64,
++    switches: u32,
++    reasons: u64,
++}
++
++struct Row {
++    serial: u64,
++    slot: usize,
++    before: Snapshot,
++    after: Snapshot,
++    gpu: Option<u64>,
++}
++
++pub(super) struct Probe {
++    handle: Handle,
++    path: std::path::PathBuf,
++    interval: Option<i32>,
++    rows: Vec<Row>,
++}
++
++impl Probe {
++    pub fn open() -> Option<Self> {
++        let path = std::env::var_os("DEADSYNC_GL_SCHEDULE")?.into();
++        let mut handle = std::ptr::null_mut();
++        // THREAD_PROFILING_FLAG_DISPATCH for the current thread only.
++        assert_eq!(
++            unsafe { EnableThreadProfiling(GetCurrentThread(), 1, 0, &mut handle) },
++            0
++        );
++        Some(Self {
++            handle,
++            path,
++            interval: None,
++            rows: Vec::with_capacity(65536),
++        })
++    }
++
++    pub fn read(&self) -> Snapshot {
++        let mut data: PerformanceData = unsafe { std::mem::zeroed() };
++        data.size = size_of::<PerformanceData>() as u16;
++        data.version = 1;
++        assert_eq!(
++            unsafe { ReadThreadProfilingData(self.handle, 1, &mut data) },
++            0
++        );
++        let mut qpc = 0;
++        assert_ne!(unsafe { QueryPerformanceCounter(&mut qpc) }, 0);
++        Snapshot {
++            qpc,
++            cycles: data.cycles,
++            switches: data.switches,
++            reasons: data.reasons,
++        }
++    }
++
++    pub fn record(
++        &mut self,
++        before: Snapshot,
++        surface: &Surface,
++        serial: u64,
++        slot: usize,
++        gpu: Option<u64>,
++    ) {
++        let after = self.read();
++        if self.rows.is_empty() {
++            if let Surface::Win32(s) = surface {
++                self.interval = s.swap_interval();
++            }
++        }
++        self.rows.push(Row {
++            serial,
++            slot,
++            before,
++            after,
++            gpu,
++        });
++    }
++}
++
++impl Drop for Probe {
++    fn drop(&mut self) {
++        assert_eq!(unsafe { DisableThreadProfiling(self.handle) }, 0);
++        let mut hz = 0;
++        assert_ne!(unsafe { QueryPerformanceFrequency(&mut hz) }, 0);
++        let mut out = BufWriter::new(std::fs::File::create_new(&self.path).unwrap());
++        writeln!(
++            out,
++            "serial,slot,interval,hz,start,end,switches,reasons,cycles,retired_gpu_ns"
++        )
++        .unwrap();
++        for r in &self.rows {
++            let (a, b) = (&r.before, &r.after);
++            writeln!(
++                out,
++                "{},{},{},{},{},{},{},{},{},{}",
++                r.serial,
++                r.slot,
++                self.interval.unwrap_or(i32::MIN),
++                hz,
++                a.qpc,
++                b.qpc,
++                b.switches.wrapping_sub(a.switches),
++                b.reasons,
++                b.cycles.wrapping_sub(a.cycles),
++                r.gpu.unwrap_or(0)
++            )
++            .unwrap();
++        }
++        out.flush().unwrap();
++    }
++}

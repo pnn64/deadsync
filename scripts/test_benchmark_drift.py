@@ -1,11 +1,54 @@
+import ctypes
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import benchmark_drift as drift
 import benchmark_present as bench
+
+
+class CpuMaskTests(unittest.TestCase):
+    def setUp(self):
+        self.mask = 0xf
+        kernel = Mock()
+
+        def query(handle, process, system):
+            ctypes.cast(process, ctypes.POINTER(ctypes.c_size_t))[0] = self.mask if handle.value != 42 else 5
+            return True
+
+        def assign(handle, mask):
+            self.mask = mask.value
+            return True
+
+        kernel.GetProcessAffinityMask.side_effect = query
+        kernel.SetProcessAffinityMask.side_effect = assign
+        api = patch.object(ctypes, "WinDLL", create=True, return_value=kernel)
+        api.start()
+        self.addCleanup(api.stop)
+
+    def test_limit_game_only(self):
+        with patch.object(drift.subprocess, "Popen") as start:
+            def launch(*args, **kwargs):
+                self.assertEqual(self.mask, 5)
+                return start.return_value
+
+            start.return_value._handle = 42
+            start.side_effect = launch
+            with drift.game_process(["game"], {}, 5):
+                self.assertEqual(self.mask, 0xf)
+
+    def test_restore_when_launch_fails(self):
+        with patch.object(drift.subprocess, "Popen", side_effect=OSError):
+            with self.assertRaises(OSError), drift.game_process(["missing"], {}, 5):
+                self.fail("Game should not start")
+            self.assertEqual(self.mask, 0xf)
+
+    def test_reject_out_of_range_mask(self):
+        for mask in (0, -1, 16):
+            with self.assertRaises(ValueError), drift.game_process(["game"], {}, mask):
+                self.fail("Invalid CPU mask")
 
 
 class DisplayTimingTests(unittest.TestCase):
@@ -116,7 +159,18 @@ class DisplayTimingTests(unittest.TestCase):
         self.assertEqual(row["order_song_step_p95_ms"], 5)
         self.assertEqual(row["order_age_p50_ms"], 9.5)
         self.assertEqual(row["order_motion_p95_ms"], 0)
+        self.assertEqual(row["order_motion_p999_ms"], 0)
         self.assertEqual(row["age_p50_ms"], "")
+        # A separate loading frame preceded the declared warmup. Only
+        # accepting that exact prefix can recover the same ordered trace.
+        self.events.insert(0, dict(first, QPCTime=first["QPCTime"] - 100_000))
+        with self.assertRaisesRegex(ValueError, "driver events"):
+            self.report()
+        capture = drift.load_capture(self.directory)
+        recovered, _ = drift.analyze(self.directory, 0, 8, capture=capture, startup_draws=1)
+        self.assertEqual(recovered["order_age_p50_ms"], row["order_age_p50_ms"])
+        self.assertEqual(recovered["order_shown"], row["order_shown"])
+        del self.events[0]
         self.events[50]["msBetweenPresents"] = 2
         self.assertEqual(self.report()["order_age_p50_ms"], "")
         self.events[50]["msBetweenPresents"] = 5
