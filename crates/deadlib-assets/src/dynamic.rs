@@ -1,13 +1,14 @@
-use deadlib_hash::Xxh64;
+use deadlib_hash::{FxBuildHasher, FxHashMap, FxHashSet, Xxh64};
 use deadlib_image::RgbaImage;
 use deadlib_log::{debug, warn};
-use deadlib_hash::FxHashSet;
+use deadlib_os::listing::{EntryKind, Listing};
 use std::{
     collections::HashSet,
     fs,
     hash::{BuildHasher, Hasher},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    ops::Range,
+    path::{Path, PathBuf, is_separator},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -24,13 +25,42 @@ pub struct BannerCacheOptions {
     pub enabled: bool,
 }
 
-fn banner_cache_opthash(opts: BannerCacheOptions) -> u64 {
-    // XXHash64(seed 0) after write_u8(1), write_u8(enabled), for both options.
-    [0xdd8f_621d_bf7f_57f1, 0x52fc_4823_a13c_997a][usize::from(opts.enabled)]
-}
-
+const BANNER_CACHE_OPT_HEX: [[u8; 16]; 2] = [*b"dd8f621dbf7f57f1", *b"52fc4823a13c997a"];
 const BANNER_CACHE_MAGIC: [u8; 8] = *b"DSBNR02\0";
 const BANNER_CACHE_HEADER_SIZE: usize = 16;
+
+#[inline]
+fn encode_hex_u64(value: u64) -> [u8; 16] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, byte) in value.to_be_bytes().into_iter().enumerate() {
+        out[i * 2] = HEX[usize::from(byte >> 4)];
+        out[i * 2 + 1] = HEX[usize::from(byte & 15)];
+    }
+    out
+}
+
+#[inline]
+fn build_cache_filename(path_hex: &[u8; 16], opts: BannerCacheOptions) -> [u8; 38] {
+    let mut filename = [0u8; 38];
+    filename[..16].copy_from_slice(path_hex);
+    filename[16] = b'-';
+    filename[17..33].copy_from_slice(&BANNER_CACHE_OPT_HEX[usize::from(opts.enabled)]);
+    filename[33..38].copy_from_slice(b".rgba");
+    filename
+}
+
+#[inline]
+fn build_cache_path(cache_dir: &Path, path_hex: &[u8; 16], filename: &[u8; 38]) -> PathBuf {
+    let shard = std::str::from_utf8(&path_hex[..2]).expect("cache shard is ASCII hex");
+    let filename = std::str::from_utf8(filename).expect("cache filename is ASCII hex");
+    // Reserve both separators, the two-character shard, and the fixed filename.
+    let mut cache_path = PathBuf::with_capacity(cache_dir.as_os_str().len() + filename.len() + 4);
+    cache_path.push(cache_dir);
+    cache_path.push(shard);
+    cache_path.push(filename);
+    cache_path
+}
 
 #[must_use]
 pub fn dynamic_image_cache_path_for(
@@ -40,20 +70,11 @@ pub fn dynamic_image_cache_path_for(
 ) -> Option<(PathBuf, String)> {
     let canonical = path.canonicalize().ok()?;
     let path_hash = banner_path_hash(&canonical.to_string_lossy());
-    let path_hex = format!("{path_hash:016x}");
-    let opt_hash = banner_cache_opthash(opts);
-    let mut filename = *b"0000000000000000-0000000000000000.rgba";
-    filename[..16].copy_from_slice(path_hex.as_bytes());
-    let hex = b"0123456789abcdef";
-    for (i, byte) in opt_hash.to_be_bytes().into_iter().enumerate() {
-        filename[17 + i * 2] = hex[usize::from(byte >> 4)];
-        filename[18 + i * 2] = hex[usize::from(byte & 15)];
-    }
-    // Reserve both separators, the two-character shard, and the fixed filename.
-    let mut cache_path = PathBuf::with_capacity(cache_dir.as_os_str().len() + filename.len() + 4);
-    cache_path.push(cache_dir);
-    cache_path.push(&path_hex[..2]);
-    cache_path.push(std::str::from_utf8(&filename).expect("cache filename is ASCII hex"));
+    let path_hex = encode_hex_u64(path_hash);
+    let filename = build_cache_filename(&path_hex, opts);
+    let cache_path = build_cache_path(cache_dir, &path_hex, &filename);
+    let path_hex =
+        String::from_utf8(path_hex.to_vec()).expect("encoded hex digits are valid UTF-8");
     Some((cache_path, path_hex))
 }
 
@@ -95,8 +116,13 @@ fn ensure_cache_parent(cache_path: &Path) -> bool {
 
 fn load_raw_cached_banner_image(file: &mut fs::File, file_len: usize) -> Option<RgbaImage> {
     let (width, height, payload_len) = read_raw_banner_header(file, file_len)?;
-    let mut payload = vec![0_u8; payload_len];
-    file.read_exact(&mut payload).ok()?;
+    // One extra byte of capacity lets `File::read_to_end` hit EOF without
+    // reallocating while skipping the `vec![0; payload_len]` zero-fill.
+    let mut payload = Vec::with_capacity(payload_len.saturating_add(1));
+    let read = file.read_to_end(&mut payload).ok()?;
+    if read != payload_len {
+        return None;
+    }
     RgbaImage::from_raw(width, height, payload)
 }
 
@@ -363,12 +389,103 @@ pub struct DynamicImagePrewarmJob {
 #[derive(Clone)]
 struct DynamicImageCacheLocation {
     path: PathBuf,
-    path_hex: String,
+    path_hex: [u8; 16],
+}
+
+impl DynamicImageCacheLocation {
+    #[inline]
+    fn path_hex_str(&self) -> &str {
+        std::str::from_utf8(&self.path_hex).expect("cache path hex is ASCII")
+    }
 }
 
 struct DynamicImagePrewarmResult {
     label: &'static str,
     outcome: DynamicImagePrewarmOutcome,
+}
+
+#[inline]
+fn literal_file_name(name: &str) -> Option<&str> {
+    let literal = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(is_separator)
+        && !(cfg!(windows) && name.ends_with(['.', ' ']));
+    literal.then_some(name)
+}
+
+/// Canonical directory prefix and sorted regular-file names, letting a batch of
+/// files in the same folder avoid one `canonicalize()` syscall per file.
+struct CachedCanonicalDir {
+    /// Canonical directory path with `\` normalized to `/` and a trailing `/`.
+    canonical_slash: String,
+    names: String,
+    /// Sorted by exact entry name; contains only non-symlink regular files.
+    files: Vec<Range<usize>>,
+}
+
+impl CachedCanonicalDir {
+    fn read(dir: &Path) -> Option<Self> {
+        let canonical = dir.canonicalize().ok()?;
+        let canonical = canonical.into_os_string().into_string().ok()?;
+        let mut canonical_slash = String::with_capacity(canonical.len() + 1);
+        push_slash_normalized(&mut canonical_slash, &canonical);
+        if !canonical_slash.ends_with('/') {
+            canonical_slash.push('/');
+        }
+        let mut names = String::with_capacity(512);
+        let mut files = Vec::with_capacity(32);
+        let mut listing = Listing::open(dir).ok()?;
+        while let Some(entry) = listing.next_entry() {
+            let Ok(entry) = entry else { continue };
+            if entry.kind() != EntryKind::File {
+                continue;
+            }
+            let start = names.len();
+            if entry.push_name(&mut names) {
+                files.push(start..names.len());
+            }
+        }
+        files.sort_unstable_by(|left, right| {
+            names[left.clone()].cmp(&names[right.clone()])
+        });
+        Some(Self {
+            canonical_slash,
+            names,
+            files,
+        })
+    }
+
+    #[inline]
+    fn regular_file_hash(&self, file_name: &str) -> Option<u64> {
+        self.files
+            .binary_search_by(|range| self.names[range.clone()].cmp(file_name))
+            .ok()?;
+        let mut hasher = Xxh64::with_seed(0);
+        hasher.write(self.canonical_slash.as_bytes());
+        hasher.write(file_name.as_bytes());
+        Some(hasher.finish())
+    }
+}
+
+fn cache_dir_slash_prefix(cache_dir: &Path) -> String {
+    let mut probe = PathBuf::with_capacity(cache_dir.as_os_str().len() + 3);
+    probe.push(cache_dir);
+    probe.push("xx");
+    let mut normalized = probe.to_string_lossy().replace('\\', "/");
+    normalized.truncate(normalized.len() - 2);
+    normalized
+}
+
+fn push_slash_normalized(dst: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for index in deadlib_text::bytes::matches(b'\\', bytes) {
+        dst.push_str(&text[start..index]);
+        dst.push('/');
+        start = index + 1;
+    }
+    dst.push_str(&text[start..]);
 }
 
 pub fn push_dynamic_image_prewarm_jobs<S: BuildHasher>(
@@ -379,30 +496,94 @@ pub fn push_dynamic_image_prewarm_jobs<S: BuildHasher>(
     cache_dir: &Path,
     label: &'static str,
 ) -> usize {
-    if !opts.enabled {
+    if !opts.enabled || paths.is_empty() {
         return 0;
     }
+
+    // Count how many distinct input paths share each parent directory. Only
+    // directories referenced at least twice amortize one canonicalize + listing.
+    let mut seen_paths = FxHashSet::<&Path>::with_capacity_and_hasher(paths.len(), FxBuildHasher);
+    let mut parent_counts = FxHashMap::<&Path, u32>::with_capacity_and_hasher(
+        paths.len().min(32),
+        FxBuildHasher,
+    );
+    if paths.len() >= 2 {
+        for path in paths {
+            if seen_paths.insert(path.as_path())
+                && let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                *parent_counts.entry(parent).or_insert(0) += 1;
+            }
+        }
+        seen_paths.clear();
+    }
+    let multi_parents = parent_counts.values().filter(|&&count| count >= 2).count();
+    let mut dir_cache = FxHashMap::<&Path, Option<CachedCanonicalDir>>::with_capacity_and_hasher(
+        multi_parents,
+        FxBuildHasher,
+    );
+    let cache_dir_prefix = cache_dir_slash_prefix(cache_dir);
+    let mut key_buf = String::with_capacity(cache_dir_prefix.len() + 41);
     let mut duplicate = 0usize;
     let mut shared_cache_dir = None;
+
     for path in paths {
-        let cache_location = dynamic_image_cache_path_for(path, opts, cache_dir)
-            .map(|(path, path_hex)| DynamicImageCacheLocation { path, path_hex });
-        let dedupe_key = cache_location.as_ref().map_or_else(
-            || path.to_string_lossy().replace('\\', "/"),
-            |location| location.path.to_string_lossy().replace('\\', "/"),
-        );
-        if unique.insert(dedupe_key) {
-            let cache_dir = shared_cache_dir.get_or_insert_with(|| Arc::<Path>::from(cache_dir));
-            jobs.push(DynamicImagePrewarmJob {
-                path: path.clone(),
-                opts,
-                cache_dir: Arc::clone(cache_dir),
-                label,
-                cache_location,
-            });
-        } else {
+        if !seen_paths.insert(path.as_path()) {
             duplicate += 1;
+            continue;
         }
+
+        let cached_hash = path
+            .parent()
+            .filter(|parent| parent_counts.get(parent).copied().unwrap_or(0) >= 2)
+            .and_then(|parent| {
+                let name = path.file_name()?.to_str().and_then(literal_file_name)?;
+                let cached_dir = dir_cache
+                    .entry(parent)
+                    .or_insert_with(|| CachedCanonicalDir::read(parent))
+                    .as_ref()?;
+                cached_dir.regular_file_hash(name)
+            });
+        let path_hash = cached_hash.or_else(|| {
+            let canonical = path.canonicalize().ok()?;
+            Some(banner_path_hash(&canonical.to_string_lossy()))
+        });
+
+        key_buf.clear();
+        let prepared = if let Some(hash) = path_hash {
+            let path_hex = encode_hex_u64(hash);
+            let filename = build_cache_filename(&path_hex, opts);
+            let shard = std::str::from_utf8(&path_hex[..2]).expect("cache shard is ASCII hex");
+            let fname = std::str::from_utf8(&filename).expect("cache filename is ASCII hex");
+            key_buf.push_str(&cache_dir_prefix);
+            key_buf.push_str(shard);
+            key_buf.push('/');
+            key_buf.push_str(fname);
+            Some((path_hex, filename))
+        } else {
+            let raw = path.to_string_lossy();
+            push_slash_normalized(&mut key_buf, raw.as_ref());
+            None
+        };
+
+        if unique.contains(key_buf.as_str()) {
+            duplicate += 1;
+            continue;
+        }
+        unique.insert(key_buf.clone());
+        let cache_location = prepared.map(|(path_hex, filename)| DynamicImageCacheLocation {
+            path: build_cache_path(cache_dir, &path_hex, &filename),
+            path_hex,
+        });
+        let cache_dir = shared_cache_dir.get_or_insert_with(|| Arc::<Path>::from(cache_dir));
+        jobs.push(DynamicImagePrewarmJob {
+            path: path.clone(),
+            opts,
+            cache_dir: Arc::clone(cache_dir),
+            label,
+            cache_location,
+        });
     }
     duplicate
 }
@@ -454,7 +635,7 @@ fn prewarm_one_dynamic_image(
     let cached = cache_location.map_or_else(
         || ensure_cached_dynamic_image_on_disk(&path, opts, &cache_dir, decode),
         |location| {
-            ensure_cached_dynamic_image_at(&path, &location.path, &location.path_hex, decode)
+            ensure_cached_dynamic_image_at(&path, &location.path, location.path_hex_str(), decode)
         },
     );
     match cached {
@@ -971,6 +1152,36 @@ mod tests {
         let mut expected = paths;
         expected.sort_unstable();
         assert_eq!(reported, expected);
+    }
+
+    #[test]
+    fn push_dynamic_image_prewarm_jobs_matches_single_path_hash_across_shared_dir() {
+        let dir = TempDir::new("prewarm-shared-dir");
+        let cache_dir = dir.path().join("cache");
+        let a = dir.path().join("a.png");
+        let b = dir.path().join("b.png");
+        let c = dir.path().join("c with space.png");
+        let missing = dir.path().join("missing.png");
+        for p in [&a, &b, &c] {
+            fs::write(p, b"img").unwrap();
+        }
+        let opts = BannerCacheOptions { enabled: true };
+        let input = vec![a.clone(), b.clone(), a.clone(), c.clone(), missing.clone()];
+        let mut jobs = Vec::new();
+        let mut unique = HashSet::new();
+        let duplicates =
+            push_dynamic_image_prewarm_jobs(&mut jobs, &mut unique, &input, opts, &cache_dir, "Banner");
+        assert_eq!(duplicates, 1);
+        assert_eq!(jobs.len(), 4);
+        for (job, src) in jobs.iter().zip([&a, &b, &c]) {
+            let (expected_path, expected_hex) =
+                dynamic_image_cache_path_for(src, opts, &cache_dir).unwrap();
+            let loc = job.cache_location.as_ref().unwrap();
+            assert_eq!(loc.path, expected_path);
+            assert_eq!(loc.path_hex_str(), expected_hex);
+            assert!(unique.contains(&dynamic_image_prewarm_dedupe_key(src, opts, &cache_dir)));
+        }
+        assert!(jobs[3].cache_location.is_none());
     }
 
     #[test]

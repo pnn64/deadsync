@@ -8,6 +8,7 @@ license = "GPL-3.0"
 [dependencies]
 deadlib-hash = { path = "../deadlib-hash", features = ["std"] }
 deadlib-image-io = { path = "../deadlib-image-io" }
+deadlib-os = { path = "../deadlib-os" }
 deadlib-present = { path = "../deadlib-present" }
 deadlib-render-core = { path = "../deadlib-render-core" }
 deadlib-text = { path = "../deadlib-text" }

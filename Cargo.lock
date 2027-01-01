@@ -32,6 +32,7 @@ dependencies = [
  "deadlib-image",
  "deadlib-image-io",
  "deadlib-log",
+ "deadlib-os",
  "deadlib-present",
  "deadlib-render",
  "deadlib-render-core",

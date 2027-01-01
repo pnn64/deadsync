@@ -1,7 +1,8 @@
 use crate::{TextureHints, apply_texture_hints, fix_hidden_alpha};
-use deadlib_render_core::SamplerDesc;
 use deadlib_image::RgbaImage;
+use deadlib_render_core::SamplerDesc;
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
     sync::{Condvar, Mutex},
 };
@@ -40,16 +41,19 @@ struct DecodeSlot {
 }
 
 struct DecodeSlotState {
-    result: Option<TextureDecodeResult>,
+    results: VecDeque<TextureDecodeResult>,
+    capacity: usize,
     active_workers: usize,
     cancelled: bool,
 }
 
 impl DecodeSlot {
     fn new(active_workers: usize) -> Self {
+        let capacity = active_workers.max(2);
         Self {
             state: Mutex::new(DecodeSlotState {
-                result: None,
+                results: VecDeque::with_capacity(capacity),
+                capacity,
                 active_workers,
                 cancelled: false,
             }),
@@ -60,7 +64,7 @@ impl DecodeSlot {
 
     fn send(&self, result: TextureDecodeResult) -> bool {
         let mut state = self.state.lock().expect("texture decode slot poisoned");
-        while state.result.is_some() && !state.cancelled {
+        while state.results.len() >= state.capacity && !state.cancelled {
             state = self
                 .empty
                 .wait(state)
@@ -69,7 +73,7 @@ impl DecodeSlot {
         if state.cancelled {
             return false;
         }
-        state.result = Some(result);
+        state.results.push_back(result);
         self.ready.notify_one();
         true
     }
@@ -77,7 +81,7 @@ impl DecodeSlot {
     fn receive(&self) -> Option<TextureDecodeResult> {
         let mut state = self.state.lock().expect("texture decode slot poisoned");
         loop {
-            if let Some(result) = state.result.take() {
+            if let Some(result) = state.results.pop_front() {
                 self.empty.notify_one();
                 return Some(result);
             }
@@ -100,6 +104,7 @@ impl DecodeSlot {
     fn cancel(&self) {
         let mut state = self.state.lock().expect("texture decode slot poisoned");
         state.cancelled = true;
+        state.results.clear();
         self.empty.notify_all();
     }
 }
@@ -291,6 +296,72 @@ fn zoom_half(image: &RgbaImage, size: [u32; 2]) -> RgbaImage {
     output
 }
 
+#[inline]
+fn zoom_half_x_row_copy(dst: &mut [[u8; 4]], src_row: &[[u8; 4]]) {
+    for (pixel, pair) in dst.iter_mut().zip(src_row.as_chunks::<2>().0) {
+        let [a, b] = pair.map(u32::from_le_bytes);
+        *pixel = ((a & b) + (((a ^ b) & 0xfefe_fefe) >> 1)).to_le_bytes();
+    }
+}
+
+#[inline]
+fn zoom_half_x_blend_y(
+    dst: &mut [[u8; 4]],
+    upper_row: &[[u8; 4]],
+    lower_row: &[[u8; 4]],
+    wy: u32,
+) {
+    let inv_wy = u64::from(16_777_216 - wy);
+    let wy = u64::from(wy);
+    for ((pixel, top), bottom) in dst
+        .iter_mut()
+        .zip(upper_row.as_chunks::<2>().0)
+        .zip(lower_row.as_chunks::<2>().0)
+    {
+        let [a, b] = top.map(u32::from_le_bytes);
+        let [c, d] = bottom.map(u32::from_le_bytes);
+        let u = ((a & b) + (((a ^ b) & 0xfefe_fefe) >> 1)).to_le_bytes();
+        let l = ((c & d) + (((c ^ d) & 0xfefe_fefe) >> 1)).to_le_bytes();
+        let u02 = u64::from(u[0]) | (u64::from(u[2]) << 32);
+        let l02 = u64::from(l[0]) | (u64::from(l[2]) << 32);
+        let p02 = (u02 * wy + l02 * inv_wy + 0x0080_0000_0080_0000) >> 24;
+        let u13 = u64::from(u[1]) | (u64::from(u[3]) << 32);
+        let l13 = u64::from(l[1]) | (u64::from(l[3]) << 32);
+        let p13 = (u13 * wy + l13 * inv_wy + 0x0080_0000_0080_0000) >> 24;
+        *pixel = [p02 as u8, p13 as u8, (p02 >> 32) as u8, (p13 >> 32) as u8];
+    }
+}
+
+#[inline]
+fn blend_vertical_row(dst: &mut [[u8; 4]], upper: &[[u8; 4]], lower: &[[u8; 4]], wy: u32) {
+    let inv_wy = 16_777_216 - wy;
+    let dst = dst.as_flattened_mut();
+    let upper = upper.as_flattened();
+    let lower = lower.as_flattened();
+    // 255 * 2^24 + 2^23 = 4,286,578,688 < u32::MAX, so u32 arithmetic is exact
+    // and auto-vectorizes across SIMD lanes.
+    for ((out, &u), &l) in dst.iter_mut().zip(upper).zip(lower) {
+        *out = ((u32::from(u) * wy + u32::from(l) * inv_wy + 0x0080_0000) >> 24) as u8;
+    }
+}
+
+#[inline]
+fn zoom_row_horizontal(src: &[[u8; 4]], xs: &[(u32, u32, u32)], dst: &mut [[u8; 4]]) {
+    for (pixel, &(left, right, wx)) in dst.iter_mut().zip(xs) {
+        let a = src[left as usize];
+        let b = src[right as usize];
+        let wx = u64::from(wx);
+        let inv_wx = u64::from(16_777_216u32) - wx;
+        let a02 = u64::from(a[0]) | (u64::from(a[2]) << 32);
+        let b02 = u64::from(b[0]) | (u64::from(b[2]) << 32);
+        let p02 = (a02 * wx + b02 * inv_wx) >> 24;
+        let a13 = u64::from(a[1]) | (u64::from(a[3]) << 32);
+        let b13 = u64::from(b[1]) | (u64::from(b[3]) << 32);
+        let p13 = (a13 * wx + b13 * inv_wx) >> 24;
+        *pixel = [p02 as u8, p13 as u8, (p02 >> 32) as u8, (p13 >> 32) as u8];
+    }
+}
+
 fn zoom_image(mut image: RgbaImage, size: [u32; 2]) -> RgbaImage {
     while [image.width(), image.height()] != size {
         let next = std::array::from_fn::<_, 2, _>(|axis| {
@@ -310,18 +381,6 @@ fn zoom_image(mut image: RgbaImage, size: [u32; 2]) -> RgbaImage {
         let vertical = image.width() == next[0] && image.width() <= 1 << 22;
         let horizontal = image.height() == next[1] && image.height() <= 1 << 22;
         if vertical || horizontal {
-            let blend = |a: [u8; 4], b: [u8; 4], weight: u32, rounding: u64| {
-                let mut pixel = [0; 4];
-                for c in 0..2 {
-                    let a = u64::from(a[c]) | (u64::from(a[c + 2]) << 32);
-                    let b = u64::from(b[c]) | (u64::from(b[c + 2]) << 32);
-                    let pair =
-                        (a * u64::from(weight) + b * u64::from(16777216 - weight) + rounding) >> 24;
-                    pixel[c] = pair as u8;
-                    pixel[c + 2] = (pair >> 32) as u8;
-                }
-                pixel
-            };
             let mut output = RgbaImage::new(next[0], next[1]);
             let width = image.width() as usize;
             let source = image.as_raw().as_chunks::<4>().0;
@@ -339,17 +398,41 @@ fn zoom_image(mut image: RgbaImage, size: [u32; 2]) -> RgbaImage {
                         continue;
                     }
                     let lower = &source[bottom as usize * width..(bottom as usize + 1) * width];
-                    for ((pixel, &a), &b) in row.iter_mut().zip(upper).zip(lower) {
-                        *pixel = blend(a, b, weight, 0x0080_0000_0080_0000);
-                    }
+                    blend_vertical_row(row, upper, lower, weight);
+                }
+            } else if image.width() <= 1 << 23 && next[0] * 2 == image.width() {
+                for (row, source) in rows.zip(source.chunks_exact(width)) {
+                    zoom_half_x_row_copy(row, source);
                 }
             } else {
                 let xs: Vec<_> = zoom_axis(image.width(), next[0]).collect();
                 for (row, source) in rows.zip(source.chunks_exact(width)) {
-                    for (pixel, &(left, right, weight)) in row.iter_mut().zip(&xs) {
-                        *pixel = blend(source[left as usize], source[right as usize], weight, 0);
-                    }
+                    zoom_row_horizontal(source, &xs, row);
                 }
+            }
+            image = output;
+            continue;
+        }
+        // Exact 2:1 horizontal downscale paired with arbitrary vertical scale:
+        // uses SWAR half-pixel averaging without allocating `xs` or gathering.
+        if image.width() <= 1 << 23 && next[0] * 2 == image.width() {
+            let mut output = RgbaImage::new(next[0], next[1]);
+            let width = image.width() as usize;
+            let source = image.as_raw().as_chunks::<4>().0;
+            for (row, (top, bottom, wy)) in output
+                .as_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .chunks_exact_mut(next[0] as usize)
+                .zip(zoom_axis(image.height(), next[1]))
+            {
+                let upper_row = &source[top as usize * width..(top as usize + 1) * width];
+                if top == bottom {
+                    zoom_half_x_row_copy(row, upper_row);
+                    continue;
+                }
+                let lower_row = &source[bottom as usize * width..(bottom as usize + 1) * width];
+                zoom_half_x_blend_y(row, upper_row, lower_row, wy);
             }
             image = output;
             continue;
@@ -358,36 +441,114 @@ fn zoom_image(mut image: RgbaImage, size: [u32; 2]) -> RgbaImage {
         let ys = zoom_axis(image.height(), next[1]);
         let mut output = RgbaImage::new(next[0], next[1]);
         let width = image.width() as usize;
+        let dst_width = next[0] as usize;
         let source = image.as_raw().as_chunks::<4>().0;
-        for (row, (top, bottom, wy)) in output
-            .as_mut()
-            .as_chunks_mut::<4>()
-            .0
-            .chunks_exact_mut(next[0] as usize)
-            .zip(ys)
-        {
-            let upper_row = &source[top as usize * width..(top as usize + 1) * width];
-            let lower_row = &source[bottom as usize * width..(bottom as usize + 1) * width];
-            for (pixel, &(left, right, wx)) in row.iter_mut().zip(&xs) {
-                // Two 32-bit lanes hold independent 8-bit channels and their
-                // 24-bit products. Complementary weights cannot carry between lanes.
-                let spread = |p: [u8; 4]| [
-                    u64::from(p[0]) | (u64::from(p[2]) << 32),
-                    u64::from(p[1]) | (u64::from(p[3]) << 32),
-                ];
-                let c00 = spread(upper_row[left as usize]);
-                let c01 = spread(upper_row[right as usize]);
-                let c10 = spread(lower_row[left as usize]);
-                let c11 = spread(lower_row[right as usize]);
-                for c in 0..2 {
-                    let upper = ((c00[c] * u64::from(wx) + c01[c] * u64::from(16777216 - wx)) >> 24)
-                        & 0x0000_00ff_0000_00ff;
-                    let lower = ((c10[c] * u64::from(wx) + c11[c] * u64::from(16777216 - wx)) >> 24)
-                        & 0x0000_00ff_0000_00ff;
-                    let pair = (upper * u64::from(wy) + lower * u64::from(16777216 - wy)
-                        + 0x0080_0000_0080_0000) >> 24;
-                    pixel[c] = pair as u8;
-                    pixel[c + 2] = (pair >> 32) as u8;
+        if next[1] > image.height() {
+            // Vertical upscaling reuses every source row across multiple output
+            // rows, so a 2-row horizontal cache halves horizontal interpolation.
+            let mut row_a_y = u32::MAX;
+            let mut row_b_y = u32::MAX;
+            let mut row_a = vec![[0u8; 4]; dst_width];
+            let mut row_b = vec![[0u8; 4]; dst_width];
+            for (row, (top, bottom, wy)) in output
+                .as_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .chunks_exact_mut(dst_width)
+                .zip(ys)
+            {
+                if top == bottom {
+                    let cached = if row_a_y == top {
+                        &row_a
+                    } else if row_b_y == top {
+                        &row_b
+                    } else {
+                        let src_row = &source[top as usize * width..(top as usize + 1) * width];
+                        zoom_row_horizontal(src_row, &xs, &mut row_a);
+                        row_a_y = top;
+                        &row_a
+                    };
+                    row.copy_from_slice(cached);
+                    continue;
+                }
+                let (upper, lower): (&[[u8; 4]], &[[u8; 4]]) =
+                    if row_a_y == top && row_b_y == bottom {
+                        (&row_a, &row_b)
+                    } else if row_b_y == top && row_a_y == bottom {
+                        (&row_b, &row_a)
+                    } else if row_a_y == top {
+                        let src_row =
+                            &source[bottom as usize * width..(bottom as usize + 1) * width];
+                        zoom_row_horizontal(src_row, &xs, &mut row_b);
+                        row_b_y = bottom;
+                        (&row_a, &row_b)
+                    } else if row_b_y == top {
+                        let src_row =
+                            &source[bottom as usize * width..(bottom as usize + 1) * width];
+                        zoom_row_horizontal(src_row, &xs, &mut row_a);
+                        row_a_y = bottom;
+                        (&row_b, &row_a)
+                    } else if row_a_y == bottom {
+                        let src_row = &source[top as usize * width..(top as usize + 1) * width];
+                        zoom_row_horizontal(src_row, &xs, &mut row_b);
+                        row_b_y = top;
+                        (&row_b, &row_a)
+                    } else if row_b_y == bottom {
+                        let src_row = &source[top as usize * width..(top as usize + 1) * width];
+                        zoom_row_horizontal(src_row, &xs, &mut row_a);
+                        row_a_y = top;
+                        (&row_a, &row_b)
+                    } else {
+                        let top_src = &source[top as usize * width..(top as usize + 1) * width];
+                        zoom_row_horizontal(top_src, &xs, &mut row_a);
+                        row_a_y = top;
+                        let bot_src =
+                            &source[bottom as usize * width..(bottom as usize + 1) * width];
+                        zoom_row_horizontal(bot_src, &xs, &mut row_b);
+                        row_b_y = bottom;
+                        (&row_a, &row_b)
+                    };
+                blend_vertical_row(row, upper, lower, wy);
+            }
+        } else {
+            for (row, (top, bottom, wy)) in output
+                .as_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .chunks_exact_mut(dst_width)
+                .zip(ys)
+            {
+                let upper_row = &source[top as usize * width..(top as usize + 1) * width];
+                if top == bottom {
+                    zoom_row_horizontal(upper_row, &xs, row);
+                    continue;
+                }
+                let lower_row = &source[bottom as usize * width..(bottom as usize + 1) * width];
+                let inv_wy = u64::from(16_777_216 - wy);
+                let wy = u64::from(wy);
+                for (pixel, &(left, right, wx)) in row.iter_mut().zip(&xs) {
+                    let spread = |p: [u8; 4]| {
+                        [
+                            u64::from(p[0]) | (u64::from(p[2]) << 32),
+                            u64::from(p[1]) | (u64::from(p[3]) << 32),
+                        ]
+                    };
+                    let wx = u64::from(wx);
+                    let inv_wx = u64::from(16_777_216u32) - wx;
+                    let c00 = spread(upper_row[left as usize]);
+                    let c01 = spread(upper_row[right as usize]);
+                    let c10 = spread(lower_row[left as usize]);
+                    let c11 = spread(lower_row[right as usize]);
+                    for c in 0..2 {
+                        let upper = ((c00[c] * wx + c01[c] * inv_wx) >> 24)
+                            & 0x0000_00ff_0000_00ff;
+                        let lower = ((c10[c] * wx + c11[c] * inv_wx) >> 24)
+                            & 0x0000_00ff_0000_00ff;
+                        let pair =
+                            (upper * wy + lower * inv_wy + 0x0080_0000_0080_0000) >> 24;
+                        pixel[c] = pair as u8;
+                        pixel[c + 2] = (pair >> 32) as u8;
+                    }
                 }
             }
         }
@@ -655,6 +816,60 @@ mod tests {
         .expect("consume decoded images");
         assert_eq!(consumed, 2);
         std::fs::remove_file(path).expect("remove decode fixture");
+    }
+
+    #[test]
+    fn zoom_fast_paths_match_reference_pixels() {
+        fn ref_zoom_step(image: &RgbaImage, next: [u32; 2]) -> RgbaImage {
+            let xs: Vec<_> = zoom_axis(image.width(), next[0]).collect();
+            let ys = zoom_axis(image.height(), next[1]);
+            let mut out = RgbaImage::new(next[0], next[1]);
+            let width = image.width() as usize;
+            let src = image.as_raw().as_chunks::<4>().0;
+            for (row, (top, bottom, wy)) in out
+                .as_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .chunks_exact_mut(next[0] as usize)
+                .zip(ys)
+            {
+                let upper_row = &src[top as usize * width..(top as usize + 1) * width];
+                let lower_row = &src[bottom as usize * width..(bottom as usize + 1) * width];
+                for (pixel, &(left, right, wx)) in row.iter_mut().zip(&xs) {
+                    for c in 0..4 {
+                        let u = ((u64::from(upper_row[left as usize][c]) * u64::from(wx)
+                            + u64::from(upper_row[right as usize][c]) * u64::from(16777216 - wx))
+                            >> 24)
+                            & 0xff;
+                        let l = ((u64::from(lower_row[left as usize][c]) * u64::from(wx)
+                            + u64::from(lower_row[right as usize][c]) * u64::from(16777216 - wx))
+                            >> 24)
+                            & 0xff;
+                        pixel[c] = ((u * u64::from(wy)
+                            + l * u64::from(16777216 - wy)
+                            + 0x0080_0000)
+                            >> 24) as u8;
+                    }
+                }
+            }
+            out
+        }
+        for (src_size, dst_size) in [
+            ([64, 48], [32, 30]), // 2:1 horizontal + vertical downscale
+            ([64, 24], [32, 40]), // 2:1 horizontal + vertical upscale
+            ([64, 30], [32, 30]), // 2:1 horizontal only
+            ([45, 25], [30, 40]), // arbitrary horizontal + vertical upscale (2-row cache)
+            ([45, 40], [30, 27]), // arbitrary horizontal + vertical downscale
+            ([30, 40], [30, 25]), // vertical only
+        ] {
+            let input = RgbaImage::from_fn(src_size[0], src_size[1], |x, y| {
+                let h = x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519);
+                deadlib_image::Rgba(h.to_le_bytes())
+            });
+            let expected = ref_zoom_step(&input, dst_size);
+            let actual = zoom_image(input, dst_size);
+            assert_eq!(actual.as_raw(), expected.as_raw(), "{src_size:?} -> {dst_size:?}");
+        }
     }
 
     #[test]
