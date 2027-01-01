@@ -88,39 +88,29 @@ pub fn quantized(
                 .unwrap_or(576) as usize,
         )
     };
-    let mut cursor = *bits;
-    output.fill(0);
     let limit = (info.big_values as usize) * 2;
-    let pairs = output.as_chunks_mut::<2>().0;
     let boundaries = [0, first.min(limit), second.min(limit), limit];
-    for (&book, range) in info.table_select.iter().zip(boundaries.windows(2)) {
-        huffman::pair_region(&mut cursor, book, &mut pairs[range[0] / 2..range[1] / 2])?;
-    }
-    let mut line = limit;
-    for quad in output[line..].as_chunks_mut::<4>().0 {
-        if cursor.remaining() == 0 {
-            break;
-        }
-        match huffman::quad(&mut cursor, info.count1_table) {
-            Ok(value) => {
-                *quad = value;
-                line += 4;
-            }
-            Err(Error::Truncated) => break,
-            Err(error) => return Err(error),
-        }
-    }
-    *bits = cursor;
-    Ok(line)
+    huffman::decode_granule(bits, info.table_select, boundaries, info.count1_table, output)
 }
-#[inline]
+
+#[cold]
+#[inline(never)]
+fn power_slow(value: i16, scale: f64) -> f64 {
+    let value = f64::from(value);
+    value.abs().powf(4.0 / 3.0).copysign(value) * scale
+}
+
+#[inline(always)]
 fn power(value: i16, scale: f64, powers: &[f64; REQUANT_POWERS]) -> f64 {
+    if value == 0 {
+        return 0.0;
+    }
     let index = (i32::from(value) + MAX_CODED_VALUE) as usize;
-    let power = powers.get(index).copied().unwrap_or_else(|| {
-        let value = f64::from(value);
-        value.abs().powf(4.0 / 3.0).copysign(value)
-    });
-    power * scale
+    if let Some(&p) = powers.get(index) {
+        p * scale
+    } else {
+        power_slow(value, scale)
+    }
 }
 
 #[inline]
@@ -261,6 +251,13 @@ pub fn stereo(
     }
     if mode == 2 {
         let [left, right] = spectra;
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX is verified above.
+            unsafe { mid_side_avx(left, right) };
+            return Ok(());
+        }
         for (left, right) in left.iter_mut().zip(right) {
             let mid = *left;
             let side = *right;
@@ -408,6 +405,30 @@ pub fn stereo(
         }
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx")]
+unsafe fn mid_side_avx(left: &mut [f64; 576], right: &mut [f64; 576]) {
+    use core::arch::x86_64::{
+        _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd, _mm256_storeu_pd,
+        _mm256_sub_pd,
+    };
+    let inv_sqrt2 = _mm256_set1_pd(std::f64::consts::FRAC_1_SQRT_2);
+    let lp = left.as_mut_ptr();
+    let rp = right.as_mut_ptr();
+    let mut i = 0usize;
+    while i < 576 {
+        // SAFETY: `i <= 572`, so 4 `f64`s are in bounds for both 576-element arrays.
+        unsafe {
+            let m = _mm256_loadu_pd(lp.add(i));
+            let s = _mm256_loadu_pd(rp.add(i));
+            _mm256_storeu_pd(lp.add(i), _mm256_mul_pd(_mm256_add_pd(m, s), inv_sqrt2));
+            _mm256_storeu_pd(rp.add(i), _mm256_mul_pd(_mm256_sub_pd(m, s), inv_sqrt2));
+        }
+        i += 4;
+    }
 }
 
 #[cfg(test)]

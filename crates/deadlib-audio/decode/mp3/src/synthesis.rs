@@ -7,7 +7,8 @@ mod transform;
 
 #[derive(Clone)]
 pub struct Hybrid {
-    overlap: [[f64; 18]; 32],
+    /// Time-major overlap history `[slot][band]` so 4-band AVX updates are contiguous.
+    overlap: [[f64; 32]; 18],
 }
 impl Default for Hybrid {
     fn default() -> Self {
@@ -17,16 +18,17 @@ impl Default for Hybrid {
 impl Hybrid {
     pub fn new() -> Self {
         Self {
-            overlap: [[0.0; 18]; 32],
+            overlap: [[0.0; 32]; 18],
         }
     }
     pub fn reset(&mut self) {
-        self.overlap.fill([0.0; 18]);
+        self.overlap.fill([0.0; 32]);
     }
     /// Input is frequency order after short-block reordering. Output is
     /// time-major: 18 consecutive sets of 32 polyphase subband samples.
     /// `long_subbands` is zero for pure short blocks, two for standard mixed
     /// blocks; the MPEG-2.5 8 kHz compatibility profile may select four.
+    #[allow(unsafe_code)]
     pub fn process(
         &mut self,
         input: &mut [f64; 576],
@@ -37,6 +39,23 @@ impl Hybrid {
         if block_type > 3 || long_subbands > 32 || (block_type == 0 && long_subbands != 0) {
             return Err(Error::Invalid("hybrid block shape"));
         }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: AVX availability is verified above.
+            unsafe { self.process_avx(input, block_type, long_subbands, output) };
+            return Ok(());
+        }
+        self.process_portable(input, block_type, long_subbands, output);
+        Ok(())
+    }
+
+    fn process_portable(
+        &mut self,
+        input: &mut [f64; 576],
+        block_type: u8,
+        long_subbands: usize,
+        output: &mut [f64; 576],
+    ) {
         let aliases = if block_type == 2 {
             long_subbands.saturating_sub(1)
         } else {
@@ -53,53 +72,179 @@ impl Hybrid {
             }
         }
         for band in 0..32 {
-            let samples = &input[band * 18..band * 18 + 18];
-            let mut transformed = [0.0; 36];
-            if samples[0] != 0.0
-                || samples[1..]
-                    .iter()
-                    .fold(0, |bits, &value| bits | value.to_bits())
-                    & 0x7fff_ffff_ffff_ffff
-                    != 0
-            {
-                if block_type == 2 && band >= long_subbands {
-                    for window in 0..3 {
-                        for n in 0..12 {
-                            let mut value = 0.0;
-                            for k in 0..6 {
-                                value += samples[3 * k + window] * tables::IMDCT_SHORT[n][k];
-                            }
-                            transformed[6 + 6 * window + n] += value * tables::WINDOW_SHORT[n];
+            self.process_band_scalar(input, band, block_type, long_subbands, output);
+        }
+    }
+
+    #[inline(always)]
+    fn process_band_scalar(
+        &mut self,
+        input: &[f64; 576],
+        band: usize,
+        block_type: u8,
+        long_subbands: usize,
+        output: &mut [f64; 576],
+    ) {
+        let samples = &input[band * 18..band * 18 + 18];
+        let mut transformed = [0.0; 36];
+        if samples[0] != 0.0
+            || samples[1..]
+                .iter()
+                .fold(0, |bits, &value| bits | value.to_bits())
+                & 0x7fff_ffff_ffff_ffff
+                != 0
+        {
+            if block_type == 2 && band >= long_subbands {
+                for window in 0..3 {
+                    for n in 0..12 {
+                        let mut value = 0.0;
+                        for k in 0..6 {
+                            value += samples[3 * k + window] * tables::IMDCT_SHORT[n][k];
                         }
+                        transformed[6 + 6 * window + n] += value * tables::WINDOW_SHORT[n];
                     }
+                }
+            } else {
+                let window = if band < long_subbands {
+                    0
                 } else {
-                    let window = if band < long_subbands {
-                        0
-                    } else {
-                        block_type as usize
-                    };
-                    transform::imdct_long(
-                        samples.try_into().unwrap(),
-                        &tables::WINDOW_LONG[window],
-                        &mut transformed,
+                    block_type as usize
+                };
+                transform::imdct_long(
+                    samples.try_into().unwrap(),
+                    &tables::WINDOW_LONG[window],
+                    &mut transformed,
+                );
+            }
+        }
+        for n in 0..18 {
+            let value = self.overlap[n][band] + transformed[n];
+            output[n * 32 + band] = if band & 1 != 0 && n & 1 != 0 {
+                -value
+            } else {
+                value
+            };
+            self.overlap[n][band] = transformed[n + 18];
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    #[target_feature(enable = "avx")]
+    unsafe fn process_avx(
+        &mut self,
+        input: &mut [f64; 576],
+        block_type: u8,
+        long_subbands: usize,
+        output: &mut [f64; 576],
+    ) {
+        use core::arch::x86_64::*;
+        use transform::avx::{
+            F64x4, antialias_avx, imdct_long_x4, imdct_short_x4, load_4_bands,
+        };
+
+        let aliases = if block_type == 2 {
+            long_subbands.saturating_sub(1)
+        } else {
+            31
+        };
+        if aliases != 0 {
+            unsafe { antialias_avx(input, aliases) };
+        }
+
+        let zero = unsafe { F64x4::zero() };
+        let neg_zero = _mm256_set1_pd(-0.0);
+        // Flip sign bit on odd subband lanes (lane 1 and lane 3) during odd time slots.
+        let inv_odd = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
+
+        for group in 0..8 {
+            let start = group * 4;
+            // Handle mixed-mode boundary groups (e.g. `long_subbands == 2`) cleanly per band.
+            if long_subbands > start && long_subbands < start + 4 {
+                for b in start..start + 4 {
+                    self.process_band_scalar(input, b, block_type, long_subbands, output);
+                }
+                continue;
+            }
+            let bands_all = input.as_chunks::<18>().0;
+            let group_bands: &[[f64; 18]; 4] = (&bands_all[start..start + 4]).try_into().unwrap();
+            let out_rows = output.as_chunks_mut::<32>().0;
+            // Fast silence check across all 72 f64 values (ignoring sign bits).
+            let mut acc = _mm256_setzero_pd();
+            for band in group_bands {
+                let p = band.as_ptr();
+                unsafe {
+                    acc = _mm256_or_pd(acc, _mm256_andnot_pd(neg_zero, _mm256_loadu_pd(p)));
+                    acc = _mm256_or_pd(acc, _mm256_andnot_pd(neg_zero, _mm256_loadu_pd(p.add(4))));
+                    acc = _mm256_or_pd(acc, _mm256_andnot_pd(neg_zero, _mm256_loadu_pd(p.add(8))));
+                    acc = _mm256_or_pd(acc, _mm256_andnot_pd(neg_zero, _mm256_loadu_pd(p.add(12))));
+                    let tail = _mm_loadu_pd(p.add(16));
+                    acc = _mm256_or_pd(
+                        acc,
+                        _mm256_andnot_pd(neg_zero, _mm256_castpd128_pd256(tail)),
                     );
                 }
             }
-            for n in 0..18 {
-                let value = self.overlap[band][n] + transformed[n];
-                output[n * 32 + band] = if band & 1 != 0 && n & 1 != 0 {
-                    -value
+            let acc_bits = _mm256_castpd_si256(acc);
+            if _mm256_testz_si256(acc_bits, acc_bits) != 0 {
+                for (n, (ov_row, out_row)) in
+                    self.overlap.iter_mut().zip(out_rows.iter_mut()).enumerate()
+                {
+                    unsafe {
+                        let ov = _mm256_loadu_pd(ov_row.as_ptr().add(start));
+                        // Preserve IEEE-754 `-0.0 + 0.0 == +0.0` rounding.
+                        let sum = _mm256_add_pd(ov, zero.0);
+                        let out = if n & 1 != 0 {
+                            _mm256_xor_pd(sum, inv_odd)
+                        } else {
+                            sum
+                        };
+                        _mm256_storeu_pd(out_row.as_mut_ptr().add(start), out);
+                        _mm256_storeu_pd(ov_row.as_mut_ptr().add(start), zero.0);
+                    }
+                }
+                continue;
+            }
+            let cols = unsafe { load_4_bands(group_bands) };
+            let mut transformed = [zero; 36];
+            if block_type == 2 && start >= long_subbands {
+                unsafe { imdct_short_x4(&cols, &mut transformed) };
+            } else {
+                let window = if start < long_subbands {
+                    0
                 } else {
-                    value
+                    block_type as usize
                 };
-                self.overlap[band][n] = transformed[n + 18];
+                unsafe { imdct_long_x4(&cols, &tables::WINDOW_LONG[window], &mut transformed) };
+            }
+            for (n, (ov_row, out_row)) in
+                self.overlap.iter_mut().zip(out_rows.iter_mut()).enumerate()
+            {
+                unsafe {
+                    let ov = _mm256_loadu_pd(ov_row.as_ptr().add(start));
+                    let sum = _mm256_add_pd(ov, transformed[n].0);
+                    let out = if n & 1 != 0 {
+                        _mm256_xor_pd(sum, inv_odd)
+                    } else {
+                        sum
+                    };
+                    _mm256_storeu_pd(out_row.as_mut_ptr().add(start), out);
+                    _mm256_storeu_pd(ov_row.as_mut_ptr().add(start), transformed[n + 18].0);
+                }
             }
         }
-        Ok(())
     }
+
+    #[allow(unsafe_code)]
     pub(crate) fn process_silence(&mut self, output: &mut [f64; 576]) {
-        for (band, overlap) in self.overlap.iter().enumerate() {
-            for (n, &sample) in overlap.iter().enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: AVX availability is verified above.
+            unsafe { self.process_silence_avx(output) };
+            return;
+        }
+        for (n, overlap) in self.overlap.iter().enumerate() {
+            for (band, &sample) in overlap.iter().enumerate() {
                 // Preserve the normal overlap-add rounding of signed zero.
                 let value = sample + 0.0;
                 output[n * 32 + band] = if band & 1 != 0 && n & 1 != 0 {
@@ -109,12 +254,35 @@ impl Hybrid {
                 };
             }
         }
-        self.overlap.fill([0.0; 18]);
+        self.overlap.fill([0.0; 32]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    #[target_feature(enable = "avx")]
+    unsafe fn process_silence_avx(&mut self, output: &mut [f64; 576]) {
+        use core::arch::x86_64::*;
+        let zero = _mm256_setzero_pd();
+        let inv_odd = _mm256_setr_pd(0.0, -0.0, 0.0, -0.0);
+        let out_rows = output.as_chunks_mut::<32>().0;
+        for (n, (ov_row, out_row)) in self.overlap.iter_mut().zip(out_rows.iter_mut()).enumerate() {
+            let odd = n & 1 != 0;
+            let mut band = 0usize;
+            while band < 32 {
+                unsafe {
+                    let v = _mm256_add_pd(_mm256_loadu_pd(ov_row.as_ptr().add(band)), zero);
+                    let out = if odd { _mm256_xor_pd(v, inv_odd) } else { v };
+                    _mm256_storeu_pd(out_row.as_mut_ptr().add(band), out);
+                    _mm256_storeu_pd(ov_row.as_mut_ptr().add(band), zero);
+                }
+                band += 4;
+            }
+        }
     }
 }
 
 #[derive(Clone)]
-#[repr(C, align(16))]
+#[repr(C, align(32))]
 pub struct Synthesis {
     values: [f64; 1024],
     offset: usize,
@@ -140,8 +308,15 @@ impl Synthesis {
     }
     /// One time slot: 32 subband values produce 32 PCM samples. The ring retains
     /// sixteen 64-value matrix outputs, avoiding a full history copy per slot.
+    #[allow(unsafe_code)]
     pub fn process(&mut self, subbands: &[f64; 32], pcm: &mut [f64; 32]) {
         self.push_slot(subbands);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: AVX is verified above.
+            unsafe { self.window_avx_f64(pcm) };
+            return;
+        }
         self.window(pcm);
     }
 
@@ -187,9 +362,74 @@ impl Synthesis {
     #[allow(unsafe_code)]
     #[target_feature(enable = "avx")]
     fn process_granule_avx(&mut self, input: &[[f64; 32]], output: &mut [[f32; 32]]) {
-        for (bands, pcm) in input.iter().zip(output) {
+        let (quads_in, tail_in) = input.as_chunks::<4>();
+        let (quads_out, tail_out) = output.as_chunks_mut::<4>();
+        for (in4, out4) in quads_in.iter().zip(quads_out) {
+            // SAFETY: AVX is enabled on this function.
+            let dcts = unsafe { transform::avx::synthesis_dct32_x4(in4) };
+            for (dct, pcm) in dcts.iter().zip(out4.iter_mut()) {
+                self.offset = (self.offset + 960) & 960;
+                let values = &mut self.values.as_chunks_mut::<64>().0[self.offset / 64];
+                // SAFETY: AVX is enabled on this function.
+                unsafe { transform::avx::unfold_synthesis_avx(dct, values) };
+                self.remaining = 16;
+                self.window_avx(pcm);
+            }
+        }
+        let (pairs_in, rem_in) = tail_in.as_chunks::<2>();
+        let (pairs_out, rem_out) = tail_out.as_chunks_mut::<2>();
+        for (in2, out2) in pairs_in.iter().zip(pairs_out) {
+            // SAFETY: AVX is enabled on this function.
+            let dcts = unsafe { transform::avx::synthesis_dct32_x2(in2) };
+            for (dct, pcm) in dcts.iter().zip(out2.iter_mut()) {
+                self.offset = (self.offset + 960) & 960;
+                let values = &mut self.values.as_chunks_mut::<64>().0[self.offset / 64];
+                // SAFETY: AVX is enabled on this function.
+                unsafe { transform::avx::unfold_synthesis_avx(dct, values) };
+                self.remaining = 16;
+                self.window_avx(pcm);
+            }
+        }
+        for (bands, pcm) in rem_in.iter().zip(rem_out) {
             self.push_slot(bands);
             self.window_avx(pcm);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    #[inline]
+    #[target_feature(enable = "avx")]
+    fn window_avx_f64(&self, output: &mut [f64; 32]) {
+        use std::arch::x86_64::{
+            _mm256_add_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_setzero_pd, _mm256_storeu_pd,
+        };
+        let mut pcm = [_mm256_setzero_pd(); 8];
+        let blocks = self.values.as_chunks::<32>().0;
+        let weights = tables::DEWINDOW.as_chunks::<32>().0;
+        for (group, [a, b]) in weights.as_chunks::<2>().0.iter().enumerate() {
+            let block = self.offset / 32 + 4 * group;
+            let first = &blocks[block & 31];
+            let second = &blocks[(block + 3) & 31];
+            for (i, accumulator) in pcm.iter_mut().enumerate() {
+                let lane = i * 4;
+                // SAFETY: lane is at most 28 and each input has 32 elements.
+                unsafe {
+                    let product_a = _mm256_mul_pd(
+                        _mm256_loadu_pd(a.as_ptr().add(lane)),
+                        _mm256_loadu_pd(first.as_ptr().add(lane)),
+                    );
+                    let product_b = _mm256_mul_pd(
+                        _mm256_loadu_pd(b.as_ptr().add(lane)),
+                        _mm256_loadu_pd(second.as_ptr().add(lane)),
+                    );
+                    *accumulator = _mm256_add_pd(_mm256_add_pd(*accumulator, product_a), product_b);
+                }
+            }
+        }
+        for (i, value) in pcm.into_iter().enumerate() {
+            // SAFETY: `i * 4 <= 28` inside 32-element `output`.
+            unsafe { _mm256_storeu_pd(output.as_mut_ptr().add(i * 4), value) };
         }
     }
 
@@ -327,7 +567,7 @@ mod tests {
                             .unwrap();
                     }
                     if pattern == 3 && prime != 0 {
-                        reference.overlap.fill([-0.0; 18]);
+                        reference.overlap.fill([-0.0; 32]);
                     }
                     let mut fast = reference.clone();
                     let mut actual = [0.0; 576];

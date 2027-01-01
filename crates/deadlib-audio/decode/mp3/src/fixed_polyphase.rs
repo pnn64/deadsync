@@ -853,7 +853,15 @@ pub(super) mod batch {
                 state.window_slot(low, &high, dest, true);
             }
         }
-        for (input, output) in tail_in.iter().zip(tail_out) {
+        let (pairs_in, rem_in) = tail_in.as_chunks::<2>();
+        let (pairs_out, rem_out) = tail_out.as_chunks_mut::<2>();
+        for (input, output) in pairs_in.iter().zip(pairs_out) {
+            let (low, high) = super::batch_sse41::transform_rows(input);
+            for ((low, high), dest) in low.into_iter().zip(high).zip(output) {
+                state.window_slot(low, &high, dest, true);
+            }
+        }
+        for (input, output) in rem_in.iter().zip(rem_out) {
             let mut low = [Q28(0); 16];
             let mut high = [Q28(0); 16];
             dct32(&input.map(Q28), &mut low, &mut high);
@@ -933,6 +941,20 @@ pub(super) mod batch_sse41 {
     #[target_feature(enable = "sse4.1")]
     pub(crate) fn unpack(signal: TwoSlots) -> __m128i {
         _mm_shuffle_epi32::<0x88>(signal.0)
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse4.1")]
+    pub(super) fn transform_rows(input: &[[i32; 32]; 2]) -> ([[Q28; 16]; 2], [[Q28; 16]; 2]) {
+        let (low, high) = transform(input);
+        let (mut a, mut b) = ([[Q28(0); 16]; 2], [[Q28(0); 16]; 2]);
+        for i in 0..16 {
+            a[0][i] = Q28(_mm_cvtsi128_si32(low[i].0));
+            a[1][i] = Q28(_mm_extract_epi32::<2>(low[i].0));
+            b[0][i] = Q28(_mm_cvtsi128_si32(high[i].0));
+            b[1][i] = Q28(_mm_extract_epi32::<2>(high[i].0));
+        }
+        (a, b)
     }
 
     #[inline]

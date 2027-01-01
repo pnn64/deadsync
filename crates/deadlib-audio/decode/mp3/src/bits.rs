@@ -32,6 +32,15 @@ impl<'a> BitReader<'a> {
     pub fn remaining(&self) -> usize {
         self.end - self.position
     }
+    #[inline(always)]
+    pub(crate) fn raw_parts(&self) -> (&'a [u8], usize, usize) {
+        (self.data, self.position, self.end)
+    }
+    #[inline(always)]
+    pub(crate) fn set_position(&mut self, position: usize) {
+        debug_assert!(position <= self.end);
+        self.position = position;
+    }
     /// Looks ahead in the physical buffer for a Huffman table lookup.
     /// The eventual skip or read still checks the logical part2_3 boundary.
     /// Bits beyond that boundary cannot change a complete prefix code.

@@ -176,15 +176,43 @@ impl FloatingPointDsp {
 }
 
 impl FixedPointDsp {
+    #[allow(unsafe_code)]
     fn synthesize(&mut self, channel: usize, output: &mut [f32; 576]) {
         const Q28_SCALE: f32 = 1.0 / ((1u32 << 28) as f32);
         self.synthesis[channel].process_granule(
             self.subbands.as_chunks::<32>().0,
             self.pcm.as_chunks_mut::<32>().0,
         );
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx") {
+            // SAFETY: AVX availability is verified above.
+            unsafe { q28_to_f32_avx(&self.pcm, output) };
+            return;
+        }
         for (sample, &fixed) in output.iter_mut().zip(&self.pcm) {
             *sample = (fixed as f32) * Q28_SCALE;
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx")]
+unsafe fn q28_to_f32_avx(pcm: &[i32; 576], output: &mut [f32; 576]) {
+    use core::arch::x86_64::{_mm256_cvtepi32_ps, _mm256_loadu_si256, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    const Q28_SCALE: f32 = 1.0 / ((1u32 << 28) as f32);
+    let scale = _mm256_set1_ps(Q28_SCALE);
+    let src = pcm.as_ptr();
+    let dst = output.as_mut_ptr();
+    let mut i = 0usize;
+    while i < 576 {
+        // SAFETY: `i <= 568`, so 8 elements are in bounds of both 576-element arrays.
+        unsafe {
+            let v = _mm256_loadu_si256(src.add(i).cast());
+            let f = _mm256_mul_ps(_mm256_cvtepi32_ps(v), scale);
+            _mm256_storeu_ps(dst.add(i), f);
+        }
+        i += 8;
     }
 }
 

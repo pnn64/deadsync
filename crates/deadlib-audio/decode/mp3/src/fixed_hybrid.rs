@@ -343,13 +343,26 @@ impl Hybrid {
         } else {
             usize::from(mixed)
         };
-        for band in 1..=alias_boundaries {
-            let boundary = 18 * band;
-            for i in 0..8 {
-                let a = spectrum[boundary - i - 1];
-                let b = spectrum[boundary + i];
-                spectrum[boundary - i - 1] = multiply(a, ALIAS_CS[i]) + multiply(-b, ALIAS_CA[i]);
-                spectrum[boundary + i] = multiply(b, ALIAS_CS[i]) + multiply(a, ALIAS_CA[i]);
+        #[cfg(target_arch = "x86_64")]
+        let did_avx2_alias = if alias_boundaries != 0 && crate::fixed_polyphase::has_avx2() {
+            // SAFETY: AVX2 availability is verified above.
+            unsafe { vector_long::antialias(spectrum, alias_boundaries) };
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let did_avx2_alias = false;
+        if !did_avx2_alias {
+            for band in 1..=alias_boundaries {
+                let boundary = 18 * band;
+                for i in 0..8 {
+                    let a = spectrum[boundary - i - 1];
+                    let b = spectrum[boundary + i];
+                    spectrum[boundary - i - 1] =
+                        multiply(a, ALIAS_CS[i]) + multiply(-b, ALIAS_CA[i]);
+                    spectrum[boundary + i] = multiply(b, ALIAS_CS[i]) + multiply(a, ALIAS_CA[i]);
+                }
             }
         }
         let bands = spectrum.as_chunks::<18>().0;
@@ -394,10 +407,64 @@ impl Hybrid {
 #[allow(unsafe_code)]
 mod vector_long {
     use super::{
-        DCT_IV_SCALE, Hybrid, LONG_WINDOW, Q28, SDCT, SDCT_II_SCALE, START_WINDOW, STOP_WINDOW,
+        ALIAS_CA, ALIAS_CS, DCT_IV_SCALE, Hybrid, LONG_WINDOW, Q28, SDCT, SDCT_II_SCALE,
+        START_WINDOW, STOP_WINDOW,
     };
     use crate::fixed_polyphase::batch::{FourSlots, multiply, transpose32, unpack32};
     use core::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn antialias(spectrum: &mut [Q28; 576], alias_boundaries: usize) {
+        let zero = _mm256_setzero_si256();
+        let ptr = spectrum.as_mut_ptr().cast::<i32>();
+        // SAFETY: `ALIAS_CS` and `ALIAS_CA` have 8 elements; `18 * band` is in `18..=558`.
+        unsafe {
+            let cs0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(ALIAS_CS.as_ptr().cast()));
+            let cs1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(ALIAS_CS.as_ptr().add(4).cast()));
+            let ca0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(ALIAS_CA.as_ptr().cast()));
+            let ca1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(ALIAS_CA.as_ptr().add(4).cast()));
+            for band in 1..=alias_boundaries {
+                let b = 18 * band;
+                // i = 0..4: a = [b-1, b-2, b-3, b-4], d = [b, b+1, b+2, b+3]
+                let a0_rev = _mm_shuffle_epi32::<0x1b>(_mm_loadu_si128(ptr.add(b - 4).cast()));
+                let a0 = _mm256_cvtepi32_epi64(a0_rev);
+                let d0 = _mm256_cvtepi32_epi64(_mm_loadu_si128(ptr.add(b).cast()));
+                let neg_d0 = _mm256_sub_epi32(zero, d0);
+                let na0 = _mm256_add_epi32(
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(a0, cs0)),
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(neg_d0, ca0)),
+                );
+                let nd0 = _mm256_add_epi32(
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(d0, cs0)),
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(a0, ca0)),
+                );
+                _mm_storeu_si128(
+                    ptr.add(b - 4).cast(),
+                    _mm_shuffle_epi32::<0x1b>(unpack32(FourSlots(na0))),
+                );
+                _mm_storeu_si128(ptr.add(b).cast(), unpack32(FourSlots(nd0)));
+
+                // i = 4..8: a = [b-5, b-6, b-7, b-8], d = [b+4, b+5, b+6, b+7]
+                let a1_rev = _mm_shuffle_epi32::<0x1b>(_mm_loadu_si128(ptr.add(b - 8).cast()));
+                let a1 = _mm256_cvtepi32_epi64(a1_rev);
+                let d1 = _mm256_cvtepi32_epi64(_mm_loadu_si128(ptr.add(b + 4).cast()));
+                let neg_d1 = _mm256_sub_epi32(zero, d1);
+                let na1 = _mm256_add_epi32(
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(a1, cs1)),
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(neg_d1, ca1)),
+                );
+                let nd1 = _mm256_add_epi32(
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(d1, cs1)),
+                    _mm256_srli_epi64::<28>(_mm256_mul_epi32(a1, ca1)),
+                );
+                _mm_storeu_si128(
+                    ptr.add(b - 8).cast(),
+                    _mm_shuffle_epi32::<0x1b>(unpack32(FourSlots(na1))),
+                );
+                _mm_storeu_si128(ptr.add(b + 4).cast(), unpack32(FourSlots(nd1)));
+            }
+        }
+    }
 
     #[target_feature(enable = "avx2")]
     #[inline]

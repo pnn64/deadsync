@@ -146,6 +146,38 @@ fn intensity(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+unsafe fn mid_side_q28_avx2(left: &mut [Q28; 576], right: &mut [Q28; 576]) {
+    use core::arch::x86_64::*;
+    let factor = _mm256_set1_epi32(ROOT[1].0);
+    let lp = left.as_mut_ptr().cast::<i32>();
+    let rp = right.as_mut_ptr().cast::<i32>();
+    let mut i = 0usize;
+    while i < 576 {
+        // SAFETY: `i <= 568`, so 8 `i32` (`Q28`) values are in bounds for both arrays.
+        unsafe {
+            let m = _mm256_loadu_si256(lp.add(i).cast());
+            let s = _mm256_loadu_si256(rp.add(i).cast());
+            let sum = _mm256_add_epi32(m, s);
+            let diff = _mm256_sub_epi32(m, s);
+
+            let sum_e = _mm256_srli_epi64::<28>(_mm256_mul_epi32(sum, factor));
+            let sum_o = _mm256_srli_epi64::<28>(_mm256_mul_epi32(_mm256_srli_epi64::<32>(sum), factor));
+            let out_l = _mm256_blend_epi32::<0xaa>(sum_e, _mm256_slli_epi64::<32>(sum_o));
+
+            let diff_e = _mm256_srli_epi64::<28>(_mm256_mul_epi32(diff, factor));
+            let diff_o = _mm256_srli_epi64::<28>(_mm256_mul_epi32(_mm256_srli_epi64::<32>(diff), factor));
+            let out_r = _mm256_blend_epi32::<0xaa>(diff_e, _mm256_slli_epi64::<32>(diff_o));
+
+            _mm256_storeu_si256(lp.add(i).cast(), out_l);
+            _mm256_storeu_si256(rp.add(i).cast(), out_r);
+        }
+        i += 8;
+    }
+}
+
 pub(super) fn adjust_mixed_factors(factors: &mut ScaleFactors) {
     // LSF transmitted 6 followed by 27 scalefactors. In this profile the
     // first 3 are long and the remaining 30 address short windows.
@@ -265,6 +297,13 @@ pub(super) fn stereo(
     }
     if mode == 2 {
         let [left, right] = spectra;
+        #[cfg(target_arch = "x86_64")]
+        if crate::fixed_polyphase::has_avx2() {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 availability is checked above.
+            unsafe { mid_side_q28_avx2(left, right) };
+            return Ok(());
+        }
         for (left, right) in left.iter_mut().zip(right) {
             let mid = *left;
             let side = *right;
