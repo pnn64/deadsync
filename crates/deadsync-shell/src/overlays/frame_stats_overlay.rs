@@ -1,12 +1,15 @@
 use super::{HISTOGRAM_BINS, act, frame_histogram as histogram};
-use deadlib_present::actors::{Actor, TextContent};
+use deadlib_present::actors::{Actor, SizeSpec, TextContent, VertexColorEncoding};
 use deadlib_present::cache::{TextCache, text_cache_with_capacity};
+use deadlib_render_core::{BlendMode, MeshVertex};
 use deadsync_theme::views::{FrameStatsSample, FrameStatsSummary, OverlayAnchor, OverlayStyle};
 use std::cell::RefCell;
+use std::ops::Range;
 use std::sync::Arc;
 
 const DEBUG_OVERLAY_Z: i16 = 32030;
 const TEXT_CACHE_LIMIT: usize = 1024;
+const INITIAL_OVERLAY_MESH_VERTS: usize = 128 * 8 * 6 + HISTOGRAM_BINS * 6 + 12;
 
 // Each presentation-thread readout retains a bounded key cache, its last value,
 // and a formatting buffer. The last formatted key bypasses hashing; keys with the
@@ -20,6 +23,8 @@ thread_local! {
     static DISPLAY_TEXT_CACHE: RefCell<ReadoutCache<DisplayTextKey>> = RefCell::new(ReadoutCache::new());
     static AUDIO_TEXT_CACHE: RefCell<ReadoutCache<AudioTextKey>> = RefCell::new(ReadoutCache::new());
     static COMPACT_TEXT_CACHE: RefCell<ReadoutCache<CompactTextKey>> = RefCell::new(ReadoutCache::new());
+    static OVERLAY_MESH_VERTS: RefCell<Arc<Vec<MeshVertex>>> =
+        RefCell::new(Arc::new(Vec::with_capacity(INITIAL_OVERLAY_MESH_VERTS)));
 }
 
 struct ReadoutCache<K> {
@@ -388,8 +393,54 @@ fn quad(x: f32, y: f32, w: f32, h: f32, c: [f32; 4], z: i16) -> Actor {
 }
 
 #[inline(always)]
+fn push_rect_verts(
+    verts: &mut Vec<MeshVertex>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: [f32; 4],
+) {
+    let w = w.max(0.0);
+    let h = h.max(0.0);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let x1 = x + w;
+    let y1 = y + h;
+    verts.extend_from_slice(&[
+        MeshVertex { pos: [x, y], color },
+        MeshVertex { pos: [x1, y], color },
+        MeshVertex { pos: [x1, y1], color },
+        MeshVertex { pos: [x, y], color },
+        MeshVertex { pos: [x1, y1], color },
+        MeshVertex { pos: [x, y1], color },
+    ]);
+}
+
+#[inline(always)]
+fn reusable_mesh_layer(
+    vertices: &Arc<Vec<MeshVertex>>,
+    range: Range<usize>,
+    z: i16,
+) -> Actor {
+    Actor::ReusableMesh {
+        align: [0.0, 0.0],
+        offset: [0.0, 0.0],
+        size: [SizeSpec::Px(0.0), SizeSpec::Px(0.0)],
+        tint: [1.0, 1.0, 1.0, 1.0],
+        vertex_color_encoding: VertexColorEncoding::Float,
+        vertices: Arc::clone(vertices),
+        vertex_range: Some(range),
+        visible: true,
+        blend: BlendMode::Alpha,
+        z,
+    }
+}
+
+#[inline(always)]
 fn segment(
-    actors: &mut Vec<Actor>,
+    verts: &mut Vec<MeshVertex>,
     x: f32,
     baseline: f32,
     drawn: &mut f32,
@@ -406,22 +457,14 @@ fn segment(
         return;
     }
     let top = baseline - *drawn - h;
-    actors.push(quad(
-        x,
-        top,
-        col_w,
-        h,
-        [rgb[0], rgb[1], rgb[2], 0.95],
-        DEBUG_OVERLAY_Z + 1,
-    ));
+    push_rect_verts(verts, x, top, col_w, h, [rgb[0], rgb[1], rgb[2], 0.95]);
     *drawn += h;
 }
 
-fn build_graph(
-    actors: &mut Vec<Actor>,
+fn build_graph_bars(
+    verts: &mut Vec<MeshVertex>,
     samples: &[FrameStatsSample],
     scale_us: u32,
-    target_frame_us: u32,
     bounds: [f32; 4],
 ) {
     let [gx, gy, gw, gh] = bounds;
@@ -429,7 +472,6 @@ fn build_graph(
     let n = samples.len().max(1);
     let col_w = gw / n as f32;
     let px_per_us = gh / scale_us.max(1) as f32;
-    let spike_us = scale_us.max(1) * 2 / 3;
 
     for (i, s) in samples.iter().enumerate() {
         if s.is_empty() {
@@ -437,124 +479,49 @@ fn build_graph(
         }
         let x = (i as f32).mul_add(col_w, gx);
         let mut drawn = 0.0f32;
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.idle_us(),
-            [px_per_us, col_w],
-            COLOR_IDLE,
-        );
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.maintenance_us,
-            [px_per_us, col_w],
-            COLOR_MAINTENANCE,
-        );
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.input_us,
-            [px_per_us, col_w],
-            COLOR_INPUT,
-        );
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.update_us,
-            [px_per_us, col_w],
-            COLOR_UPDATE,
-        );
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.compose_us,
-            [px_per_us, col_w],
-            COLOR_COMPOSE,
-        );
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.upload_us,
-            [px_per_us, col_w],
-            COLOR_UPLOAD,
-        );
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.draw_us,
-            [px_per_us, col_w],
-            COLOR_DRAW,
-        );
-        segment(
-            actors,
-            x,
-            baseline,
-            &mut drawn,
-            s.gpu_wait_us,
-            [px_per_us, col_w],
-            COLOR_GPU_WAIT,
-        );
+        segment(verts, x, baseline, &mut drawn, s.idle_us(), [px_per_us, col_w], COLOR_IDLE);
+        segment(verts, x, baseline, &mut drawn, s.maintenance_us, [px_per_us, col_w], COLOR_MAINTENANCE);
+        segment(verts, x, baseline, &mut drawn, s.input_us, [px_per_us, col_w], COLOR_INPUT);
+        segment(verts, x, baseline, &mut drawn, s.update_us, [px_per_us, col_w], COLOR_UPDATE);
+        segment(verts, x, baseline, &mut drawn, s.compose_us, [px_per_us, col_w], COLOR_COMPOSE);
+        segment(verts, x, baseline, &mut drawn, s.upload_us, [px_per_us, col_w], COLOR_UPLOAD);
+        segment(verts, x, baseline, &mut drawn, s.draw_us, [px_per_us, col_w], COLOR_DRAW);
+        segment(verts, x, baseline, &mut drawn, s.gpu_wait_us, [px_per_us, col_w], COLOR_GPU_WAIT);
+    }
+}
 
+fn build_graph_markers(
+    verts: &mut Vec<MeshVertex>,
+    samples: &[FrameStatsSample],
+    scale_us: u32,
+    bounds: [f32; 4],
+) {
+    let [gx, gy, gw, gh] = bounds;
+    let n = samples.len().max(1);
+    let col_w = gw / n as f32;
+    let marker_w = col_w.max(1.0);
+    let spike_us = scale_us.max(1) * 2 / 3;
+
+    for (i, s) in samples.iter().enumerate() {
+        if s.is_empty() {
+            continue;
+        }
         // Event markers (osu! GC-marker analog): a full-height vertical line on frames
         // where the display clock is actively catching up, or that spiked well past scale.
         if s.catching_up {
-            actors.push(quad(
-                x,
-                gy,
-                col_w.max(1.0),
-                gh,
-                COLOR_MARKER_CATCHUP,
-                DEBUG_OVERLAY_Z + 2,
-            ));
+            let x = (i as f32).mul_add(col_w, gx);
+            push_rect_verts(verts, x, gy, marker_w, gh, COLOR_MARKER_CATCHUP);
         } else if s.frame_us >= spike_us {
-            actors.push(quad(
-                x,
-                gy,
-                col_w.max(1.0),
-                gh,
-                COLOR_MARKER_SPIKE,
-                DEBUG_OVERLAY_Z + 2,
-            ));
+            let x = (i as f32).mul_add(col_w, gx);
+            push_rect_verts(verts, x, gy, marker_w, gh, COLOR_MARKER_SPIKE);
         }
     }
-
-    // osu!-style fixed reference lines: the monitor's target frame time and twice it.
-    // Drawn last so they sit above the bars and markers; skipped if off the graph.
-    ref_line(
-        actors,
-        target_frame_us,
-        scale_us,
-        [gx, baseline, gw, gh],
-        COLOR_REF_TARGET,
-    );
-    ref_line(
-        actors,
-        target_frame_us.saturating_mul(2),
-        scale_us,
-        [gx, baseline, gw, gh],
-        COLOR_REF_DOUBLE,
-    );
 }
 
 /// Draw a horizontal reference line at `value_us` over the graph, if it falls on-scale.
 #[inline]
 fn ref_line(
-    actors: &mut Vec<Actor>,
+    verts: &mut Vec<MeshVertex>,
     value_us: u32,
     scale_us: u32,
     bounds: [f32; 4],
@@ -566,11 +533,11 @@ fn ref_line(
     let [gx, baseline, gw, gh] = bounds;
     let px_per_us = gh / scale_us.max(1) as f32;
     let y = (value_us as f32).mul_add(-px_per_us, baseline);
-    actors.push(quad(gx, y - 0.5, gw, 1.0, color, DEBUG_OVERLAY_Z + 3));
+    push_rect_verts(verts, gx, y - 0.5, gw, 1.0, color);
 }
 
 fn build_histogram(
-    actors: &mut Vec<Actor>,
+    verts: &mut Vec<MeshVertex>,
     samples: &[FrameStatsSample],
     bin_width_us: u32,
     hx: f32,
@@ -583,20 +550,14 @@ fn build_histogram(
     let peak = bins.iter().copied().max().unwrap_or(0).max(1) as f32;
     let baseline = hy + hh;
     let col_w = hw / HISTOGRAM_BINS as f32;
+    let bar_w = col_w - 0.5;
     for (i, &count) in bins.iter().enumerate() {
         if count == 0 {
             continue;
         }
         let h = (count as f32 / peak) * hh;
         let x = (i as f32).mul_add(col_w, hx);
-        actors.push(quad(
-            x,
-            baseline - h,
-            col_w - 0.5,
-            h,
-            COLOR_HIST,
-            DEBUG_OVERLAY_Z + 1,
-        ));
+        push_rect_verts(verts, x, baseline - h, bar_w, h, COLOR_HIST);
     }
 }
 
@@ -993,7 +954,7 @@ fn push_with_text_storage(
         screen_w,
         screen_h,
     );
-    actors.reserve(samples.len() * 7 + HISTOGRAM_BINS + 16);
+    actors.reserve(12);
 
     // Panel background behind the graph.
     actors.push(quad(
@@ -1015,29 +976,92 @@ fn push_with_text_storage(
         ));
     }
 
-    build_graph(
-        actors,
-        samples,
-        scale_us,
-        summary.target_frame_us,
-        [
+    let graph_bounds = [
+        layout.graph_x,
+        layout.graph_y,
+        layout.graph_w,
+        layout.graph_h,
+    ];
+    let graph_baseline = layout.graph_y + layout.graph_h;
+    OVERLAY_MESH_VERTS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if Arc::get_mut(&mut *slot).is_none() {
+            *slot = Arc::new(Vec::with_capacity(
+                samples
+                    .len()
+                    .saturating_mul(54)
+                    .saturating_add(HISTOGRAM_BINS * 6 + 12),
+            ));
+        }
+        let verts = Arc::get_mut(&mut *slot).expect("unique overlay mesh buffer");
+        verts.clear();
+
+        let bars_start = 0;
+        build_graph_bars(verts, samples, scale_us, graph_bounds);
+        if layout.hist_h > 0.0 {
+            build_histogram(
+                verts,
+                samples,
+                bin_width_us,
+                layout.hist_x,
+                layout.hist_y,
+                layout.hist_w,
+                layout.hist_h,
+            );
+        }
+        let bars_end = verts.len();
+
+        let markers_start = bars_end;
+        build_graph_markers(verts, samples, scale_us, graph_bounds);
+        let markers_end = verts.len();
+
+        // osu!-style fixed reference lines: the monitor's target frame time and twice it.
+        // Drawn last so they sit above the bars and markers; skipped if off the graph.
+        let refs_start = markers_end;
+        let ref_bounds = [
             layout.graph_x,
-            layout.graph_y,
+            graph_baseline,
             layout.graph_w,
             layout.graph_h,
-        ],
-    );
-    if layout.hist_h > 0.0 {
-        build_histogram(
-            actors,
-            samples,
-            bin_width_us,
-            layout.hist_x,
-            layout.hist_y,
-            layout.hist_w,
-            layout.hist_h,
+        ];
+        ref_line(
+            verts,
+            summary.target_frame_us,
+            scale_us,
+            ref_bounds,
+            COLOR_REF_TARGET,
         );
-    }
+        ref_line(
+            verts,
+            summary.target_frame_us.saturating_mul(2),
+            scale_us,
+            ref_bounds,
+            COLOR_REF_DOUBLE,
+        );
+        let refs_end = verts.len();
+
+        if bars_end > bars_start {
+            actors.push(reusable_mesh_layer(
+                &slot,
+                bars_start..bars_end,
+                DEBUG_OVERLAY_Z + 1,
+            ));
+        }
+        if markers_end > markers_start {
+            actors.push(reusable_mesh_layer(
+                &slot,
+                markers_start..markers_end,
+                DEBUG_OVERLAY_Z + 2,
+            ));
+        }
+        if refs_end > refs_start {
+            actors.push(reusable_mesh_layer(
+                &slot,
+                refs_start..refs_end,
+                DEBUG_OVERLAY_Z + 3,
+            ));
+        }
+    });
 
     if compact {
         // Compact: a single inline readout beside the small graph (mirrored when right-anchored).
@@ -1114,30 +1138,76 @@ mod tests {
 
     #[test]
     fn ref_line_clips_off_scale_values() {
-        let mut actors = Vec::new();
-        // Target above the graph scale draws nothing; on-scale draws one line quad.
+        let mut verts = Vec::new();
+        // Target above the graph scale draws nothing; on-scale draws one line quad (6 vertices).
         ref_line(
-            &mut actors,
+            &mut verts,
             40_000,
             20_000,
             [0.0, 100.0, 200.0, 100.0],
             COLOR_REF_TARGET,
         );
         assert!(
-            actors.is_empty(),
+            verts.is_empty(),
             "off-scale reference line should be skipped"
         );
         ref_line(
-            &mut actors,
+            &mut verts,
             16_700,
             33_400,
             [0.0, 100.0, 200.0, 100.0],
             COLOR_REF_TARGET,
         );
         assert_eq!(
-            actors.len(),
-            1,
-            "on-scale reference line should draw one quad"
+            verts.len(),
+            6,
+            "on-scale reference line should draw one quad (6 triangle vertices)"
+        );
+    }
+
+    #[test]
+    fn overlay_batches_graph_and_histogram_into_reusable_meshes() {
+        let samples: Vec<FrameStatsSample> = (0..128)
+            .map(|i| FrameStatsSample {
+                host_nanos: 1 + i as u64,
+                frame_us: if i % 16 == 0 { 25_000 } else { 16_667 },
+                maintenance_us: 300,
+                input_us: 200,
+                update_us: 600,
+                compose_us: 900,
+                upload_us: 400,
+                draw_us: 800,
+                gpu_wait_us: 2_000,
+                catching_up: i == 5,
+                ..FrameStatsSample::empty()
+            })
+            .collect();
+        let mut actors = Vec::new();
+        push(
+            &mut actors,
+            &samples,
+            sample_summary(),
+            OverlayAnchor::TopLeft,
+            false,
+            OverlayStyle::Detailed,
+            [854.0, 480.0],
+        );
+        // 3 panel bg quads + 3 ReusableMesh layers (bars+hist, markers, ref lines) + 5 text cells = 11 actors.
+        assert_eq!(actors.len(), 11);
+        let mesh_zs: Vec<i16> = actors
+            .iter()
+            .filter_map(|actor| match actor {
+                Actor::ReusableMesh { z, vertex_range: Some(r), .. } if !r.is_empty() => Some(*z),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mesh_zs,
+            vec![
+                DEBUG_OVERLAY_Z + 1,
+                DEBUG_OVERLAY_Z + 2,
+                DEBUG_OVERLAY_Z + 3
+            ]
         );
     }
 
