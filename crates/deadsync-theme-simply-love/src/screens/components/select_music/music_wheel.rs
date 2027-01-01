@@ -157,6 +157,23 @@ pub(crate) struct WheelBgLayout {
     mode: SelectMusicSongSelectBgMode,
 }
 
+#[inline(always)]
+pub(crate) fn visible_slots_mask(position_offset_from_selection: f32) -> u32 {
+    let mut visible_slots = 0u32;
+    for slot in 0..NUM_WHEEL_SLOTS {
+        let offset = slot as isize - CENTER_WHEEL_SLOT_INDEX as isize;
+        if (offset as f32 + position_offset_from_selection).abs() <= WHEEL_DRAW_RADIUS {
+            visible_slots |= 1 << slot;
+        }
+    }
+    visible_slots
+}
+
+#[inline(always)]
+pub(crate) fn slot_spacing() -> f32 {
+    screen_height() / (NUM_VISIBLE_WHEEL_ITEMS as f32)
+}
+
 pub(crate) fn wheel_bg_layout(
     content_generation: u64,
     entry_count: usize,
@@ -164,15 +181,11 @@ pub(crate) fn wheel_bg_layout(
     position_offset_from_selection: f32,
     mode: SelectMusicSongSelectBgMode,
 ) -> WheelBgLayout {
-    let mut visible_slots = 0;
-    if entry_count != 0 && mode != SelectMusicSongSelectBgMode::Off {
-        for slot in 0..NUM_WHEEL_SLOTS {
-            let offset = slot as isize - CENTER_WHEEL_SLOT_INDEX as isize;
-            if (offset as f32 + position_offset_from_selection).abs() <= WHEEL_DRAW_RADIUS {
-                visible_slots |= 1 << slot;
-            }
-        }
-    }
+    let visible_slots = if entry_count != 0 && mode != SelectMusicSongSelectBgMode::Off {
+        visible_slots_mask(position_offset_from_selection)
+    } else {
+        0
+    };
     WheelBgLayout {
         content_generation,
         selected_index,
@@ -944,6 +957,77 @@ pub(crate) fn push_moving(
     clock: &PulseClock,
     moving: &mut Moving<Pulse>,
 ) {
+    let visible_slots = visible_slots_mask(p.position_offset_from_selection);
+    push_slots_internal(
+        actors,
+        p,
+        visible_slots,
+        p.position_offset_from_selection,
+        clock,
+        moving,
+    );
+    push_selection_highlight(actors, p.runtime, clock, moving);
+}
+
+/// Pushes only the moving wheel slots for `visible_slots` at zero vertical
+/// offset so a parent `RetainedFrame` can translate them smoothly while easing.
+pub(crate) fn push_moving_slots(
+    actors: &mut Vec<Actor>,
+    p: &MusicWheelParams,
+    visible_slots: u32,
+    clock: &PulseClock,
+    moving: &mut Moving<Pulse>,
+) {
+    push_slots_internal(actors, p, visible_slots, 0.0, clock, moving);
+}
+
+/// Pushes the stationary center selection highlight overlay (`z = 62`).
+pub(crate) fn push_selection_highlight(
+    actors: &mut Vec<Actor>,
+    runtime: &MusicWheelRuntimeView,
+    clock: &PulseClock,
+    moving: &mut Moving<Pulse>,
+) {
+    const WHEEL_WIDTH_DIVISOR: f32 = 2.125;
+    let [p1_joined, p2_joined] = runtime.joined;
+    let sl_shift = widescale(28.0, 33.0);
+    let highlight_w: f32 = screen_width() / WHEEL_WIDTH_DIVISOR;
+    let highlight_left_world: f32 = screen_center_x() + sl_shift;
+    let item_h_colored: f32 = slot_spacing() - 1.0;
+    let center_y: f32 = screen_center_y();
+    let selected_runtime = &runtime.slots[CENTER_WHEEL_SLOT_INDEX];
+    let selected_is_favorite = (p1_joined && selected_runtime.sides[0].favorite)
+        || (p2_joined && selected_runtime.sides[1].favorite);
+    let highlight = Pulse::Highlight {
+        favorite: selected_is_favorite,
+    };
+    let highlight_col = highlight.color(clock);
+    moving.next(actors, highlight);
+    actors.push(act!(quad:
+        align(0.0, 0.5):
+        xy(highlight_left_world, center_y):
+        zoomto(highlight_w, item_h_colored):
+        diffuse(highlight_col[0], highlight_col[1], highlight_col[2], highlight_col[3]):
+        z(62)
+    ));
+}
+
+#[inline(always)]
+pub(crate) fn selected_slot_is_favorite(runtime: &MusicWheelRuntimeView) -> bool {
+    let [p1_joined, p2_joined] = runtime.joined;
+    let selected_runtime = &runtime.slots[CENTER_WHEEL_SLOT_INDEX];
+    (p1_joined && selected_runtime.sides[0].favorite)
+        || (p2_joined && selected_runtime.sides[1].favorite)
+}
+
+fn push_slots_internal(
+    actors: &mut Vec<Actor>,
+    p: &MusicWheelParams,
+    visible_slots: u32,
+    y_slot_offset: f32,
+    clock: &PulseClock,
+    moving: &mut Moving<Pulse>,
+) {
     actors.reserve(WHEEL_ACTOR_CAPACITY);
     let translated_titles = p.runtime.translated_titles;
     let song_bg_alpha = if p.runtime.song_bg_dimmed { 0.5 } else { 1.0 };
@@ -1013,11 +1097,11 @@ pub(crate) fn push_moving(
 
     if num_entries > 0 {
         for i_slot in 0..NUM_WHEEL_SLOTS {
-            let offset_from_center = i_slot as isize - CENTER_WHEEL_SLOT_INDEX as isize;
-            let offset_from_center_f = offset_from_center as f32 + p.position_offset_from_selection;
-            if offset_from_center_f.abs() > WHEEL_DRAW_RADIUS {
+            if (visible_slots & (1 << i_slot)) == 0 {
                 continue;
             }
+            let offset_from_center = i_slot as isize - CENTER_WHEEL_SLOT_INDEX as isize;
+            let offset_from_center_f = offset_from_center as f32 + y_slot_offset;
             let y_center_item = offset_from_center_f.mul_add(slot_spacing, center_y);
             let list_index = wheel_entry_index(p.selected_index, offset_from_center, num_entries);
 
@@ -1652,11 +1736,11 @@ pub(crate) fn push_moving(
         let text_color = color::decorative_rgba(0); // Red
 
         for i_slot in 0..NUM_WHEEL_SLOTS {
-            let offset_from_center = i_slot as isize - CENTER_WHEEL_SLOT_INDEX as isize;
-            let offset_from_center_f = offset_from_center as f32 + p.position_offset_from_selection;
-            if offset_from_center_f.abs() > WHEEL_DRAW_RADIUS {
+            if (visible_slots & (1 << i_slot)) == 0 {
                 continue;
             }
+            let offset_from_center = i_slot as isize - CENTER_WHEEL_SLOT_INDEX as isize;
+            let offset_from_center_f = offset_from_center as f32 + y_slot_offset;
             let y_center_item = offset_from_center_f.mul_add(slot_spacing, center_y);
 
             // Use pack header colors for the empty state
@@ -1694,23 +1778,6 @@ pub(crate) fn push_moving(
             ));
         }
     }
-
-    // Selection highlight overlay (Simply Love: Graphics/MusicWheel highlight.lua + [MusicWheel] HighlightOnCommand)
-    let selected_runtime = &p.runtime.slots[CENTER_WHEEL_SLOT_INDEX];
-    let selected_is_favorite = (p1_joined && selected_runtime.sides[0].favorite)
-        || (p2_joined && selected_runtime.sides[1].favorite);
-    let highlight = Pulse::Highlight {
-        favorite: selected_is_favorite,
-    };
-    let highlight_col = highlight.color(clock);
-    moving.next(actors, highlight);
-    actors.push(act!(quad:
-        align(0.0, 0.5):
-        xy(highlight_left_world, center_y):
-        zoomto(highlight_w, item_h_colored):
-        diffuse(highlight_col[0], highlight_col[1], highlight_col[2], highlight_col[3]):
-        z(62)
-    ));
 }
 
 #[must_use]

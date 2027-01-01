@@ -310,10 +310,49 @@ fn row_display_position(
     (y, (alpha * pane_alpha).clamp(0.0, 1.0))
 }
 
+thread_local! {
+    static SEARCH_HINT_CACHE: RefCell<Option<(u64, Arc<str>)>> = const { RefCell::new(None) };
+    static HOLD_PREVIEW_WIDTH_CACHE: RefCell<[(u64, Option<Arc<str>>, f32); 2]> =
+        const { RefCell::new([(0, None, 128.0), (0, None, 128.0)]) };
+}
+
+fn cached_search_hint() -> Arc<str> {
+    let revision = crate::i18n::revision();
+    SEARCH_HINT_CACHE.with_borrow_mut(|slot| {
+        if let Some((cached_rev, text)) = slot.as_ref()
+            && *cached_rev == revision
+        {
+            return Arc::clone(text);
+        }
+        let text = tr("PlayerOptions", "SettingSearchHint");
+        *slot = Some((revision, Arc::clone(&text)));
+        text
+    })
+}
+
+fn cached_hold_preview_width(texture: &Arc<str>, slot_idx: usize) -> f32 {
+    let generation = deadlib_assets::texture_registry_generation();
+    HOLD_PREVIEW_WIDTH_CACHE.with_borrow_mut(|slots| {
+        let slot = &mut slots[slot_idx.min(1)];
+        if slot.0 == generation
+            && slot
+                .1
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, texture))
+        {
+            return slot.2;
+        }
+        let width = deadlib_assets::texture_dims(texture.as_ref())
+            .map_or(128.0, |meta| meta.w.max(1) as f32);
+        *slot = (generation, Some(Arc::clone(texture)), width);
+        width
+    })
+}
+
 // The keyboard-only setting search puts its own instructions in the overlay.
 fn push_search_hint(actors: &mut Vec<Actor>, state: &State) {
     if state.policy.keyboard_features && !state.search.is_open() {
-        let search_hint = tr("PlayerOptions", "SettingSearchHint");
+        let search_hint = cached_search_hint();
         actors.push(act!(text:
             font("miso"): settext(search_hint):
             align(1.0, 0.5): xy(screen_width() - 10.0, 16.0):
@@ -329,7 +368,7 @@ pub fn push_actors(
     asset_manager: &dyn AssetView,
     visual_policy: crate::views::SimplyLoveVisualPolicyView,
 ) {
-    actors.reserve(64);
+    actors.reserve(192);
     let active = state.active;
     let show_p2 = active[P1] && active[P2];
     let pane_alpha = state.pane_transition.alpha();
@@ -690,7 +729,7 @@ pub(super) fn revealed_text(
 }
 
 pub fn get_actors(state: &State, asset_manager: &dyn AssetView) -> Vec<Actor> {
-    let mut actors = Vec::with_capacity(64);
+    let mut actors = Vec::with_capacity(192);
     push_actors(
         &mut actors,
         state,
@@ -780,24 +819,18 @@ pub(super) const fn cursor_stack_y(active: [bool; PLAYER_SLOTS], player_idx: usi
 
 /// Resolve the texture key for a player's currently-selected choice
 /// from a fixed list of texture choices, returning `None` for "None".
+#[inline(always)]
 pub(super) fn select_preview_texture<'a>(
     row: &Row,
     player_idx: usize,
     choices: &'a [deadlib_assets::TextureChoice],
 ) -> Option<&'a Arc<str>> {
-    choices
-        .get(row.selected_choice_index[player_idx])
-        .and_then(|choice| {
-            if choice.key.eq_ignore_ascii_case("None") {
-                None
-            } else {
-                deadsync_assets::textures::resolve_texture_choice_entry(
-                    Some(choice.key.as_ref()),
-                    choices,
-                )
-                .map(|choice| &choice.key)
-            }
-        })
+    let choice = choices.get(row.selected_choice_index[player_idx])?;
+    if choice.key.eq_ignore_ascii_case("None") {
+        None
+    } else {
+        Some(&choice.key)
+    }
 }
 
 /// Project a bitmask row's stored bits into choice-index bits for underlining.
@@ -1053,7 +1086,7 @@ pub(super) fn draw_inline_choices(
         );
     }
     // Draw the 4-sided cursor ring around the selected option when this rc.row is rc.fc.active.
-    if !widths.is_empty() {
+    if rc.is_active && !widths.is_empty() {
         draw_cursor_ring(actors, rc.fc.state, rc.fc.active, rc.item_idx, rc.a);
     }
     // Draw each option's text (rc.fc.active rc.row: all white; inactive: #808080)
@@ -1253,7 +1286,9 @@ fn draw_cached_value_text(actors: &mut Vec<Actor>, rc: &RowCtx, primary_player_i
             z(Z_ROW_FOREGROUND)
         ));
     }
-    draw_cursor_ring(actors, rc.fc.state, rc.fc.active, rc.item_idx, rc.a);
+    if rc.is_active {
+        draw_cursor_ring(actors, rc.fc.state, rc.fc.active, rc.item_idx, rc.a);
+    }
 }
 
 fn draw_judgment_preview(actors: &mut Vec<Actor>, rc: &PreviewCtx, primary_player_idx: usize) {
@@ -1300,37 +1335,42 @@ fn draw_hold_preview(actors: &mut Vec<Actor>, rc: &PreviewCtx, primary_player_id
                 deadsync_assets::textures::hold_judgment_texture_choices(),
             )
         };
-        let draw_hold_preview = |texture: &Arc<str>, center_x: f32, actors: &mut Vec<Actor>| {
-            let zoom = JUDGMENT_PREVIEW_ZOOM;
-            let tex_w = deadlib_assets::texture_dims(texture.as_ref())
-                .map_or(128.0, |meta| meta.w.max(1) as f32);
-            let center_offset = tex_w * zoom * 0.4;
+        let draw_hold_preview =
+            |texture: &Arc<str>, center_x: f32, slot_idx: usize, actors: &mut Vec<Actor>| {
+                let zoom = JUDGMENT_PREVIEW_ZOOM;
+                let tex_w = cached_hold_preview_width(texture, slot_idx);
+                let center_offset = tex_w * zoom * 0.4;
 
-            actors.push(act!(sprite(texture):
-                align(0.5, 0.5):
-                xy(center_x - center_offset, rc.current_row_y):
-                setstate(0):
-                zoom(zoom):
-                diffuse(1.0, 1.0, 1.0, rc.a):
-                z(Z_ROW_PREVIEW)
-            ));
-            actors.push(act!(sprite(texture):
-                align(0.5, 0.5):
-                xy(center_x + center_offset, rc.current_row_y):
-                setstate(1):
-                zoom(zoom):
-                diffuse(1.0, 1.0, 1.0, rc.a):
-                z(Z_ROW_PREVIEW)
-            ));
-        };
+                actors.push(act!(sprite(texture):
+                    align(0.5, 0.5):
+                    xy(center_x - center_offset, rc.current_row_y):
+                    setstate(0):
+                    zoom(zoom):
+                    diffuse(1.0, 1.0, 1.0, rc.a):
+                    z(Z_ROW_PREVIEW)
+                ));
+                actors.push(act!(sprite(texture):
+                    align(0.5, 0.5):
+                    xy(center_x + center_offset, rc.current_row_y):
+                    setstate(1):
+                    zoom(zoom):
+                    diffuse(1.0, 1.0, 1.0, rc.a):
+                    z(Z_ROW_PREVIEW)
+                ));
+            };
         if let Some(texture) = texture_for(primary_player_idx) {
-            draw_hold_preview(texture, rc.preview_x[primary_player_idx], &mut *actors);
+            draw_hold_preview(
+                texture,
+                rc.preview_x[primary_player_idx],
+                primary_player_idx,
+                &mut *actors,
+            );
         }
         if rc.both_sides()
             && primary_player_idx != P2
             && let Some(texture) = texture_for(P2)
         {
-            draw_hold_preview(texture, rc.preview_x[P2], &mut *actors);
+            draw_hold_preview(texture, rc.preview_x[P2], P2, &mut *actors);
         }
     }
 }

@@ -87,7 +87,13 @@ pub fn push_actors(
         stage_number,
         visual_policy,
     );
-    push_cdtitle(actors, state, asset_manager);
+    push_cdtitle(
+        &mut panels.cdtitle_dims,
+        actors,
+        state,
+        asset_manager,
+        screen.textures_revision(),
+    );
     push_music_rate_banner(actors, state.session.music_rate);
     if state.policy.media.show_folder_stats {
         panels.folder_stats.push(
@@ -131,16 +137,27 @@ pub fn push_actors(
     );
 
     let selection_animation_beat = selection_anim_beat(state);
-    push_wheel_panel(
-        &mut panels.wheel,
+    let wheel_clock =
+        music_wheel::PulseClock::at(state.selection_animation_timer, selection_animation_beat);
+    push_steps_panel(&mut panels.steps, actors, state, screen, selection, &wheel_clock);
+    push_wheel_slots_panel(
+        &mut panels.wheel_slots,
         actors,
         state,
         screen,
         selection,
         selection_animation_beat,
+        &wheel_clock,
     );
     push_sl_select_music_wheel_cascade_mask(actors, state.selection_animation_timer);
-    push_scoreboxes(actors, state, charts);
+    push_scoreboxes(
+        actors,
+        state,
+        charts,
+        screen,
+        &mut panels.scorebox_plans,
+        &mut panels.scoreboxes,
+    );
     push_difficulty_arrows(actors, state, selection_animation_beat);
 
     push_select_music_overlays(actors, state, asset_manager, visual_policy, true, None);
@@ -279,28 +296,24 @@ pub(in crate::screens::select_music) fn banner_layout() -> [f32; 3] {
     }
 }
 
-pub(in crate::screens::select_music) fn push_cdtitle(actors: &mut Vec<Actor>, state: &State, asset_manager: &dyn AssetView) {
+pub(in crate::screens::select_music) fn push_cdtitle(
+    cdtitle_dims: &mut CdTitleDimsCache,
+    actors: &mut Vec<Actor>,
+    state: &State,
+    asset_manager: &dyn AssetView,
+    asset_revision: u64,
+) {
     let [banner_zoom, banner_cx, banner_cy] = banner_layout();
     if state.policy.media.show_cdtitles
         && let Some(cdtitle_key) = state.current_cdtitle_key.as_ref()
-        && asset_manager.has_texture_key(cdtitle_key)
-        && let Some(tex) = deadlib_assets::texture_dims(cdtitle_key)
+        && let Some((unscaled_zoom, total_frames)) =
+            cdtitle_dims.resolve(asset_manager, asset_revision, cdtitle_key)
     {
-        let (cols, rows) = deadlib_assets::sprite_sheet_dims(cdtitle_key);
-        let cols = cols.max(1);
-        let rows = rows.max(1);
-        let frame_w = (tex.w.max(1) as f32) / cols as f32;
-        let frame_h = (tex.h.max(1) as f32) / rows as f32;
-        let dim1 = frame_w.max(frame_h);
-        let dim2 = frame_w.min(frame_h).max(1.0);
-        let ratio = (dim1 / dim2).max(CDTITLE_RATIO_MIN);
-        let to_scale = dim1.max(1.0);
         let cdtitle_x = CDTITLE_OFFSET_X.mul_add(banner_zoom, banner_cx);
         let cdtitle_y = CDTITLE_OFFSET_Y.mul_add(banner_zoom, banner_cy);
-        let cdtitle_zoom = (CDTITLE_ZOOM_BASE / to_scale) * ratio * banner_zoom;
+        let cdtitle_zoom = unscaled_zoom * banner_zoom;
         let cdtitle_rot =
             360.0 * (state.cdtitle_spin_elapsed / CDTITLE_SPIN_SECONDS).clamp(0.0, 1.0);
-        let total_frames = cols.saturating_mul(rows).max(1);
         let cdtitle_frame = if total_frames > 1 {
             ((state.cdtitle_anim_elapsed / CDTITLE_FRAME_DELAY_SECONDS)
                 .floor()
@@ -400,6 +413,22 @@ pub(in crate::screens::select_music) fn push_chart_panels_panel(
     };
     let markers = displayed.map(|chart| preview_marker(chart, preview_sec, chart_panel_width()));
     let solo_side = solo_runtime_side(state.session.play_style, state.session.player_side);
+    let expanded = step_artist_expanded(state);
+    let cycle_elapsed = state.session_elapsed - state.step_artist_cycle_base;
+    let step_artist_cycle_slot = |chart: Option<&ChartData>| -> Option<usize> {
+        let (_, count) = step_artist_values(chart?);
+        (count > 1).then(|| step_artist_cycle(cycle_elapsed) % count)
+    };
+    let step_artist_cycle = if expanded {
+        [None, None]
+    } else if state.session.play_style.is_versus() {
+        [
+            step_artist_cycle_slot(charts[0]),
+            step_artist_cycle_slot(charts[1]),
+        ]
+    } else {
+        [step_artist_cycle_slot(charts[0]), None]
+    };
     let input = ChartPanelsInput {
         screen,
         selection,
@@ -410,7 +439,7 @@ pub(in crate::screens::select_music) fn push_chart_panels_panel(
         random_bpm_cycle: charts[0]
             .is_some_and(|chart| matches!(chart.display_bpm, Some(ChartDisplayBpm::Random)))
             .then(|| random_bpm_cycle(state.session_elapsed)),
-        step_artist_cycle: step_artist_cycle(state.session_elapsed - state.step_artist_cycle_base),
+        step_artist_cycle,
         displayed_charts: displayed
             .map(|chart| chart.map(|chart| (address(&*chart.song), chart.chart_ix))),
         graphs: graphs.map(|graph| graph.as_deref().map_or(0, address)),
@@ -456,22 +485,19 @@ pub(in crate::screens::select_music) fn push_chart_panels_panel(
 }
 
 
-pub(in crate::screens::select_music) fn push_wheel_panel(
-    panel: &mut Panel<WheelInput, WheelHold, music_wheel::Pulse>,
+pub(in crate::screens::select_music) fn push_steps_panel(
+    panel: &mut Panel<StepsPanelInput, StepsPanelHold, music_wheel::Pulse>,
     actors: &mut Vec<Actor>,
     state: &State,
     screen: PanelScreen,
     selection: PanelSelection,
-    selection_animation_beat: f32,
+    clock: &music_wheel::PulseClock,
 ) {
-    let expanded = [&state.expanded_series_name, &state.expanded_pack_name];
-    let input = WheelInput {
+    let input = StepsPanelInput {
         screen,
         selection,
-        session: state.session,
-        presentation: state.policy.presentation,
-        policy: state.policy.wheel,
-        song_select_bg_mode: state.policy.media.song_select_bg_mode,
+        play_style: state.session.play_style,
+        difficulty_color_scheme: state.policy.presentation.difficulty_color_scheme,
         active_color_index: state.active_color_index,
         machine_font: state.policy.machine_font,
         chart_cache: (
@@ -483,37 +509,23 @@ pub(in crate::screens::select_music) fn push_wheel_panel(
                 .map_or(0, |edits| edits.indices.len()),
         ),
         selected_steps: [state.selected_steps_index, state.p2_selected_steps_index],
-        offset_from_selection: state.wheel_offset_from_selection,
-        sort_mode: state.sort_mode,
-        runtime_revision: state.music_wheel_revision,
-        item_bg_revision: state.wheel_item_bg_revision,
-        expanded: expanded.map(|name| name.as_deref().map_or(0, address)),
-        // Names only ever leave this set while the screen is open.
-        new_packs: state.new_pack_names.len(),
+        selected_is_favorite: music_wheel::selected_slot_is_favorite(&state.music_wheel),
     };
-    let clock =
-        music_wheel::PulseClock::at(state.selection_animation_timer, selection_animation_beat);
     panel.push(
         actors,
         input,
-        || {
-            (
-                [focused_song(state).cloned(), state.cached_song.clone()],
-                expanded.map(Clone::clone),
-            )
-        },
+        || [focused_song(state).cloned(), state.cached_song.clone()],
         |actors, moving| {
-            push_steps_and_wheel(actors, moving, state, selection_animation_beat, &clock);
+            push_steps_display_and_highlight(actors, moving, state, clock);
         },
-        |pulse, actor| pulse.update(&clock, actor),
+        |pulse, actor| pulse.update(clock, actor),
     );
 }
 
-pub(in crate::screens::select_music) fn push_steps_and_wheel(
+fn push_steps_display_and_highlight(
     actors: &mut Vec<Actor>,
     moving: &mut Moving<music_wheel::Pulse>,
     state: &State,
-    selection_animation_beat: f32,
     clock: &music_wheel::PulseClock,
 ) {
     let presentation = state.policy.presentation;
@@ -535,14 +547,75 @@ pub(in crate::screens::select_music) fn push_steps_and_wheel(
         }
     }
 
-    // Music Wheel
-    music_wheel::push_moving(
+    music_wheel::push_selection_highlight(actors, &state.music_wheel, clock, moving);
+}
+
+pub(in crate::screens::select_music) fn push_wheel_slots_panel(
+    panel: &mut Panel<WheelSlotsInput, WheelSlotsHold, music_wheel::Pulse>,
+    actors: &mut Vec<Actor>,
+    state: &State,
+    screen: PanelScreen,
+    selection: PanelSelection,
+    selection_animation_beat: f32,
+    clock: &music_wheel::PulseClock,
+) {
+    let expanded = [&state.expanded_series_name, &state.expanded_pack_name];
+    let song_select_bg_mode = state.policy.media.song_select_bg_mode;
+    let visible_slots = music_wheel::visible_slots_mask(state.wheel_offset_from_selection);
+    let dy = state.wheel_offset_from_selection * music_wheel::slot_spacing();
+    let input = WheelSlotsInput {
+        screen,
+        selection,
+        presentation: state.policy.presentation,
+        policy: state.policy.wheel,
+        song_select_bg_mode,
+        bg_registry_generation: (song_select_bg_mode
+            != deadsync_config::theme::SelectMusicSongSelectBgMode::Off)
+            .then(deadlib_assets::texture_registry_generation),
+        machine_font: state.policy.machine_font,
+        visible_slots,
+        sort_mode: state.sort_mode,
+        runtime_revision: state.music_wheel_revision,
+        item_bg_revision: state.wheel_item_bg_revision,
+        expanded: expanded.map(|name| name.as_deref().map_or(0, address)),
+        // Names only ever leave this set while the screen is open.
+        new_packs: state.new_pack_names.len(),
+    };
+    panel.push_offset(
+        actors,
+        input,
+        [0.0, dy],
+        || (focused_song(state).cloned(), expanded.map(Clone::clone)),
+        |actors, moving| {
+            push_wheel_slots(
+                actors,
+                moving,
+                state,
+                visible_slots,
+                selection_animation_beat,
+                clock,
+            );
+        },
+        |pulse, actor| pulse.update(clock, actor),
+    );
+}
+
+fn push_wheel_slots(
+    actors: &mut Vec<Actor>,
+    moving: &mut Moving<music_wheel::Pulse>,
+    state: &State,
+    visible_slots: u32,
+    selection_animation_beat: f32,
+    clock: &music_wheel::PulseClock,
+) {
+    let presentation = state.policy.presentation;
+    music_wheel::push_moving_slots(
         actors,
         &music_wheel::MusicWheelParams {
             machine_font: state.policy.machine_font,
             entries: &state.entries,
             selected_index: state.selected_index,
-            position_offset_from_selection: state.wheel_offset_from_selection,
+            position_offset_from_selection: 0.0,
             selection_animation_timer: state.selection_animation_timer,
             selection_animation_beat,
             color_pack_headers: matches!(
@@ -572,6 +645,7 @@ pub(in crate::screens::select_music) fn push_steps_and_wheel(
             default_sync_offset: presentation.default_sync_offset,
             runtime: &state.music_wheel,
         },
+        visible_slots,
         clock,
         moving,
     );

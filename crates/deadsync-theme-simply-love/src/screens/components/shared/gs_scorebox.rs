@@ -200,6 +200,140 @@ impl GameplayScoreboxPlan {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SelectMusicScoreboxPlanKey {
+    loading: bool,
+    error_ptr: usize,
+    data_ptr: usize,
+    pane_filter: score_data::SelectMusicScoreboxFilter,
+    display_name_ptr: usize,
+    groovestats_username_ptr: usize,
+    player_initials_ptr: usize,
+    local_scores: [Option<(u64, bool)>; 4],
+    within_loading_grace: bool,
+}
+
+impl SelectMusicScoreboxPlanKey {
+    #[inline(always)]
+    fn new(
+        snapshot: &score_data::CachedPlayerLeaderboardData,
+        runtime: &ScoreboxSideView,
+        within_loading_grace: bool,
+    ) -> Self {
+        #[inline(always)]
+        fn arc_addr<T: ?Sized>(arc: &Arc<T>) -> usize {
+            std::ptr::from_ref(&**arc).cast::<()>().addr()
+        }
+        #[inline(always)]
+        fn score_bits(score: Option<deadsync_theme::views::ScoreboxLocalView>) -> Option<(u64, bool)> {
+            score.map(|s| (s.score_10000.to_bits(), s.failed))
+        }
+        Self {
+            loading: snapshot.loading,
+            error_ptr: snapshot.error.as_ref().map_or(0, arc_addr),
+            data_ptr: snapshot.data.as_ref().map_or(0, arc_addr),
+            pane_filter: runtime.pane_filter,
+            display_name_ptr: arc_addr(&runtime.display_name),
+            groovestats_username_ptr: arc_addr(&runtime.groovestats_username),
+            player_initials_ptr: arc_addr(&runtime.player_initials),
+            local_scores: [
+                score_bits(runtime.local_itg),
+                score_bits(runtime.local_ex),
+                score_bits(runtime.local_hard_ex),
+                score_bits(runtime.local_itl),
+            ],
+            within_loading_grace,
+        }
+    }
+}
+
+/// Keeps the `Arc`s whose addresses form [`SelectMusicScoreboxPlanKey`] alive so
+/// a replaced snapshot/string can never reuse the same address while cached.
+struct SelectMusicScoreboxPlanHold {
+    _error: Option<Arc<str>>,
+    _data: Option<Arc<score_data::PlayerLeaderboardData>>,
+    _display_name: Arc<str>,
+    _groovestats_username: Arc<str>,
+    _player_initials: Arc<str>,
+}
+
+/// Screen-owned leaderboard pane plan for one Select Music scorebox side.
+///
+/// Rebuilds panes only when the leaderboard snapshot, local self scores,
+/// filter, or loading grace state changes, avoiding per-frame pane filtering,
+/// `Vec` allocation, entry cloning, and row formatting.
+#[derive(Default)]
+pub(crate) struct SelectMusicScoreboxPlan {
+    key: Option<SelectMusicScoreboxPlanKey>,
+    _hold: Option<SelectMusicScoreboxPlanHold>,
+    panes: Vec<GameplayScoreboxPane>,
+    revision: u64,
+}
+
+impl SelectMusicScoreboxPlan {
+    pub(crate) fn sync(
+        &mut self,
+        snapshot: &score_data::CachedPlayerLeaderboardData,
+        runtime: &ScoreboxSideView,
+        within_loading_grace: bool,
+    ) {
+        let key = SelectMusicScoreboxPlanKey::new(snapshot, runtime, within_loading_grace);
+        if self.key == Some(key) {
+            return;
+        }
+        self.key = Some(key);
+        self._hold = Some(SelectMusicScoreboxPlanHold {
+            _error: snapshot.error.clone(),
+            _data: snapshot.data.clone(),
+            _display_name: Arc::clone(&runtime.display_name),
+            _groovestats_username: Arc::clone(&runtime.groovestats_username),
+            _player_initials: Arc::clone(&runtime.player_initials),
+        });
+        self.panes =
+            select_music_panes_from_snapshot(snapshot, runtime, within_loading_grace, true);
+        self.revision = NEXT_PLAN_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    pub(crate) const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.panes.is_empty()
+    }
+
+    /// The pane shown alone and unmoving at this time. Returns `None` while two
+    /// panes crossfade or while the drifting golf pattern is visible.
+    #[inline(always)]
+    pub(crate) fn steady_pane(&self, elapsed_seconds: f32) -> Option<usize> {
+        let cycle = scorebox_cycle_state(self.panes.len(), elapsed_seconds);
+        let pane = self.panes.get(cycle.cur_idx)?;
+        (cycle.cur_idx == cycle.next_idx && pane.kind != PaneKind::Golf).then_some(cycle.cur_idx)
+    }
+
+    pub(crate) fn push_actors(
+        &self,
+        actors: &mut Vec<Actor>,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        elapsed_seconds: f32,
+        rows_alpha: f32,
+    ) {
+        push_gameplay_scorebox_actors_from_panes(
+            actors,
+            &self.panes,
+            center_x,
+            center_y,
+            zoom,
+            elapsed_seconds,
+            rows_alpha,
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SelectMusicScoreboxView {
     pub mode_label: Arc<str>,
@@ -821,17 +955,18 @@ fn select_music_panes_from_snapshot(
     snapshot: &score_data::CachedPlayerLeaderboardData,
     runtime: &ScoreboxSideView,
     within_loading_grace: bool,
+    retained: bool,
 ) -> Vec<GameplayScoreboxPane> {
     if snapshot.loading {
         let text = if within_loading_grace { "" } else { "Loading ..." };
-        return vec![gameplay_status_pane(text, false)];
+        return vec![gameplay_status_pane(text, retained)];
     }
     if let Some(error) = snapshot.error.as_deref() {
         let text = error_text(error);
-        return vec![gameplay_status_pane(text, false)];
+        return vec![gameplay_status_pane(text, retained)];
     }
     let Some(data) = snapshot.data.as_ref() else {
-        return vec![gameplay_status_pane("No Scores", false)];
+        return vec![gameplay_status_pane("No Scores", retained)];
     };
     let filter = runtime.pane_filter;
     if !score_data::select_music_scorebox_filter_has_any(filter) {
@@ -840,7 +975,7 @@ fn select_music_panes_from_snapshot(
 
     let filtered = score_data::select_music_scorebox_pane_refs(data.panes.as_slice(), filter);
     if filtered.is_empty() {
-        return vec![gameplay_status_pane("No Scores", false)];
+        return vec![gameplay_status_pane("No Scores", retained)];
     }
     let mut panes = Vec::with_capacity(filtered.len());
     for pane in filtered {
@@ -849,7 +984,7 @@ fn select_music_panes_from_snapshot(
             pane,
             entries.as_ref(),
             crate::color::SIMPLY_LOVE_JUDGMENT_PALETTE,
-            false,
+            retained,
         ));
     }
     panes
@@ -1297,7 +1432,8 @@ pub fn push_select_music_scorebox_actors(
     let Some(snapshot) = runtime.leaderboards.as_ref() else {
         return;
     };
-    let panes = select_music_panes_from_snapshot(snapshot, runtime, fetch.within_loading_grace);
+    let panes =
+        select_music_panes_from_snapshot(snapshot, runtime, fetch.within_loading_grace, false);
     push_gameplay_scorebox_actors_from_panes(
         actors,
         &panes,
@@ -1686,7 +1822,7 @@ mod tests {
             ..ScoreboxSideView::default()
         };
         let loading = score_data::CachedPlayerLeaderboardData::loading();
-        let panes = select_music_panes_from_snapshot(&loading, &runtime, false);
+        let panes = select_music_panes_from_snapshot(&loading, &runtime, false, false);
         assert_eq!(panes.len(), 1);
         let pane = &panes[0];
         assert_eq!(pane.kind, PaneKind::Other);
@@ -1737,7 +1873,7 @@ mod tests {
         let runtime = online_runtime(score_data::CachedPlayerLeaderboardData::loading());
         let snapshot = runtime.leaderboards.as_ref().unwrap();
 
-        let pending = select_music_panes_from_snapshot(snapshot, &runtime, true);
+        let pending = select_music_panes_from_snapshot(snapshot, &runtime, true, false);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].kind, PaneKind::Other);
         assert_eq!(pending[0].border_color, SCOREBOX_STATUS_GREY);
@@ -1746,8 +1882,37 @@ mod tests {
             "inside the grace window the box shows no loading label"
         );
 
-        let loading = select_music_panes_from_snapshot(snapshot, &runtime, false);
+        let loading = select_music_panes_from_snapshot(snapshot, &runtime, false, false);
         assert_eq!(loading[0].rows[0].name.as_str(), "Loading ...");
+    }
+
+    #[test]
+    fn select_music_scorebox_plan_reuses_and_invalidates_on_changes() {
+        let mut runtime = online_runtime(score_data::CachedPlayerLeaderboardData::loading());
+        let mut plan = SelectMusicScoreboxPlan::default();
+
+        let snap = runtime.leaderboards.clone().unwrap();
+        plan.sync(&snap, &runtime, true);
+        let rev1 = plan.revision();
+        assert_eq!(plan.panes[0].rows[0].name.as_str(), "");
+
+        // Same inputs reuse the plan without bumping revision.
+        plan.sync(&snap, &runtime, true);
+        assert_eq!(plan.revision(), rev1);
+
+        // Exiting loading grace invalidates and rebuilds.
+        plan.sync(&snap, &runtime, false);
+        let rev2 = plan.revision();
+        assert_ne!(rev2, rev1);
+        assert_eq!(plan.panes[0].rows[0].name.as_str(), "Loading ...");
+
+        // Local score update invalidates and rebuilds.
+        runtime.local_itg = Some(deadsync_theme::views::ScoreboxLocalView {
+            score_10000: 9900.0,
+            failed: true,
+        });
+        plan.sync(&snap, &runtime, false);
+        assert_ne!(plan.revision(), rev2);
     }
 
     #[test]

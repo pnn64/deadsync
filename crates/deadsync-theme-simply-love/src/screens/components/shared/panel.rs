@@ -22,6 +22,11 @@ impl PanelScreen {
             textures: assets.texture_context().revision(),
         }
     }
+
+    #[inline(always)]
+    pub(crate) const fn textures_revision(self) -> u64 {
+        self.textures
+    }
 }
 
 /// Where `value` is stored, to tell whether it is still the same one.
@@ -139,6 +144,78 @@ impl<I: Copy + PartialEq, H, M> Panel<I, H, M> {
         self.check(&build);
         if !self.frame.children().is_empty() {
             actors.push(RetainedActorFrame::actor(&self.frame));
+        }
+    }
+
+    /// Appends the panel, shifting its retained frame by `offset` without
+    /// rebuilding the children while `input` stays the same.
+    ///
+    /// When `offset` is zero on a fresh input, this behaves identically to
+    /// [`Self::push`] and emits flat actors directly into `actors`. When
+    /// `offset` is non-zero, the panel populates its retained frame immediately
+    /// so every easing frame sharing `input` reuses the same children at a new
+    /// frame offset.
+    pub(crate) fn push_offset(
+        &mut self,
+        actors: &mut Vec<Actor>,
+        input: I,
+        offset: [f32; 2],
+        hold: impl FnOnce() -> H,
+        build: impl Fn(&mut Vec<Actor>, &mut Moving<M>),
+        update: impl Fn(&M, &mut Actor),
+    ) {
+        let has_offset = offset[0] != 0.0 || offset[1] != 0.0;
+        if self.input != Some(input) {
+            self.input = Some(input);
+            self.held = Some(hold());
+            if !has_offset {
+                self.kept = false;
+                self.moving.restart(false);
+                build(actors, &mut self.moving);
+                return;
+            }
+            self.kept = true;
+            self.moving.restart(true);
+            let Self { frame, moving, .. } = self;
+            RetainedActorFrame::refill_moving(frame, |children, indices| {
+                children.clear();
+                build(children, moving);
+                indices.clone_from(&moving.children);
+            });
+        } else {
+            let Self {
+                kept,
+                frame,
+                moving,
+                ..
+            } = self;
+            if *kept {
+                RetainedActorFrame::update_moving(frame, |position, actor| {
+                    update(&moving.motions[position], actor);
+                });
+            } else {
+                *kept = true;
+                moving.restart(true);
+                RetainedActorFrame::refill_moving(frame, |children, indices| {
+                    children.clear();
+                    build(children, moving);
+                    indices.clone_from(&moving.children);
+                });
+            }
+            #[cfg(test)]
+            self.check(&build);
+        }
+        if !self.frame.children().is_empty() {
+            let mut actor = RetainedActorFrame::actor(&self.frame);
+            if has_offset
+                && let Actor::RetainedFrame {
+                    offset: frame_offset,
+                    ..
+                } = &mut actor
+            {
+                *frame_offset = offset;
+            }
+            actors.push(actor);
         }
     }
 
@@ -262,5 +339,40 @@ mod tests {
         let mut moving = Moving::ignored();
         moving.next(&[], 1.0);
         assert!(moving.children.is_empty() && moving.motions.is_empty());
+    }
+
+    #[test]
+    fn offset_panel_reuses_children_across_easing_frames() {
+        let mut panel = Panel::<u32, (), f32>::default();
+        let builds = Cell::new(0);
+        for (dy, clock) in [(12.0_f32, 1.0_f32), (8.0, 2.0), (4.0, 3.0), (0.0, 4.0)] {
+            let mut actors = Vec::new();
+            panel.push_offset(
+                &mut actors,
+                42,
+                [0.0, dy],
+                || (),
+                |out, moving| {
+                    builds.set(builds.get() + 1);
+                    moving.next(out, 2.0);
+                    out.push(quad(2.0 * clock));
+                },
+                |speed, actor| set_x(actor, speed * clock),
+            );
+            let [Actor::RetainedFrame { offset, frame, .. }] = actors.as_slice() else {
+                panic!("offset panel should emit a RetainedFrame, got {actors:?}");
+            };
+            assert_eq!(*offset, [0.0, dy]);
+            let Actor::Sprite {
+                offset: child_offset,
+                ..
+            } = &frame.children()[0]
+            else {
+                panic!("expected quad child");
+            };
+            assert_eq!(child_offset[0], 2.0 * clock);
+        }
+        // 1 initial build at dy=12.0 + 3 test-only `check` builds on kept frames.
+        assert_eq!(builds.get(), 1 + 3);
     }
 }

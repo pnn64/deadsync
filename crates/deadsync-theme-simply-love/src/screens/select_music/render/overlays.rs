@@ -1,168 +1,281 @@
 use super::super::*;
 
-pub(in crate::screens::select_music) fn push_scoreboxes(actors: &mut Vec<Actor>, state: &State, charts: [Option<&ChartData>; 2]) {
-    let play_style = state.session.play_style;
-    let solo_side = solo_runtime_side(play_style, state.session.player_side);
-    let is_versus = play_style.is_versus();
-    let selected_chart_hashes = charts.map(|chart| chart.map(|chart| chart.short_hash.as_str()));
-    let allow_gs_fetch = allow_gs_fetch_for_selection(state);
+#[derive(Clone, Copy)]
+struct ResolvedScoreboxSlot {
+    side_index: usize,
+    center_x: f32,
+    center_y: f32,
+    zoom: f32,
+    z_boost: i16,
+    elapsed_seconds: f32,
+    rows_alpha: f32,
+    steady_pane: Option<usize>,
+    plan_revision: u64,
+}
+
+fn emit_scorebox_slot(
+    actors: &mut Vec<Actor>,
+    plan: &gs_scorebox::SelectMusicScoreboxPlan,
+    slot: &ResolvedScoreboxSlot,
+) {
+    if slot.z_boost == 0 {
+        plan.push_actors(
+            actors,
+            slot.center_x,
+            slot.center_y,
+            slot.zoom,
+            slot.elapsed_seconds,
+            slot.rows_alpha,
+        );
+        return;
+    }
+    let mut children = Vec::with_capacity(4 + gs_scorebox::SCOREBOX_NUM_ENTRIES * 6);
+    plan.push_actors(
+        &mut children,
+        slot.center_x,
+        slot.center_y,
+        slot.zoom,
+        slot.elapsed_seconds,
+        slot.rows_alpha,
+    );
+    if !children.is_empty() {
+        actors.push(Actor::Frame {
+            align: [0.0, 0.0],
+            offset: [0.0, 0.0],
+            size: [SizeSpec::Fill, SizeSpec::Fill],
+            background: None,
+            z: slot.z_boost,
+            children,
+        });
+    }
+}
+
+pub(in crate::screens::select_music) fn push_scoreboxes(
+    actors: &mut Vec<Actor>,
+    state: &State,
+    charts: [Option<&ChartData>; 2],
+    screen: PanelScreen,
+    scorebox_plans: &mut [gs_scorebox::SelectMusicScoreboxPlan; 2],
+    scoreboxes_panel: &mut Panel<ScoreboxesInput>,
+) {
     let presentation = state.policy.presentation;
     // GrooveStats scorebox placement.
     // Auto keeps the current layout, including pane placement for both-GS versus.
     // StepPane forces the scorebox into the pane area whenever it is shown.
-    let scorebox_cycle_enabled = presentation.scorebox_cycle_enabled;
-    if presentation.show_scorebox && scorebox_cycle_enabled {
-        let pane_layout = select_pane::layout();
-        let scorebox_zoom = widescale(0.95, 1.0);
-        let scorebox_side_inset = 320.0;
-        let fit_scorebox_x = |center_x: f32, zoom: f32| {
-            let screen_w = screen_width();
-            let half_w = crate::scorebox::SCOREBOX_W * zoom * 0.5;
-            if screen_w <= half_w * 2.0 {
-                screen_w * 0.5
-            } else {
-                center_x.clamp(half_w, screen_w - half_w)
-            }
-        };
-        let scorebox_center_wheel = fit_scorebox_x(
-            screen_width().mul_add(0.25, -5.0) + scorebox_side_inset,
-            scorebox_zoom,
-        );
-        let footer_top = screen_height() - 32.0;
-        let scorebox_center_y_p1_single = footer_top - 44.0;
-        let tech_box_bottom_y = screen_center_y() + 111.0 + 32.0;
-        let pane_to_tech_gap = pane_layout.pane_top - tech_box_bottom_y;
-        let scorebox_center_y_above_pane =
-            40.0f32.mul_add(-scorebox_zoom, pane_layout.pane_top) - pane_to_tech_gap;
-        let p1_online = state.scoreboxes
-            [profile_data::player_side_index(profile_data::PlayerSide::P1)]
-        .online_active;
-        let p2_online = state.scoreboxes
-            [profile_data::player_side_index(profile_data::PlayerSide::P2)]
-        .online_active;
-        let both_online_versus = is_versus && p1_online && p2_online;
-        let force_step_pane = presentation.scorebox_in_step_pane;
-        let use_pane_scorebox =
-            both_online_versus || force_step_pane || (is_versus && !is_wide());
-        let mut push_scorebox = |side: profile_data::PlayerSide,
-                                 center_x: f32,
-                                 center_y: f32,
-                                 zoom: f32,
-                                 z_boost: i16| {
-            let chart_hash =
-                if allow_gs_fetch && presentation.show_scorebox && scorebox_cycle_enabled {
-                    let slot = profile_data::runtime_player_index(play_style, side);
-                    selected_chart_hashes[slot]
-                } else {
-                    None
-                };
-            let runtime = &state.scoreboxes[profile_data::player_side_index(side)];
-            let start = actors.len();
-            gs_scorebox::push_select_music_scorebox_actors(
-                actors,
-                runtime,
-                chart_hash,
-                presentation.show_scorebox && scorebox_cycle_enabled,
-                center_x,
-                center_y,
-                zoom,
-                state.scorebox_cycle_clocks[profile_data::player_side_index(side)]
-                    .elapsed_seconds(state.selection_animation_timer),
-                gs_scorebox::SelectMusicScoreboxFetch::at(
-                    state.scorebox_fetch_phase[profile_data::player_side_index(side)],
-                    state.selection_animation_timer,
-                ),
-            );
-            if z_boost != 0 && actors.len() > start {
-                let children = actors.split_off(start);
-                actors.push(Actor::Frame {
-                    align: [0.0, 0.0],
-                    offset: [0.0, 0.0],
-                    size: [SizeSpec::Fill, SizeSpec::Fill],
-                    background: None,
-                    z: z_boost,
-                    children,
-                });
-            }
-        };
-        let pane_scorebox_zoom = widescale(0.60, 0.64);
-        let pane_scorebox_width = 162.0 * pane_scorebox_zoom;
-        let pane_scorebox_center_y = pane_layout.pane_height.mul_add(0.5, pane_layout.pane_top);
-        let pane_right_inset = 4.0;
-        let pane_box_center_x = |pane_cx: f32| {
-            fit_scorebox_x(
-                pane_layout.pane_width.mul_add(0.5, pane_cx)
-                    - pane_scorebox_width * 0.5
-                    - pane_right_inset,
-                pane_scorebox_zoom,
-            )
-        };
+    if !presentation.show_scorebox || !presentation.scorebox_cycle_enabled {
+        return;
+    }
+    let allow_gs_fetch = allow_gs_fetch_for_selection(state);
+    if !allow_gs_fetch {
+        return;
+    }
 
-        if use_pane_scorebox {
-            if is_versus {
-                push_scorebox(
-                    profile_data::PlayerSide::P1,
-                    pane_box_center_x(screen_width().mul_add(0.25, -5.0)),
-                    pane_scorebox_center_y,
-                    pane_scorebox_zoom,
-                    60,
-                );
-                push_scorebox(
-                    profile_data::PlayerSide::P2,
-                    pane_box_center_x(screen_width().mul_add(0.75, 5.0)),
-                    pane_scorebox_center_y,
-                    pane_scorebox_zoom,
-                    60,
-                );
-            } else if solo_side == profile_data::PlayerSide::P2 {
-                push_scorebox(
-                    profile_data::PlayerSide::P2,
-                    pane_box_center_x(screen_width().mul_add(0.75, 5.0)),
-                    pane_scorebox_center_y,
-                    pane_scorebox_zoom,
-                    60,
-                );
-            } else {
-                push_scorebox(
-                    profile_data::PlayerSide::P1,
-                    pane_box_center_x(screen_width().mul_add(0.25, -5.0)),
-                    pane_scorebox_center_y,
-                    pane_scorebox_zoom,
-                    60,
-                );
-            }
-        } else if is_versus {
-            // A sole scorebox belongs beside the wheel; the opposite slot overlaps chart UI.
-            let sole_online_side = match (p1_online, p2_online) {
-                (true, false) => Some(profile_data::PlayerSide::P1),
-                (false, true) => Some(profile_data::PlayerSide::P2),
-                _ => None,
-            };
-            if let Some(side) = sole_online_side {
-                push_scorebox(
-                    side,
-                    scorebox_center_wheel,
-                    scorebox_center_y_above_pane,
-                    scorebox_zoom,
-                    0,
-                );
-            }
-        } else if solo_side == profile_data::PlayerSide::P2 {
-            push_scorebox(
+    let play_style = state.session.play_style;
+    let solo_side = solo_runtime_side(play_style, state.session.player_side);
+    let is_versus = play_style.is_versus();
+    let selected_chart_hashes = charts.map(|chart| chart.map(|chart| chart.short_hash.as_str()));
+
+    let pane_layout = select_pane::layout();
+    let scorebox_zoom = widescale(0.95, 1.0);
+    let scorebox_side_inset = 320.0;
+    let fit_scorebox_x = |center_x: f32, zoom: f32| {
+        let screen_w = screen_width();
+        let half_w = crate::scorebox::SCOREBOX_W * zoom * 0.5;
+        if screen_w <= half_w * 2.0 {
+            screen_w * 0.5
+        } else {
+            center_x.clamp(half_w, screen_w - half_w)
+        }
+    };
+    let scorebox_center_wheel = fit_scorebox_x(
+        screen_width().mul_add(0.25, -5.0) + scorebox_side_inset,
+        scorebox_zoom,
+    );
+    let footer_top = screen_height() - 32.0;
+    let scorebox_center_y_p1_single = footer_top - 44.0;
+    let tech_box_bottom_y = screen_center_y() + 111.0 + 32.0;
+    let pane_to_tech_gap = pane_layout.pane_top - tech_box_bottom_y;
+    let scorebox_center_y_above_pane =
+        40.0f32.mul_add(-scorebox_zoom, pane_layout.pane_top) - pane_to_tech_gap;
+    let p1_online =
+        state.scoreboxes[profile_data::player_side_index(profile_data::PlayerSide::P1)]
+            .online_active;
+    let p2_online =
+        state.scoreboxes[profile_data::player_side_index(profile_data::PlayerSide::P2)]
+            .online_active;
+    let both_online_versus = is_versus && p1_online && p2_online;
+    let force_step_pane = presentation.scorebox_in_step_pane;
+    let use_pane_scorebox = both_online_versus || force_step_pane || (is_versus && !is_wide());
+
+    let mut resolved = [None::<ResolvedScoreboxSlot>; 2];
+    let mut resolved_count = 0usize;
+    let mut resolve_slot = |side: profile_data::PlayerSide,
+                            center_x: f32,
+                            center_y: f32,
+                            zoom: f32,
+                            z_boost: i16| {
+        let side_index = profile_data::player_side_index(side);
+        let runtime = &state.scoreboxes[side_index];
+        if !runtime.online_active {
+            return;
+        }
+        let slot = profile_data::runtime_player_index(play_style, side);
+        let Some(chart_hash) = selected_chart_hashes[slot] else {
+            return;
+        };
+        if runtime.chart_hash.as_deref() != Some(chart_hash) {
+            return;
+        }
+        let Some(snapshot) = runtime.leaderboards.as_ref() else {
+            return;
+        };
+        let fetch = gs_scorebox::SelectMusicScoreboxFetch::at(
+            state.scorebox_fetch_phase[side_index],
+            state.selection_animation_timer,
+        );
+        let plan = &mut scorebox_plans[side_index];
+        plan.sync(snapshot, runtime, fetch.within_loading_grace);
+        if plan.is_empty() {
+            return;
+        }
+        let elapsed_seconds =
+            state.scorebox_cycle_clocks[side_index].elapsed_seconds(state.selection_animation_timer);
+        let steady_pane = (fetch.rows_alpha == 1.0)
+            .then(|| plan.steady_pane(elapsed_seconds))
+            .flatten();
+        resolved[resolved_count] = Some(ResolvedScoreboxSlot {
+            side_index,
+            center_x,
+            center_y,
+            zoom,
+            z_boost,
+            elapsed_seconds,
+            rows_alpha: fetch.rows_alpha,
+            steady_pane,
+            plan_revision: plan.revision(),
+        });
+        resolved_count += 1;
+    };
+
+    let pane_scorebox_zoom = widescale(0.60, 0.64);
+    let pane_scorebox_width = 162.0 * pane_scorebox_zoom;
+    let pane_scorebox_center_y = pane_layout.pane_height.mul_add(0.5, pane_layout.pane_top);
+    let pane_right_inset = 4.0;
+    let pane_box_center_x = |pane_cx: f32| {
+        fit_scorebox_x(
+            pane_layout.pane_width.mul_add(0.5, pane_cx)
+                - pane_scorebox_width * 0.5
+                - pane_right_inset,
+            pane_scorebox_zoom,
+        )
+    };
+
+    if use_pane_scorebox {
+        if is_versus {
+            resolve_slot(
+                profile_data::PlayerSide::P1,
+                pane_box_center_x(screen_width().mul_add(0.25, -5.0)),
+                pane_scorebox_center_y,
+                pane_scorebox_zoom,
+                60,
+            );
+            resolve_slot(
                 profile_data::PlayerSide::P2,
+                pane_box_center_x(screen_width().mul_add(0.75, 5.0)),
+                pane_scorebox_center_y,
+                pane_scorebox_zoom,
+                60,
+            );
+        } else if solo_side == profile_data::PlayerSide::P2 {
+            resolve_slot(
+                profile_data::PlayerSide::P2,
+                pane_box_center_x(screen_width().mul_add(0.75, 5.0)),
+                pane_scorebox_center_y,
+                pane_scorebox_zoom,
+                60,
+            );
+        } else {
+            resolve_slot(
+                profile_data::PlayerSide::P1,
+                pane_box_center_x(screen_width().mul_add(0.25, -5.0)),
+                pane_scorebox_center_y,
+                pane_scorebox_zoom,
+                60,
+            );
+        }
+    } else if is_versus {
+        // A sole scorebox belongs beside the wheel; the opposite slot overlaps chart UI.
+        let sole_online_side = match (p1_online, p2_online) {
+            (true, false) => Some(profile_data::PlayerSide::P1),
+            (false, true) => Some(profile_data::PlayerSide::P2),
+            _ => None,
+        };
+        if let Some(side) = sole_online_side {
+            resolve_slot(
+                side,
                 scorebox_center_wheel,
                 scorebox_center_y_above_pane,
                 scorebox_zoom,
                 0,
             );
-        } else {
-            push_scorebox(
-                profile_data::PlayerSide::P1,
-                scorebox_center_wheel,
-                scorebox_center_y_p1_single,
-                scorebox_zoom,
-                0,
-            );
+        }
+    } else if solo_side == profile_data::PlayerSide::P2 {
+        resolve_slot(
+            profile_data::PlayerSide::P2,
+            scorebox_center_wheel,
+            scorebox_center_y_above_pane,
+            scorebox_zoom,
+            0,
+        );
+    } else {
+        resolve_slot(
+            profile_data::PlayerSide::P1,
+            scorebox_center_wheel,
+            scorebox_center_y_p1_single,
+            scorebox_zoom,
+            0,
+        );
+    }
+
+    if resolved_count == 0 {
+        return;
+    }
+
+    let active_slots = &resolved[..resolved_count];
+    let all_steady = active_slots
+        .iter()
+        .all(|slot| slot.is_some_and(|slot| slot.steady_pane.is_some()));
+    if all_steady {
+        let input = ScoreboxesInput {
+            screen,
+            registry_generation: deadlib_assets::texture_registry_generation(),
+            slots: resolved.map(|slot| {
+                let slot = slot?;
+                Some(ScoreboxSlotInput {
+                    plan_revision: slot.plan_revision,
+                    pane_index: slot.steady_pane?,
+                    center_x_bits: slot.center_x.to_bits(),
+                    center_y_bits: slot.center_y.to_bits(),
+                    zoom_bits: slot.zoom.to_bits(),
+                    z_boost: slot.z_boost,
+                })
+            }),
+        };
+        let plans = &*scorebox_plans;
+        scoreboxes_panel.push(
+            actors,
+            input,
+            || (),
+            |actors, _| {
+                for slot in active_slots.iter().flatten() {
+                    emit_scorebox_slot(actors, &plans[slot.side_index], slot);
+                }
+            },
+            |(), _| {},
+        );
+    } else {
+        for slot in active_slots.iter().flatten() {
+            emit_scorebox_slot(actors, &scorebox_plans[slot.side_index], slot);
         }
     }
 }

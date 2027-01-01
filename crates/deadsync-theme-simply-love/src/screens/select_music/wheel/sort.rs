@@ -316,6 +316,25 @@ pub(in crate::screens::select_music) fn build_top_grades_grouped_entries_for_sid
     entries
 }
 
+fn favorited_series_pack_keys<'a>(
+    series_entries: &'a [MusicWheelEntry],
+    is_series_favorited: impl Fn(&str) -> bool,
+) -> FxHashSet<&'a str> {
+    let mut keys = FxHashSet::with_capacity_and_hasher(32, deadlib_hash::FxBuildHasher::default());
+    for entry in series_entries {
+        if let MusicWheelEntry::PackHeader {
+            pack_key: Some(key),
+            parent_series: Some(series),
+            ..
+        } = entry
+            && is_series_favorited(series.as_ref())
+        {
+            keys.insert(key.as_ref());
+        }
+    }
+    keys
+}
+
 pub(in crate::screens::select_music) fn build_favorites_view_entries(
     grouped_entries: &[MusicWheelEntry],
     series_entries: &[MusicWheelEntry],
@@ -324,21 +343,33 @@ pub(in crate::screens::select_music) fn build_favorites_view_entries(
 ) -> Vec<MusicWheelEntry> {
     let p1_joined = session.side_joined(profile_data::PlayerSide::P1);
     let p2_joined = session.side_joined(profile_data::PlayerSide::P2);
+    let has_p1_packs = p1_joined && !favorites.pack_names[0].is_empty();
+    let has_p2_packs = p2_joined && !favorites.pack_names[1].is_empty();
+    let has_p1_series = p1_joined && !favorites.series_names[0].is_empty();
+    let has_p2_series = p2_joined && !favorites.series_names[1].is_empty();
+    let series_pack_keys = (has_p1_series || has_p2_series).then(|| {
+        favorited_series_pack_keys(series_entries, |series| {
+            (has_p1_series && favorites.series_names[0].contains(series))
+                || (has_p2_series && favorites.series_names[1].contains(series))
+        })
+    });
+    let has_p1_charts = p1_joined && !favorites.chart_hashes[0].is_empty();
+    let has_p2_charts = p2_joined && !favorites.chart_hashes[1].is_empty();
 
     let pack_is_favorited = |pack_key: &str| -> bool {
-        (p1_joined && favorites.pack_names[0].contains(pack_key))
-            || (p2_joined && favorites.pack_names[1].contains(pack_key))
-            || series_name_for_pack(series_entries, pack_key).is_some_and(|series| {
-                (p1_joined && favorites.series_names[0].contains(series.as_ref()))
-                    || (p2_joined && favorites.series_names[1].contains(series.as_ref()))
-            })
+        (has_p1_packs && favorites.pack_names[0].contains(pack_key))
+            || (has_p2_packs && favorites.pack_names[1].contains(pack_key))
+            || series_pack_keys
+                .as_ref()
+                .is_some_and(|keys| keys.contains(pack_key))
     };
 
     let song_is_favorited = |song: &SongData| -> bool {
-        song.charts.iter().any(|chart| {
-            (p1_joined && favorites.chart_hashes[0].contains(&chart.short_hash))
-                || (p2_joined && favorites.chart_hashes[1].contains(&chart.short_hash))
-        })
+        (has_p1_charts || has_p2_charts)
+            && song.charts.iter().any(|chart| {
+                (has_p1_charts && favorites.chart_hashes[0].contains(&chart.short_hash))
+                    || (has_p2_charts && favorites.chart_hashes[1].contains(&chart.short_hash))
+            })
     };
 
     let favorites_label = tr("SelectMusic", "Favorites");
@@ -357,15 +388,26 @@ pub(in crate::screens::select_music) fn build_favorites_view_entries_for_side(
     favorites: &profile_data::FavoriteSnapshot,
 ) -> Vec<MusicWheelEntry> {
     let side_index = profile_data::player_side_index(side);
+    let fav_packs = &favorites.pack_names[side_index];
+    let fav_series = &favorites.series_names[side_index];
+    let fav_charts = &favorites.chart_hashes[side_index];
+    let has_packs = !fav_packs.is_empty();
+    let series_pack_keys = (!fav_series.is_empty())
+        .then(|| favorited_series_pack_keys(series_entries, |series| fav_series.contains(series)));
+    let has_charts = !fav_charts.is_empty();
+
     let pack_is_favorited = |pack_key: &str| {
-        favorites.pack_names[side_index].contains(pack_key)
-            || series_name_for_pack(series_entries, pack_key)
-                .is_some_and(|series| favorites.series_names[side_index].contains(series.as_ref()))
+        (has_packs && fav_packs.contains(pack_key))
+            || series_pack_keys
+                .as_ref()
+                .is_some_and(|keys| keys.contains(pack_key))
     };
     let song_is_favorited = |song: &SongData| {
-        song.charts
-            .iter()
-            .any(|chart| favorites.chart_hashes[side_index].contains(&chart.short_hash))
+        has_charts
+            && song
+                .charts
+                .iter()
+                .any(|chart| fav_charts.contains(&chart.short_hash))
     };
 
     let favorites_label = tr("SelectMusic", "Favorites");
@@ -399,7 +441,7 @@ pub(in crate::screens::select_music) fn build_favorites_view_entries_with_label(
 ) -> Vec<MusicWheelEntry> {
     let mut current_header_index = None;
     let mut current_pack_is_favorited = false;
-    let mut pack_ranges = Vec::<Range<usize>>::new();
+    let mut pack_ranges = deadlib_collection::SmallVec::<[Range<usize>; 32]>::new();
     let mut loose_songs = Vec::new();
 
     for (index, entry) in grouped_entries.iter().enumerate() {
