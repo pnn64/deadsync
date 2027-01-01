@@ -1100,6 +1100,7 @@ where
             ),
             row_entries,
         },
+        refresh_scroll: None,
         clock: GameplayClockRuntimeState {
             audio_clock: GameplayAudioClockState::new(start_delay, 0.0, 0.0),
             song_position: GameplaySongPositionState::new(

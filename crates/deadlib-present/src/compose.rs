@@ -118,13 +118,17 @@ enum PayloadVertices {
     },
 }
 
-// Keep `PayloadVertices` flat so all 6 variants fit inside `TexturedMeshVertices`'s
-// 24-byte layout (using `Vec`'s capacity niche) with a single discriminant check
-// and zero 32-byte stack-bounce STLF stalls in `finish_frame`.
+// On 64-bit targets all six variants fit in the 24-byte vertex layout
+// using Vec's capacity niche. Keep that fast path in finish_frame.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     std::mem::size_of::<PayloadVertices>()
         == std::mem::size_of::<renderer::TexturedMeshVertices>()
 );
+// A 32-bit Vec shrinks to 12 bytes, while Emitted still has a u64 identity.
+// The conversion matches variants explicitly. Keep the same size budget.
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<PayloadVertices>() <= 24);
 
 impl PayloadVertices {
     #[inline(always)]

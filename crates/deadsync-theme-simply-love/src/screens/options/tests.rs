@@ -1177,6 +1177,21 @@ fn note_scroll_clock_initializes_from_config_and_emits_typed_request() {
         config::audio::NoteScrollClock::FrameStable.choice_index()
     );
 
+    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    {
+        let effect = apply_submenu_choice_delta(&mut state, &asset_manager, 1, NavWrap::Wrap)
+            .expect("refresh-aware clock should emit shell config work");
+        assert!(matches!(
+            effect,
+            ThemeEffect::Runtime(crate::SimplyLoveRuntimeRequest::Config(
+                crate::SimplyLoveConfigRequest::Gameplay(
+                    crate::SimplyLoveGameplayConfigRequest::NoteScrollClock(
+                        config::audio::NoteScrollClock::RefreshAware
+                    )
+                )
+            ))
+        ));
+    }
     let effect = apply_submenu_choice_delta(&mut state, &asset_manager, 1, NavWrap::Wrap)
         .expect("note scroll clock should emit shell config work");
 

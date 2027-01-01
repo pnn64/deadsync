@@ -479,6 +479,8 @@ pub struct App {
     window: Option<Arc<Window>>,
     backend: Option<renderer_backend::Backend>,
     backend_type: BackendType,
+    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    refresh_sampler: Option<deadlib_window::monitor::RefreshSampler>,
     _idle_inhibitor: deadlib_platform::idle_inhibit::IdleInhibitor,
     fsr_monitor: fsr_input::Monitor,
     /// Whether the Configure Pads screen currently has FSR live-reads enabled,
@@ -978,6 +980,8 @@ impl App {
             window: None,
             backend: None,
             backend_type,
+            #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+            refresh_sampler: None,
             _idle_inhibitor: deadlib_platform::idle_inhibit::IdleInhibitor::acquire(),
             fsr_monitor: fsr_input::Monitor::with_data_dir(&dirs.data_dir),
             fsr_pads_active: false,

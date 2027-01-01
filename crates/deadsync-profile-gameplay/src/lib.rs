@@ -251,6 +251,9 @@ pub const fn gameplay_note_scroll_clock_from_config(
         deadsync_config::audio::NoteScrollClock::FrameStable => {
             deadsync_gameplay::GameplayNoteScrollClock::FrameStable
         }
+        deadsync_config::audio::NoteScrollClock::RefreshAware => {
+            deadsync_gameplay::GameplayNoteScrollClock::RefreshAware
+        }
     }
 }
 

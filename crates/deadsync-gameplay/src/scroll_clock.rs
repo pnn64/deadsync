@@ -7,6 +7,7 @@ pub enum GameplayNoteScrollClock {
     #[default]
     RawAudio,
     FrameStable,
+    RefreshAware,
 }
 
 /// Select the timestamp used only for visual note travel.
@@ -22,7 +23,10 @@ pub const fn note_scroll_music_time_ns(
     frame_stable_music_time_ns: SongTimeNs,
 ) -> SongTimeNs {
     match mode {
-        GameplayNoteScrollClock::RawAudio => raw_music_time_ns,
+        // Refresh correction is applied only on continuous playback with a valid sample.
+        GameplayNoteScrollClock::RawAudio | GameplayNoteScrollClock::RefreshAware => {
+            raw_music_time_ns
+        }
         GameplayNoteScrollClock::FrameStable => frame_stable_music_time_ns,
     }
 }
