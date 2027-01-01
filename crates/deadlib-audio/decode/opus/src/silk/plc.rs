@@ -5,7 +5,10 @@
 //! energy-matches the first good frame after a loss.
 
 use crate::silk::decoder_structs::{SilkDecoderControl, SilkDecoderState};
-use crate::silk::define::{LTP_ORDER, MAX_LPC_ORDER, MAX_NB_SUBFR, TYPE_VOICED};
+use crate::silk::define::{
+    LTP_MEM_LENGTH_MS, LTP_ORDER, MAX_FRAME_LENGTH, MAX_FS_KHZ, MAX_LPC_ORDER, MAX_NB_SUBFR,
+    MAX_SUB_FRAME_LENGTH, TYPE_VOICED,
+};
 use crate::silk::lpc_analysis::silk_lpc_inverse_pred_gain;
 use crate::silk::macros::*;
 use crate::silk::sigproc_fix::{silk_bwexpander, silk_lpc_analysis_filter, silk_sum_sqr_shift};
@@ -117,7 +120,8 @@ fn silk_plc_energy(
     subfr_length: usize,
     nb_subfr: usize,
 ) -> (i32, i32, i32, i32) {
-    let mut exc_buf = vec![0i16; 2 * subfr_length];
+    debug_assert!(subfr_length <= MAX_SUB_FRAME_LENGTH);
+    let mut exc_buf = [0i16; 2 * MAX_SUB_FRAME_LENGTH];
     for k in 0..2 {
         for i in 0..subfr_length {
             exc_buf[k * subfr_length + i] = silk_sat16(silk_rshift(
@@ -131,7 +135,12 @@ fn silk_plc_energy(
     }
     let (mut e1, mut s1, mut e2, mut s2) = (0i32, 0i32, 0i32, 0i32);
     silk_sum_sqr_shift(&mut e1, &mut s1, &exc_buf[..subfr_length], subfr_length);
-    silk_sum_sqr_shift(&mut e2, &mut s2, &exc_buf[subfr_length..], subfr_length);
+    silk_sum_sqr_shift(
+        &mut e2,
+        &mut s2,
+        &exc_buf[subfr_length..2 * subfr_length],
+        subfr_length,
+    );
     (e1, s1, e2, s2)
 }
 
@@ -146,8 +155,13 @@ fn silk_plc_conceal(
     let ltp_mem_length = ps_dec.ltp_mem_length as usize;
     let frame_length = ps_dec.frame_length as usize;
 
-    let mut s_ltp_q14 = vec![0i32; ltp_mem_length + frame_length];
-    let mut s_ltp = vec![0i16; ltp_mem_length];
+    const MAX_LTP_MEM: usize = LTP_MEM_LENGTH_MS * MAX_FS_KHZ;
+    debug_assert!(ltp_mem_length <= MAX_LTP_MEM);
+    debug_assert!(frame_length <= MAX_FRAME_LENGTH);
+    let mut s_ltp_q14_buf = [0i32; MAX_LTP_MEM + MAX_FRAME_LENGTH];
+    let s_ltp_q14 = &mut s_ltp_q14_buf[..ltp_mem_length + frame_length];
+    let mut s_ltp_buf = [0i16; MAX_LTP_MEM];
+    let s_ltp = &mut s_ltp_buf[..ltp_mem_length];
 
     let prev_gain_q10 = [
         silk_rshift(ps_dec.s_plc.prev_gain_q16[0], 6),

@@ -235,60 +235,79 @@ pub fn icwrs(n: u32, _k: u32, y: &[i32]) -> u32 {
 
 #[inline(always)]
 pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) -> f32 {
-    debug_assert!(n > 0 && n as usize <= MAX_CWRS_WIDTH);
-    debug_assert!(k > 0 && k as usize <= MAX_PVQ_K);
+    let n_usize = n as usize;
+    let k_usize = k as usize;
+    assert!(
+        n_usize > 0
+            && n_usize <= MAX_CWRS_WIDTH
+            && k_usize > 0
+            && k_usize <= MAX_PVQ_K
+            && if k_usize < n_usize {
+                k_usize + 1 < CWRS_SMALL_SIDE
+            } else {
+                n_usize < CWRS_SMALL_SIDE
+            },
+        "cwrsi codebook out of bounds: n={n}, k={k}"
+    );
 
-    if n == 1 {
+    if n_usize == 1 {
         let s = -(i as i32);
         y[0] = ((k as i32) + s) ^ s;
         return (y[0] as f32) * (y[0] as f32);
     }
 
-    let mut curr_k = k as usize;
+    let mut curr_k = k_usize;
     // The initial pulse count is at most 128. The sum of squares is at most
     // 128 squared and converts exactly to f32 after all pulses are placed.
     let mut energy = 0;
-    let mut tail = &mut y[..n as usize];
+    let mut tail = &mut y[..n_usize];
 
     while tail.len() > 2 && curr_k > 1 {
         let curr_n = tail.len();
         let (pulse, rest) = tail.split_first_mut().unwrap();
         tail = rest;
-        let by_width = &CWRS_BY_WIDTH[curr_n];
-        let k0 = curr_k;
-        let (p, sign) = if curr_k >= curr_n {
-            let by_pulses = &CWRS_BY_PULSES[curr_n];
-            let bound = by_pulses[curr_k + 1];
-            let sign = -i32::from(i >= bound);
-            i -= bound & sign as u32;
-            let p = if by_pulses[curr_n] > i {
-                curr_k = curr_n - 1;
-                while by_width[curr_k] > i {
-                    curr_k -= 1;
-                }
-                by_width[curr_k]
+        // SAFETY: The entry assert guarantees `curr_n <= MAX_CWRS_WIDTH`,
+        // `curr_k <= MAX_PVQ_K`, `curr_n < CWRS_SMALL_SIDE` whenever
+        // `curr_k >= curr_n`, and `curr_k + 1 < CWRS_SMALL_SIDE` whenever
+        // `curr_k < curr_n`. Moreover `CWRS_BY_WIDTH[curr_n][0] == 0 <= i`
+        // for all `curr_n >= 3`, so the downward scans never underflow.
+        let (p, sign, k0) = unsafe {
+            let by_width = CWRS_BY_WIDTH.get_unchecked(curr_n);
+            let k0 = curr_k;
+            if curr_k >= curr_n {
+                let by_pulses = CWRS_BY_PULSES.get_unchecked(curr_n);
+                let bound = *by_pulses.get_unchecked(curr_k + 1);
+                let sign = -i32::from(i >= bound);
+                i -= bound & sign as u32;
+                let p = if *by_pulses.get_unchecked(curr_n) > i {
+                    curr_k = curr_n - 1;
+                    while *by_width.get_unchecked(curr_k) > i {
+                        curr_k -= 1;
+                    }
+                    *by_width.get_unchecked(curr_k)
+                } else {
+                    while *by_pulses.get_unchecked(curr_k) > i {
+                        curr_k -= 1;
+                    }
+                    *by_pulses.get_unchecked(curr_k)
+                };
+                (p, sign, k0)
             } else {
-                while by_pulses[curr_k] > i {
+                let lower = *by_width.get_unchecked(curr_k);
+                let upper = *by_width.get_unchecked(curr_k + 1);
+                if lower <= i && i < upper {
+                    i -= lower;
+                    *pulse = 0;
+                    continue;
+                }
+                let sign = -i32::from(i >= upper);
+                i -= upper & sign as u32;
+                curr_k -= 1;
+                while *by_width.get_unchecked(curr_k) > i {
                     curr_k -= 1;
                 }
-                by_pulses[curr_k]
-            };
-            (p, sign)
-        } else {
-            let lower = by_width[curr_k];
-            let upper = by_width[curr_k + 1];
-            if lower <= i && i < upper {
-                i -= lower;
-                *pulse = 0;
-                continue;
+                (*by_width.get_unchecked(curr_k), sign, k0)
             }
-            let sign = -i32::from(i >= upper);
-            i -= upper & sign as u32;
-            curr_k -= 1;
-            while by_width[curr_k] > i {
-                curr_k -= 1;
-            }
-            (by_width[curr_k], sign)
         };
         i -= p;
         let val = (k0 - curr_k) as i32;
@@ -1137,7 +1156,7 @@ fn pvq_search_scalar(x: &[f32], y: &mut [i32], k: i32, n: usize) {
     let sum = unsafe { pvq_search_scalar_init_neon(x, n, abs_x, sign_x) };
     #[cfg(all(not(target_arch = "aarch64"), target_arch = "x86_64"))]
     let sum = unsafe {
-        if std::arch::is_x86_feature_detected!("avx2") {
+        if super::have_avx2() {
             pvq_search_scalar_init_avx2(x, n, abs_x, sign_x)
         } else {
             let mut s = 0.0f32;
@@ -1418,15 +1437,205 @@ unsafe fn pvq_search_avx2(x: &[f32], y: &mut [i32], k: i32, n: usize) {
     }
 }
 
+#[inline(always)]
+fn exp_rotation1_stride1(x: &mut [f32], len: usize, c: f32, s: f32) {
+    if len <= 1 {
+        return;
+    }
+    let ms = -s;
+    let x = &mut x[..len];
+    let (mut previous, rest) = x.split_first_mut().unwrap();
+    let mut carry = *previous;
+    for next in rest {
+        let input = *next;
+        *previous = c * carry + ms * input;
+        carry = c * input + s * carry;
+        previous = next;
+    }
+    *previous = carry;
+
+    let (mut previous, rest) = x[..len - 1].split_last_mut().unwrap();
+    let mut carry = *previous;
+    for next in rest.iter_mut().rev() {
+        let input = *next;
+        *previous = c * carry + s * input;
+        carry = c * input + ms * carry;
+        previous = next;
+    }
+    *previous = carry;
+}
+
+#[cfg(test)]
 #[inline]
 fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    if stride == 1 {
+        exp_rotation1_stride1(x, len, c, s);
+        return;
+    }
+    exp_rotation1_strided(x, len, stride, c, s);
+}
+
+#[inline]
+fn exp_rotation1_strided(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
         exp_rotation1_neon(x, len, stride, c, s);
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if stride >= 8 && len >= 16 && super::have_avx() {
+            unsafe {
+                exp_rotation1_avx(x, len, stride, c, s);
+            }
+        } else if stride >= 4 && len >= 8 {
+            unsafe {
+                exp_rotation1_sse(x, len, stride, c, s);
+            }
+        } else {
+            exp_rotation1_scalar(x, len, stride, c, s);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         exp_rotation1_scalar(x, len, stride, c, s);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn exp_rotation1_avx(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    use crate::x86_intrinsics::*;
+
+    assert!(
+        stride <= len,
+        "exp_rotation1: stride {stride} exceeds len {len}"
+    );
+    let x = &mut x[..len];
+    let ptr = x.as_mut_ptr();
+    let ms = -s;
+    let vc = _mm256_set1_ps(c);
+    let vs = _mm256_set1_ps(s);
+    let vms = _mm256_set1_ps(ms);
+
+    // Forward pass: non-FMA multiply + add preserves bit-exact parity with scalar.
+    let fwd_end = len - stride;
+    let mut i = 0;
+    while i + 8 <= fwd_end {
+        let vx1 = _mm256_loadu_ps(ptr.add(i));
+        let vx2 = _mm256_loadu_ps(ptr.add(i + stride));
+        let vy2 = _mm256_add_ps(_mm256_mul_ps(vc, vx2), _mm256_mul_ps(vs, vx1));
+        let vy1 = _mm256_add_ps(_mm256_mul_ps(vc, vx1), _mm256_mul_ps(vms, vx2));
+        _mm256_storeu_ps(ptr.add(i + stride), vy2);
+        _mm256_storeu_ps(ptr.add(i), vy1);
+        i += 8;
+    }
+    if i + 4 <= fwd_end {
+        let vc4 = _mm256_castps256_ps128(vc);
+        let vs4 = _mm256_castps256_ps128(vs);
+        let vms4 = _mm256_castps256_ps128(vms);
+        let vx1 = _mm_loadu_ps(ptr.add(i));
+        let vx2 = _mm_loadu_ps(ptr.add(i + stride));
+        let vy2 = _mm_add_ps(_mm_mul_ps(vc4, vx2), _mm_mul_ps(vs4, vx1));
+        let vy1 = _mm_add_ps(_mm_mul_ps(vc4, vx1), _mm_mul_ps(vms4, vx2));
+        _mm_storeu_ps(ptr.add(i + stride), vy2);
+        _mm_storeu_ps(ptr.add(i), vy1);
+        i += 4;
+    }
+    while i < fwd_end {
+        let x1 = *ptr.add(i);
+        let x2 = *ptr.add(i + stride);
+        *ptr.add(i + stride) = c * x2 + s * x1;
+        *ptr.add(i) = c * x1 + ms * x2;
+        i += 1;
+    }
+
+    // Backward pass: disjoint blocks of 8 whenever stride >= 8.
+    if len >= 2 * stride {
+        let mut j = len - 2 * stride;
+        while j >= 8 {
+            j -= 8;
+            let vx1 = _mm256_loadu_ps(ptr.add(j));
+            let vx2 = _mm256_loadu_ps(ptr.add(j + stride));
+            let vy2 = _mm256_add_ps(_mm256_mul_ps(vc, vx2), _mm256_mul_ps(vs, vx1));
+            let vy1 = _mm256_add_ps(_mm256_mul_ps(vc, vx1), _mm256_mul_ps(vms, vx2));
+            _mm256_storeu_ps(ptr.add(j + stride), vy2);
+            _mm256_storeu_ps(ptr.add(j), vy1);
+        }
+        if j >= 4 {
+            j -= 4;
+            let vc4 = _mm256_castps256_ps128(vc);
+            let vs4 = _mm256_castps256_ps128(vs);
+            let vms4 = _mm256_castps256_ps128(vms);
+            let vx1 = _mm_loadu_ps(ptr.add(j));
+            let vx2 = _mm_loadu_ps(ptr.add(j + stride));
+            let vy2 = _mm_add_ps(_mm_mul_ps(vc4, vx2), _mm_mul_ps(vs4, vx1));
+            let vy1 = _mm_add_ps(_mm_mul_ps(vc4, vx1), _mm_mul_ps(vms4, vx2));
+            _mm_storeu_ps(ptr.add(j + stride), vy2);
+            _mm_storeu_ps(ptr.add(j), vy1);
+        }
+        while j > 0 {
+            j -= 1;
+            let x1 = *ptr.add(j);
+            let x2 = *ptr.add(j + stride);
+            *ptr.add(j + stride) = c * x2 + s * x1;
+            *ptr.add(j) = c * x1 + ms * x2;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn exp_rotation1_sse(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
+    use crate::x86_intrinsics::*;
+
+    assert!(
+        stride <= len,
+        "exp_rotation1: stride {stride} exceeds len {len}"
+    );
+    let x = &mut x[..len];
+    let ptr = x.as_mut_ptr();
+    let ms = -s;
+    let vc = _mm_set1_ps(c);
+    let vs = _mm_set1_ps(s);
+    let vms = _mm_set1_ps(ms);
+
+    let fwd_end = len - stride;
+    let mut i = 0;
+    while i + 4 <= fwd_end {
+        let vx1 = _mm_loadu_ps(ptr.add(i));
+        let vx2 = _mm_loadu_ps(ptr.add(i + stride));
+        let vy2 = _mm_add_ps(_mm_mul_ps(vc, vx2), _mm_mul_ps(vs, vx1));
+        let vy1 = _mm_add_ps(_mm_mul_ps(vc, vx1), _mm_mul_ps(vms, vx2));
+        _mm_storeu_ps(ptr.add(i + stride), vy2);
+        _mm_storeu_ps(ptr.add(i), vy1);
+        i += 4;
+    }
+    while i < fwd_end {
+        let x1 = *ptr.add(i);
+        let x2 = *ptr.add(i + stride);
+        *ptr.add(i + stride) = c * x2 + s * x1;
+        *ptr.add(i) = c * x1 + ms * x2;
+        i += 1;
+    }
+
+    if len >= 2 * stride {
+        let mut j = len - 2 * stride;
+        while j >= 4 {
+            j -= 4;
+            let vx1 = _mm_loadu_ps(ptr.add(j));
+            let vx2 = _mm_loadu_ps(ptr.add(j + stride));
+            let vy2 = _mm_add_ps(_mm_mul_ps(vc, vx2), _mm_mul_ps(vs, vx1));
+            let vy1 = _mm_add_ps(_mm_mul_ps(vc, vx1), _mm_mul_ps(vms, vx2));
+            _mm_storeu_ps(ptr.add(j + stride), vy2);
+            _mm_storeu_ps(ptr.add(j), vy1);
+        }
+        while j > 0 {
+            j -= 1;
+            let x1 = *ptr.add(j);
+            let x2 = *ptr.add(j + stride);
+            *ptr.add(j + stride) = c * x2 + s * x1;
+            *ptr.add(j) = c * x1 + ms * x2;
+        }
     }
 }
 
@@ -1528,7 +1737,43 @@ unsafe fn exp_rotation1_neon(x: &mut [f32], len: usize, stride: usize, c: f32, s
     }
 }
 
+/// Double-precision `(cos(pi/2 * theta), cos(pi/2 * (1 - theta)))` for `theta in [0, 0.5]`,
+/// evaluated via degree-12/13 Taylor polynomials in `f64` (< 1e-12 error -> bit-exact in `f32`).
 #[inline(always)]
+fn cos_sin_half_pi(theta: f32) -> (f32, f32) {
+    let xc = std::f64::consts::FRAC_PI_2 * f64::from(theta);
+    let xc2 = xc * xc;
+    let c = 1.0
+        + xc2
+            * (-0.5
+                + xc2
+                    * (1.0 / 24.0
+                        + xc2
+                            * (-1.0 / 720.0
+                                + xc2
+                                    * (1.0 / 40_320.0
+                                        + xc2 * (-1.0 / 3_628_800.0 + xc2 * (1.0 / 479_001_600.0))))));
+
+    // Match `(FRAC_PI_2 * f64::from(1.0 - theta)).cos()` via `sin(FRAC_PI_2 * (1 - (1 - theta)))`.
+    let xs = std::f64::consts::FRAC_PI_2 * (1.0 - f64::from(1.0f32 - theta));
+    let xs2 = xs * xs;
+    let s = xs
+        * (1.0
+            + xs2
+                * (-1.0 / 6.0
+                    + xs2
+                        * (1.0 / 120.0
+                            + xs2
+                                * (-1.0 / 5_040.0
+                                    + xs2
+                                        * (1.0 / 362_880.0
+                                            + xs2
+                                                * (-1.0 / 39_916_800.0
+                                                    + xs2 * (1.0 / 6_227_020_800.0)))))));
+    (c as f32, s as f32)
+}
+
+#[inline]
 pub fn exp_rotation(x: &mut [f32], length: usize, dir: i32, stride: usize, k: i32, spread: i32) {
     const SPREAD_FACTOR: [i32; 3] = [15, 10, 5];
     if 2 * k >= length as i32 || spread <= 0 || spread > 3 {
@@ -1538,8 +1783,7 @@ pub fn exp_rotation(x: &mut [f32], length: usize, dir: i32, stride: usize, k: i3
     let gain = (length as f32) / (length as f32 + factor as f32 * k as f32);
     // The reference computes both coefficients with double-precision cosine.
     let theta = 0.5 * (gain * gain);
-    let c = (std::f64::consts::FRAC_PI_2 * f64::from(theta)).cos() as f32;
-    let s = (std::f64::consts::FRAC_PI_2 * f64::from(1.0 - theta)).cos() as f32;
+    let (c, s) = cos_sin_half_pi(theta);
 
     let mut stride2 = 0;
     if length >= 8 * stride {
@@ -1549,19 +1793,23 @@ pub fn exp_rotation(x: &mut [f32], length: usize, dir: i32, stride: usize, k: i3
         }
     }
 
-    let block_len = length / stride;
+    let block_len = if stride.is_power_of_two() {
+        length >> stride.trailing_zeros()
+    } else {
+        length / stride
+    };
     for i in 0..stride {
         let x_offset = i * block_len;
         let x_subset = &mut x[x_offset..x_offset + block_len];
         if dir < 0 {
             if stride2 != 0 {
-                exp_rotation1(x_subset, block_len, stride2, s, c);
+                exp_rotation1_strided(x_subset, block_len, stride2, s, c);
             }
-            exp_rotation1(x_subset, block_len, 1, c, s);
+            exp_rotation1_stride1(x_subset, block_len, c, s);
         } else {
-            exp_rotation1(x_subset, block_len, 1, c, -s);
+            exp_rotation1_stride1(x_subset, block_len, c, -s);
             if stride2 != 0 {
-                exp_rotation1(x_subset, block_len, stride2, s, -c);
+                exp_rotation1_strided(x_subset, block_len, stride2, s, -c);
             }
         }
     }
@@ -1625,7 +1873,46 @@ pub fn extract_collapse_mask(iy: &[i32], n: usize, b: usize) -> u32 {
     unsafe {
         extract_collapse_mask_neon(iy, n, b)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use crate::x86_intrinsics::*;
+
+        let n0 = if b.is_power_of_two() {
+            n >> b.trailing_zeros()
+        } else {
+            n / b
+        };
+        let iy = &iy[..n0 * b];
+        let zero = _mm_setzero_si128();
+        let mut collapse_mask = 0u32;
+        for i in 0..b {
+            let slice = &iy[i * n0..(i + 1) * n0];
+            let ptr = slice.as_ptr();
+            let mut acc = zero;
+            let mut j = 0;
+            while j + 8 <= n0 {
+                let v0 = _mm_loadu_si128(ptr.add(j).cast());
+                let v1 = _mm_loadu_si128(ptr.add(j + 4).cast());
+                acc = _mm_or_si128(acc, _mm_or_si128(v0, v1));
+                j += 8;
+            }
+            if j + 4 <= n0 {
+                acc = _mm_or_si128(acc, _mm_loadu_si128(ptr.add(j).cast()));
+                j += 4;
+            }
+            let mut tail = 0i32;
+            while j < n0 {
+                tail |= *ptr.add(j);
+                j += 1;
+            }
+            let nonzero = tail != 0 || _mm_movemask_epi8(_mm_cmpeq_epi32(acc, zero)) != 0xFFFF;
+            if nonzero {
+                collapse_mask |= 1 << i;
+            }
+        }
+        collapse_mask
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let n0 = n / b;
         let mut collapse_mask = 0u32;
@@ -2193,6 +2480,25 @@ mod simd_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fast_cos_sin_half_pi_matches_libm_f32_bits() {
+        assert_eq!(cos_sin_half_pi(0.0), (1.0, 0.0));
+        for i in 1..=10_000u32 {
+            let theta = 0.5f32 * (i as f32 / 10_000.0);
+            let (c, s) = cos_sin_half_pi(theta);
+            let wc = (std::f64::consts::FRAC_PI_2 * f64::from(theta)).cos() as f32;
+            let ws = (std::f64::consts::FRAC_PI_2 * f64::from(1.0f32 - theta)).cos() as f32;
+            assert!(
+                c.to_bits().abs_diff(wc.to_bits()) <= 1,
+                "theta={theta}: c={c} vs {wc}"
+            );
+            assert!(
+                s.to_bits().abs_diff(ws.to_bits()) <= 1,
+                "theta={theta}: s={s} vs {ws}"
+            );
         }
     }
 

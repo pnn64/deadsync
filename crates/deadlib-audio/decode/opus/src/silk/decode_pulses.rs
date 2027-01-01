@@ -99,15 +99,10 @@ fn silk_decode_signs(
             let idx = (p & 0x1F).min(6) as usize;
             let icdf_0 = SILK_SIGN_ICDF[i_base as usize + idx];
 
-            let icdf = [icdf_0, 0u8];
-
             let start = i * SHELL_CODEC_FRAME_LENGTH;
-            for j in 0..SHELL_CODEC_FRAME_LENGTH {
-                if pulses[start + j] > 0 {
-                    let sign = ps_range_dec.decode_icdf(&icdf, 8);
-                    if sign == 0 {
-                        pulses[start + j] = -pulses[start + j];
-                    }
+            for sample in &mut pulses[start..start + SHELL_CODEC_FRAME_LENGTH] {
+                if *sample > 0 && ps_range_dec.decode_icdf_2_ftb8(icdf_0) == 0 {
+                    *sample = -*sample;
                 }
             }
         }
@@ -168,8 +163,7 @@ pub fn silk_decode_pulses(
             for k in 0..SHELL_CODEC_FRAME_LENGTH {
                 let mut abs_q = pulses[start + k] as i32;
                 for _ in 0..n_ls {
-                    abs_q <<= 1;
-                    abs_q += ps_range_dec.decode_icdf(&SILK_LSB_ICDF, 8);
+                    abs_q = (abs_q << 1) + ps_range_dec.decode_icdf_2_ftb8(SILK_LSB_ICDF[0]);
                 }
                 pulses[start + k] = abs_q as i16;
             }

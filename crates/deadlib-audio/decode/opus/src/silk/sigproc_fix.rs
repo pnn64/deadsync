@@ -30,7 +30,7 @@ pub fn silk_sum_sqr_shift(energy: &mut i32, shift: &mut i32, x: &[i16], len: usi
         nrg = unsafe { silk_sum_sqr_shift_neon(x, len, shft) };
     }
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if crate::cpu_features::have_avx2() {
         nrg = unsafe { silk_sum_sqr_shift_avx2(x, len, shft) };
     } else {
         nrg = 0;
@@ -202,7 +202,7 @@ pub fn silk_lpc_analysis_filter(
     assert!(d <= len);
 
     #[cfg(target_arch = "x86_64")]
-    if d <= 16 && is_x86_feature_detected!("avx2") {
+    if d <= 16 && crate::cpu_features::have_avx2() {
         unsafe {
             silk_lpc_analysis_filter_avx2(out, input, b, len, d);
         }

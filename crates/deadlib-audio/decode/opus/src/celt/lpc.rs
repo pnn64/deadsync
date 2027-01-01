@@ -41,20 +41,30 @@ pub fn autocorr(
     lag: usize,
     n: usize,
 ) {
+    let mut xx_stack = [0.0f32; 1024];
     let xx_vec;
     let xx: &[f32] = if let Some(win) = window {
         if x.len() < n {
             return;
         }
-        xx_vec = {
-            let mut v = x[0..n].to_vec();
+        if n <= xx_stack.len() {
+            xx_stack[..n].copy_from_slice(&x[..n]);
             for i in 0..overlap {
-                v[i] *= win[i];
-                v[n - 1 - i] *= win[i];
+                xx_stack[i] *= win[i];
+                xx_stack[n - 1 - i] *= win[i];
             }
-            v
-        };
-        &xx_vec
+            &xx_stack[..n]
+        } else {
+            xx_vec = {
+                let mut v = x[0..n].to_vec();
+                for i in 0..overlap {
+                    v[i] *= win[i];
+                    v[n - 1 - i] *= win[i];
+                }
+                v
+            };
+            &xx_vec
+        }
     } else {
         &x[0..n]
     };
@@ -79,6 +89,16 @@ pub fn celt_fir(x: &[f32], num: &[f32], y: &mut [f32], n: usize, ord: usize) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
+        if n >= ord + 8 && super::have_avx_fma() {
+            unsafe {
+                celt_fir_avx_fma(x, num, y, n, ord);
+            }
+            return;
+        }
+        let x = &x[..n];
+        let num = &num[..ord];
+        let y = &mut y[..n];
         for i in 0..n {
             let mut sum = x[i];
             for j in 0..ord {
@@ -98,6 +118,17 @@ pub fn celt_iir(x: &[f32], den: &[f32], y: &mut [f32], n: usize, ord: usize, mem
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
+        if ord == 24 && n > 0 && super::have_avx2_fma() {
+            unsafe {
+                celt_iir_ord24_avx2_fma(x, den, y, n, mem);
+            }
+            return;
+        }
+        let x = &x[..n];
+        let den = &den[..ord];
+        let y = &mut y[..n];
+        let mem = &mut mem[..ord];
         for i in 0..n {
             let mut sum = x[i];
             for j in 0..ord {
@@ -109,6 +140,132 @@ pub fn celt_iir(x: &[f32], den: &[f32], y: &mut [f32], n: usize, ord: usize, mem
             mem[0] = sum;
             y[i] = sum;
         }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn celt_fir_avx_fma(x: &[f32], num: &[f32], y: &mut [f32], n: usize, ord: usize) {
+    use crate::x86_intrinsics::*;
+
+    let x = &x[..n];
+    let num = &num[..ord];
+    let y = &mut y[..n];
+
+    let prefix = ord.min(n);
+    for i in 0..prefix {
+        let mut sum = x[i];
+        for j in 0..i {
+            sum += num[j] * x[i - j - 1];
+        }
+        y[i] = sum;
+    }
+
+    let x_ptr = x.as_ptr();
+    let y_ptr = y.as_mut_ptr();
+    let mut i = prefix;
+    while i + 16 <= n {
+        let mut acc0 = _mm256_loadu_ps(x_ptr.add(i));
+        let mut acc1 = _mm256_loadu_ps(x_ptr.add(i + 8));
+        for (j, &c) in num.iter().enumerate() {
+            let vc = _mm256_set1_ps(c);
+            let h0 = _mm256_loadu_ps(x_ptr.add(i - 1 - j));
+            let h1 = _mm256_loadu_ps(x_ptr.add(i + 7 - j));
+            acc0 = _mm256_fmadd_ps(vc, h0, acc0);
+            acc1 = _mm256_fmadd_ps(vc, h1, acc1);
+        }
+        _mm256_storeu_ps(y_ptr.add(i), acc0);
+        _mm256_storeu_ps(y_ptr.add(i + 8), acc1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let mut acc = _mm256_loadu_ps(x_ptr.add(i));
+        for (j, &c) in num.iter().enumerate() {
+            let vc = _mm256_set1_ps(c);
+            let h = _mm256_loadu_ps(x_ptr.add(i - 1 - j));
+            acc = _mm256_fmadd_ps(vc, h, acc);
+        }
+        _mm256_storeu_ps(y_ptr.add(i), acc);
+        i += 8;
+    }
+    for k in i..n {
+        let mut sum = x[k];
+        for (j, &c) in num.iter().enumerate() {
+            sum += c * x[k - 1 - j];
+        }
+        y[k] = sum;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn celt_iir_ord24_avx2_fma(x: &[f32], den: &[f32], y: &mut [f32], n: usize, mem: &mut [f32]) {
+    use crate::x86_intrinsics::*;
+
+    let x = &x[..n];
+    let den = &den[..24];
+    let y = &mut y[..n];
+    let mem = &mut mem[..24];
+
+    // Partition the 24 taps so the 15 oldest come from memory (>= 10 samples old,
+    // avoiding store-to-load forwarding stalls), taps 8..1 live in XMM shift
+    // registers, and tap 0 (`den[0] * prev`) is the sole 1-FMA loop-carried step.
+    let d0 = _mm256_setr_ps(
+        den[23], den[22], den[21], den[20], den[19], den[18], den[17], den[16],
+    );
+    let d1 = _mm256_setr_ps(
+        0.0, den[15], den[14], den[13], den[12], den[11], den[10], den[9],
+    );
+    let d2 = _mm_setr_ps(den[8], den[7], den[6], den[5]);
+    let d3 = _mm_setr_ps(den[4], den[3], den[2], den[1]);
+    let d_last = den[0];
+
+    const CHUNK: usize = 128;
+    let mut buf = [0.0f32; 24 + CHUNK];
+    for k in 0..24 {
+        buf[k] = mem[23 - k];
+    }
+
+    let mut s_a = _mm_setr_ps(mem[8], mem[7], mem[6], mem[5]);
+    let mut s_b = _mm_setr_ps(mem[4], mem[3], mem[2], mem[1]);
+    let mut prev = mem[0];
+    let mut local = 0usize;
+
+    for i in 0..n {
+        if local == CHUNK {
+            buf.copy_within(CHUNK..CHUNK + 24, 0);
+            local = 0;
+        }
+        let v0 = _mm256_loadu_ps(buf.as_ptr().add(local));
+        let v1 = _mm256_loadu_ps(buf.as_ptr().add(local + 7));
+        let acc = _mm256_fmadd_ps(v1, d1, _mm256_mul_ps(v0, d0));
+        let mut acc4 = _mm_add_ps(
+            _mm256_castps256_ps128(acc),
+            _mm256_extractf128_ps::<1>(acc),
+        );
+        acc4 = _mm_fmadd_ps(s_a, d2, acc4);
+        acc4 = _mm_fmadd_ps(s_b, d3, acc4);
+        let sums = _mm_add_ps(acc4, _mm_movehdup_ps(acc4));
+        let older = _mm_cvtss_f32(_mm_add_ss(sums, _mm_movehl_ps(sums, sums)));
+
+        let sum = (x[i] - older) - d_last * prev;
+        buf[24 + local] = sum;
+        y[i] = sum;
+
+        s_a = _mm_castsi128_ps(_mm_alignr_epi8::<4>(
+            _mm_castps_si128(s_b),
+            _mm_castps_si128(s_a),
+        ));
+        s_b = _mm_castsi128_ps(_mm_alignr_epi8::<4>(
+            _mm_castps_si128(_mm_set_ss(prev)),
+            _mm_castps_si128(s_b),
+        ));
+        prev = sum;
+        local += 1;
+    }
+
+    for j in 0..24 {
+        mem[j] = buf[local + 23 - j];
     }
 }
 

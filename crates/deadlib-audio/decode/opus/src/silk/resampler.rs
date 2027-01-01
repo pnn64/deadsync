@@ -60,34 +60,32 @@ const FIR_COEFS_12_8: [[i16; 8]; 12] = build_fir12_8();
 /// Bit-exact 8-tap fractional-FIR dot product: `Σ buf[bi+j] * coef[ti][j]` in
 /// wrapping i32. Matches the scalar `silk_smlabb` chain exactly (i32 addition is
 /// associative under wrapping, so `madd`'s pairwise sum is identical). SSE2
-/// `_mm_madd_epi16` on x86, scalar elsewhere.
-#[inline]
+/// `_mm_madd_epi16` unconditionally on x86_64 (baseline ISA), scalar elsewhere.
+#[inline(always)]
 fn resampler_fir12_8(buf: &[i16], bi: usize, ti: usize) -> i32 {
     let c = &FIR_COEFS_12_8[ti];
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("sse2") {
-            return unsafe { resampler_fir12_8_sse2(&buf[bi..bi + 8], c) };
+        use crate::x86_intrinsics::*;
+        debug_assert!(bi + 8 <= buf.len());
+        // SAFETY: SSE2 is baseline on x86_64; callers guarantee `bi + 8 <= buf.len()`.
+        unsafe {
+            let b = _mm_loadu_si128(buf.as_ptr().add(bi) as *const __m128i);
+            let cc = _mm_loadu_si128(c.as_ptr() as *const __m128i);
+            let m = _mm_madd_epi16(b, cc);
+            let t = _mm_add_epi32(m, _mm_shuffle_epi32(m, 0b01_00_11_10));
+            let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0b00_00_00_01));
+            return _mm_cvtsi128_si32(t);
         }
     }
-    let mut r = 0i32;
-    for j in 0..8 {
-        r = r.wrapping_add((buf[bi + j] as i32) * (c[j] as i32));
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut r = 0i32;
+        for j in 0..8 {
+            r = r.wrapping_add((buf[bi + j] as i32) * (c[j] as i32));
+        }
+        r
     }
-    r
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "sse2")]
-unsafe fn resampler_fir12_8_sse2(buf8: &[i16], c: &[i16; 8]) -> i32 {
-    use crate::x86_intrinsics::*;
-    let b = _mm_loadu_si128(buf8.as_ptr() as *const __m128i);
-    let cc = _mm_loadu_si128(c.as_ptr() as *const __m128i);
-    let m = _mm_madd_epi16(b, cc); // 4x i32: pairwise products summed
-    // Horizontal sum the 4 lanes (i32 add is associative under wrapping).
-    let t = _mm_add_epi32(m, _mm_shuffle_epi32(m, 0b01_00_11_10)); // [2,3,0,1]
-    let t = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0b00_00_00_01)); // + lane 1
-    _mm_cvtsi128_si32(t)
 }
 
 const DELAY_MATRIX_DEC: [[i8; 6]; 3] =
@@ -391,17 +389,18 @@ impl SilkResampler {
         input: &[i16],
         len: i32,
     ) -> usize {
-        const MAX_BATCH_IN: usize = 480;
+        // SILK internal input rate is at most 16 kHz, so 10 ms batch <= 160 samples.
+        const MAX_BATCH_IN: usize = 160;
         const MAX_BUF: usize = 2 * MAX_BATCH_IN + RESAMPLER_ORDER_FIR_12;
 
         let mut in_idx = 0usize;
         let mut remaining = len;
+        let mut buf_arr = [0i16; MAX_BUF];
 
         while remaining > 0 {
             let n_samples_in = remaining.min(self.batch_size) as usize;
 
             let buf_len = 2 * n_samples_in + RESAMPLER_ORDER_FIR_12;
-            let mut buf_arr = [0i16; MAX_BUF];
             let buf = &mut buf_arr[..buf_len];
 
             buf[..RESAMPLER_ORDER_FIR_12].copy_from_slice(&self.s_fir);
@@ -415,15 +414,57 @@ impl SilkResampler {
 
             let max_index_q16 = (n_samples_in as i32) << 17;
             let index_increment_q16 = self.inv_ratio_q16;
+            let out_len = out.len();
 
             let mut index_q16 = 0i32;
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: SSE2 is baseline on x86_64 and `out_idx + 4 <= out.len()`.
+            unsafe {
+                use crate::x86_intrinsics::*;
+                let round = _mm_set1_epi32(1 << 14);
+                let step4 = index_increment_q16.saturating_mul(4);
+                while index_q16 + step4 <= max_index_q16 && out_idx + 4 <= out_len {
+                    let i0 = index_q16;
+                    let i1 = i0 + index_increment_q16;
+                    let i2 = i1 + index_increment_q16;
+                    let i3 = i2 + index_increment_q16;
+                    let r0 = resampler_fir12_8(
+                        buf,
+                        (i0 >> 16) as usize,
+                        silk_smulwb(i0 & 0xFFFF, 12) as usize,
+                    );
+                    let r1 = resampler_fir12_8(
+                        buf,
+                        (i1 >> 16) as usize,
+                        silk_smulwb(i1 & 0xFFFF, 12) as usize,
+                    );
+                    let r2 = resampler_fir12_8(
+                        buf,
+                        (i2 >> 16) as usize,
+                        silk_smulwb(i2 & 0xFFFF, 12) as usize,
+                    );
+                    let r3 = resampler_fir12_8(
+                        buf,
+                        (i3 >> 16) as usize,
+                        silk_smulwb(i3 & 0xFFFF, 12) as usize,
+                    );
+                    // Exact `silk_sat16(silk_rshift_round(r, 15))`: `(r + 16384) >> 15` then pack signed i32->i16.
+                    // Note: `silk_rshift_round(a, 15)` is `((a >> 14) + 1) >> 1`, identical to `(a + (1<<14)) >> 15`
+                    // except if `a + 16384` overflows i32 (impossible here since 8-tap FIR sum < 2^30).
+                    let v = _mm_srai_epi32(_mm_add_epi32(_mm_setr_epi32(r0, r1, r2, r3), round), 15);
+                    let packed = _mm_packs_epi32(v, v);
+                    _mm_storel_epi64(out.as_mut_ptr().add(out_idx) as *mut __m128i, packed);
+                    out_idx += 4;
+                    index_q16 = i3 + index_increment_q16;
+                }
+            }
             while index_q16 < max_index_q16 {
                 let table_index = silk_smulwb(index_q16 & 0xFFFF, 12) as usize;
                 let buf_idx = (index_q16 >> 16) as usize;
 
                 let res_q15 = resampler_fir12_8(buf, buf_idx, table_index);
 
-                if out_idx < out.len() {
+                if out_idx < out_len {
                     out[out_idx] = silk_sat16(silk_rshift_round(res_q15, 15)) as i16;
                     out_idx += 1;
                 }
@@ -442,43 +483,53 @@ impl SilkResampler {
 }
 
 pub fn silk_resampler_private_up2_hq(s: &mut [i32], out: &mut [i16], input: &[i16], len: i32) {
-    for k in 0..len as usize {
-        let in32 = (input[k] as i32) << 10;
+    let n = len as usize;
+    let [mut s0, mut s1, mut s2, mut s3, mut s4, mut s5] = [s[0], s[1], s[2], s[3], s[4], s[5]];
+    let inp = &input[..n];
+    let dst = &mut out[..2 * n];
+    for (k, &sample) in inp.iter().enumerate() {
+        let in32 = (sample as i32) << 10;
 
-        let y = in32 - s[0];
+        let y = in32 - s0;
         let x = silk_smulwb(y, SILK_RESAMPLER_UP2_HQ_0[0] as i32);
-        let out32_1 = s[0] + x;
-        s[0] = in32 + x;
+        let out32_1 = s0 + x;
+        s0 = in32 + x;
 
-        let y = out32_1 - s[1];
+        let y = out32_1 - s1;
         let x = silk_smulwb(y, SILK_RESAMPLER_UP2_HQ_0[1] as i32);
-        let out32_2 = s[1] + x;
-        s[1] = out32_1 + x;
+        let out32_2 = s1 + x;
+        s1 = out32_1 + x;
 
-        let y = out32_2 - s[2];
+        let y = out32_2 - s2;
         let x = silk_smlawb(y, y, SILK_RESAMPLER_UP2_HQ_0[2] as i32);
-        let out32_1 = s[2] + x;
-        s[2] = out32_2 + x;
+        let out32_1 = s2 + x;
+        s2 = out32_2 + x;
 
-        out[2 * k] = silk_sat16(silk_rshift_round(out32_1, 10)) as i16;
+        dst[2 * k] = silk_sat16(silk_rshift_round(out32_1, 10)) as i16;
 
-        let y = in32 - s[3];
+        let y = in32 - s3;
         let x = silk_smulwb(y, SILK_RESAMPLER_UP2_HQ_1[0] as i32);
-        let out32_1 = s[3] + x;
-        s[3] = in32 + x;
+        let out32_1 = s3 + x;
+        s3 = in32 + x;
 
-        let y = out32_1 - s[4];
+        let y = out32_1 - s4;
         let x = silk_smulwb(y, SILK_RESAMPLER_UP2_HQ_1[1] as i32);
-        let out32_2 = s[4] + x;
-        s[4] = out32_1 + x;
+        let out32_2 = s4 + x;
+        s4 = out32_1 + x;
 
-        let y = out32_2 - s[5];
+        let y = out32_2 - s5;
         let x = silk_smlawb(y, y, SILK_RESAMPLER_UP2_HQ_1[2] as i32);
-        let out32_1 = s[5] + x;
-        s[5] = out32_2 + x;
+        let out32_1 = s5 + x;
+        s5 = out32_2 + x;
 
-        out[2 * k + 1] = silk_sat16(silk_rshift_round(out32_1, 10)) as i16;
+        dst[2 * k + 1] = silk_sat16(silk_rshift_round(out32_1, 10)) as i16;
     }
+    s[0] = s0;
+    s[1] = s1;
+    s[2] = s2;
+    s[3] = s3;
+    s[4] = s4;
+    s[5] = s5;
 }
 
 // ---------------------------------------------------------------------------

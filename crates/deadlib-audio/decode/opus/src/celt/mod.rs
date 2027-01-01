@@ -17,6 +17,8 @@ use crate::celt::quant_bands::{
 use crate::celt::rate::clt_compute_allocation;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::cpu_features::FeatureCache;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use crate::cpu_features::have_avx2;
 use crate::range_coder::BITRES;
 use crate::range_coder::RangeCoder;
 
@@ -795,7 +797,7 @@ fn comb_filter_inplace(
     // already finalized, exactly as the scalar loop sees them.
     #[cfg(target_arch = "x86_64")]
     {
-        if i + 8 <= n && t1 >= 10 && std::arch::is_x86_feature_detected!("avx2") {
+        if i + 8 <= n && t1 >= 10 && have_avx2() {
             unsafe {
                 i = comb_filter_const_avx2(buf, y_idx, i, n, t1, g10, g11, g12);
             }
@@ -1371,8 +1373,7 @@ impl CeltDecoder {
         let y_opt = if channels == 2 { Some(y_split) } else { None };
 
         let mut dual_stereo = dual_stereo_val != 0;
-        quant_all_bands(
-            false,
+        quant_all_bands::<false, true>(
             mode,
             start_band,
             end_band,
@@ -1391,7 +1392,6 @@ impl CeltDecoder {
             rc,
             lm as i32,
             coded_bands,
-            true,
             // Intensity stereo still consumes its coded phase flag, but a
             // mono output suppresses inversion before summing the spectra.
             cc == 1,
@@ -1916,11 +1916,31 @@ impl CeltDecoder {
         let first = self.last_frame_type != FRAME_PLC_PERIODIC;
         let mut fade = 1.0f32;
         if first {
-            let mut lp = vec![0.0f32; DECODE_BUFFER_SIZE >> 1];
-            let slices: Vec<&[f32]> = (0..c)
-                .map(|ch| &self.decode_mem[ch * mem_size..ch * mem_size + DECODE_BUFFER_SIZE])
-                .collect();
-            crate::celt::pitch::pitch_downsample(&slices, &mut lp, DECODE_BUFFER_SIZE >> 1, c, 2);
+            let mut lp = [0.0f32; DECODE_BUFFER_SIZE >> 1];
+            if c <= 2 {
+                let mut slices: [&[f32]; 2] = [&[], &[]];
+                for (ch, slot) in slices.iter_mut().enumerate().take(c) {
+                    *slot = &self.decode_mem[ch * mem_size..ch * mem_size + DECODE_BUFFER_SIZE];
+                }
+                crate::celt::pitch::pitch_downsample(
+                    &slices[..c],
+                    &mut lp,
+                    DECODE_BUFFER_SIZE >> 1,
+                    c,
+                    2,
+                );
+            } else {
+                let slices: Vec<&[f32]> = (0..c)
+                    .map(|ch| &self.decode_mem[ch * mem_size..ch * mem_size + DECODE_BUFFER_SIZE])
+                    .collect();
+                crate::celt::pitch::pitch_downsample(
+                    &slices,
+                    &mut lp,
+                    DECODE_BUFFER_SIZE >> 1,
+                    c,
+                    2,
+                );
+            }
             let pr = crate::celt::pitch::pitch_search(
                 &lp[PLC_PITCH_LAG_MAX >> 1..],
                 &lp,
@@ -1934,15 +1954,20 @@ impl CeltDecoder {
         let pitch_index = (self.last_pitch_index.max(1) as usize).min(MAX_PERIOD - 1);
         let exc_length = (2 * pitch_index).min(MAX_PERIOD);
 
+        // Reuse stack scratch across channels: fits both FIR output
+        // (`ord + exc_length <= 1048`) and max CELT PLC extrapolation
+        // (`960 + 120 = 1080`).
+        let mut exc_buf = [0.0f32; MAX_PERIOD + PLC_LPC_ORDER];
+        let mut work = [0.0f32; 1088];
+
         for ch in 0..c {
             let base = ch * mem_size;
             // exc[k] = exc_buf[ord + k] for k in -ord..MAX_PERIOD.
-            let mut exc_buf = vec![0.0f32; MAX_PERIOD + ord];
-            for (i, v) in exc_buf.iter_mut().enumerate() {
-                *v = self.decode_mem[base + DECODE_BUFFER_SIZE - MAX_PERIOD - ord + i];
-            }
+            let exc_start = base + DECODE_BUFFER_SIZE - MAX_PERIOD - ord;
+            exc_buf.copy_from_slice(&self.decode_mem[exc_start..exc_start + MAX_PERIOD + ord]);
+            let mut lc = [0.0f32; PLC_LPC_ORDER];
             if first {
-                let mut ac = vec![0.0f32; ord + 1];
+                let mut ac = [0.0f32; PLC_LPC_ORDER + 1];
                 crate::celt::lpc::autocorr(
                     &exc_buf[ord..ord + MAX_PERIOD],
                     &mut ac,
@@ -1957,21 +1982,20 @@ impl CeltDecoder {
                     // reference is, so the intermediate rounds identically.
                     ac[i] -= ac[i] * (0.008 * 0.008) * i as f32 * i as f32; // lag windowing
                 }
-                let mut lc = vec![0.0f32; ord];
                 crate::celt::lpc::lpc(&mut lc, &ac, ord);
                 self.plc_lpc[ch * ord..ch * ord + ord].copy_from_slice(&lc);
+            } else {
+                lc.copy_from_slice(&self.plc_lpc[ch * ord..ch * ord + ord]);
             }
-            let lc: Vec<f32> = self.plc_lpc[ch * ord..ch * ord + ord].to_vec();
 
             // Whiten the last exc_length excitation samples (celt_fir with history
             // — pass the ord preceding samples and read outputs at [ord..]).
             {
                 let x = &exc_buf[MAX_PERIOD - exc_length..];
-                let mut y = vec![0.0f32; ord + exc_length];
-                crate::celt::lpc::celt_fir(x, &lc, &mut y, ord + exc_length, ord);
-                for i in 0..exc_length {
-                    exc_buf[ord + MAX_PERIOD - exc_length + i] = y[ord + i];
-                }
+                let y = &mut work[..ord + exc_length];
+                crate::celt::lpc::celt_fir(x, &lc, y, ord + exc_length, ord);
+                exc_buf[ord + MAX_PERIOD - exc_length..ord + MAX_PERIOD]
+                    .copy_from_slice(&y[ord..ord + exc_length]);
             }
 
             // Decay factor from the excitation energy ratio (avoid adding energy).
@@ -2015,17 +2039,34 @@ impl CeltDecoder {
             for (i, v) in lpc_mem.iter_mut().enumerate().take(ord) {
                 *v = self.decode_mem[base + DECODE_BUFFER_SIZE - n - 1 - i];
             }
-            let extrap: Vec<f32> = self.decode_mem
-                [base + out_syn_idx..base + out_syn_idx + extrapolation_len]
-                .to_vec();
-            crate::celt::lpc::celt_iir(
-                &extrap,
-                &lc,
-                &mut self.decode_mem[base + out_syn_idx..base + out_syn_idx + extrapolation_len],
-                extrapolation_len,
-                ord,
-                &mut lpc_mem[..ord],
-            );
+            if extrapolation_len <= work.len() {
+                let extrap = &mut work[..extrapolation_len];
+                extrap.copy_from_slice(
+                    &self.decode_mem[base + out_syn_idx..base + out_syn_idx + extrapolation_len],
+                );
+                crate::celt::lpc::celt_iir(
+                    extrap,
+                    &lc,
+                    &mut self.decode_mem
+                        [base + out_syn_idx..base + out_syn_idx + extrapolation_len],
+                    extrapolation_len,
+                    ord,
+                    &mut lpc_mem[..ord],
+                );
+            } else {
+                let extrap: Vec<f32> = self.decode_mem
+                    [base + out_syn_idx..base + out_syn_idx + extrapolation_len]
+                    .to_vec();
+                crate::celt::lpc::celt_iir(
+                    &extrap,
+                    &lc,
+                    &mut self.decode_mem
+                        [base + out_syn_idx..base + out_syn_idx + extrapolation_len],
+                    extrapolation_len,
+                    ord,
+                    &mut lpc_mem[..ord],
+                );
+            }
             for i in 0..extrapolation_len {
                 let v = &mut self.decode_mem[base + out_syn_idx + i];
                 *v = v.clamp(-SIG_SAT, SIG_SAT);

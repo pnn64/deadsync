@@ -1,7 +1,6 @@
 pub const EC_SYM_BITS: u32 = 8;
 pub const EC_CODE_BITS: u32 = 32;
 pub const EC_SYM_MAX: u32 = (1 << EC_SYM_BITS) - 1;
-pub const EC_CODE_SHIFT: u32 = EC_CODE_BITS - EC_SYM_BITS - 1;
 pub const EC_CODE_TOP: u32 = 1 << (EC_CODE_BITS - 1);
 pub const EC_CODE_BOT: u32 = EC_CODE_TOP >> EC_SYM_BITS;
 pub const EC_CODE_EXTRA: u32 = (EC_CODE_BITS - 2) % EC_SYM_BITS + 1;
@@ -33,11 +32,19 @@ macro_rules! tell_frac_inline {
 }
 pub(crate) use tell_frac_inline;
 
-use std::borrow::Cow;
+const RCP_U32: [u64; 257] = {
+    let mut t = [0u64; 257];
+    let mut d = 2usize;
+    while d <= 256 {
+        t[d] = (((1u128 << 64) + d as u128 - 1) / d as u128) as u64;
+        d += 1;
+    }
+    t
+};
 
 #[derive(Clone)]
 pub struct RangeCoder<'a> {
-    pub buf: Cow<'a, [u8]>,
+    pub buf: &'a [u8],
     pub storage: u32,
     pub end_offs: u32,
     pub end_window: u32,
@@ -54,11 +61,11 @@ pub struct RangeCoder<'a> {
 impl RangeCoder<'static> {}
 
 impl<'a> RangeCoder<'a> {
+    #[inline]
     pub fn new_decoder(data: &'a [u8]) -> Self {
         let storage = data.len() as u32;
-        let buf = Cow::Borrowed(data);
         let mut rc = RangeCoder {
-            buf,
+            buf: data,
             storage,
             end_offs: 0,
             end_window: 0,
@@ -86,14 +93,21 @@ impl<'a> RangeCoder<'a> {
 
     #[inline(always)]
     fn normalize_decoder(&mut self) {
-        let mut guard = 0u32;
+        if self.rng <= EC_CODE_BOT {
+            self.normalize_decoder_slow();
+        }
+    }
+
+    /// Always-inlined normalization for `dec_unit_small` / `update`, where `rng`
+    /// shrinks by `ft` and drops below `EC_CODE_BOT` on almost every symbol.
+    #[inline(always)]
+    fn normalize_decoder_inline(&mut self) {
+        if self.rng == 0 {
+            self.error = 1;
+            self.rng = EC_CODE_BOT + 1;
+            return;
+        }
         while self.rng <= EC_CODE_BOT {
-            guard += 1;
-            if guard > 100 {
-                self.error = 1;
-                self.rng = EC_CODE_BOT + 1;
-                break;
-            }
             self.nbits_total += EC_SYM_BITS as i32;
             self.rng <<= EC_SYM_BITS;
 
@@ -106,9 +120,14 @@ impl<'a> RangeCoder<'a> {
         }
     }
 
+    #[inline(never)]
+    fn normalize_decoder_slow(&mut self) {
+        self.normalize_decoder_inline();
+    }
+
+    #[inline(always)]
     fn read_byte(&mut self) -> u8 {
-        if self.offs < self.storage {
-            let b = self.buf[self.offs as usize];
+        if let Some(&b) = self.buf.get(self.offs as usize) {
             self.offs += 1;
             b
         } else {
@@ -135,24 +154,38 @@ impl<'a> RangeCoder<'a> {
     }
 
     #[inline(always)]
-    pub fn dec_uint(&mut self, ft: u32) -> u32 {
-        if ft > 1 {
-            let ft_minus_1 = ft - 1;
-            let ftb = 32 - ft_minus_1.leading_zeros() as i32;
-            if ftb > 8 {
-                let s = ftb - 8;
-                let ft = (ft_minus_1 >> s) + 1;
-                let fs = self.decode(ft);
-                self.update(fs, fs.wrapping_add(1), ft);
-                let r = self.dec_bits(s as u32);
-                (fs << s) | r
-            } else {
-                let fs = self.decode(ft);
-                self.update(fs, fs.wrapping_add(1), ft);
-                fs
-            }
+    fn dec_unit_small(&mut self, ft: u32) -> u32 {
+        debug_assert!((2..=256).contains(&ft));
+        let r = ((u128::from(self.rng) * u128::from(RCP_U32[ft as usize])) >> 64) as u32;
+        let q = self.val / r;
+        let fs = if q < ft - 1 {
+            self.val %= r;
+            self.rng = r;
+            ft - 1 - q
         } else {
+            let s = r.wrapping_mul(ft - 1);
+            self.val = self.val.wrapping_sub(s);
+            self.rng = self.rng.wrapping_sub(s);
             0
+        };
+        self.normalize_decoder_inline();
+        fs
+    }
+
+    #[inline(always)]
+    pub fn dec_uint(&mut self, ft: u32) -> u32 {
+        if ft <= 1 {
+            return 0;
+        }
+        let ft_minus_1 = ft - 1;
+        let ftb = 32 - ft_minus_1.leading_zeros() as i32;
+        let s = (ftb - 8).max(0) as u32;
+        let ft_small = (ft_minus_1 >> s) + 1;
+        let fs = self.dec_unit_small(ft_small);
+        if s != 0 {
+            (fs << s) | self.dec_bits(s)
+        } else {
+            fs
         }
     }
 
@@ -177,6 +210,29 @@ impl<'a> RangeCoder<'a> {
         self.nbits_total += bits as i32;
     }
 
+    #[cold]
+    #[inline(never)]
+    fn refill_end_window_tail(&mut self) {
+        let mut window = self.end_window;
+        let mut used = self.nend_bits;
+        loop {
+            let byte = if (self.end_offs as usize) < self.buf.len() {
+                self.end_offs += 1;
+                self.buf[self.buf.len() - self.end_offs as usize]
+            } else {
+                0
+            };
+            window |= (byte as u32) << used;
+            used += 8;
+            if used > 32 - 8 {
+                break;
+            }
+        }
+        self.end_window = window;
+        self.nend_bits = used;
+    }
+
+    #[inline(always)]
     pub fn dec_bits(&mut self, bits: u32) -> u32 {
         if bits == 0 {
             return 0;
@@ -184,21 +240,26 @@ impl<'a> RangeCoder<'a> {
         let mut window = self.end_window;
         let mut used = self.nend_bits;
         if used < bits as i32 {
-            loop {
-                let byte = if self.end_offs < self.storage {
-                    self.end_offs += 1;
-                    self.buf[(self.storage - self.end_offs) as usize]
-                } else {
-                    0
+            let rem_bytes = self.buf.len().saturating_sub(self.end_offs as usize);
+            if rem_bytes >= 4 && (0..=24).contains(&used) {
+                let nbytes = ((32 - used) >> 3) as u32;
+                // SAFETY: `rem_bytes >= 4` and `rem_bytes <= self.buf.len()`, so
+                // `[rem_bytes - 4 .. rem_bytes]` is 4 valid bytes inside `self.buf`.
+                let raw = unsafe {
+                    let p = self.buf.as_ptr().add(rem_bytes - 4);
+                    u32::from_be(p.cast::<u32>().read_unaligned())
                 };
-                window |= (byte as u32) << used;
-                used += 8;
-                if used > 32 - 8 {
-                    break;
-                }
+                let shift = 32 - (nbytes << 3);
+                window |= (raw << shift) >> (shift - used as u32);
+                self.end_offs += nbytes;
+                used += (nbytes << 3) as i32;
+            } else {
+                self.refill_end_window_tail();
+                window = self.end_window;
+                used = self.nend_bits;
             }
         }
-        let ret = window & ((1 << bits) - 1);
+        let ret = window & ((1u32 << bits) - 1);
         self.end_window = window >> bits;
         self.nend_bits = used - bits as i32;
         self.nbits_total += bits as i32;
@@ -223,9 +284,15 @@ impl<'a> RangeCoder<'a> {
     }
 
     #[inline(always)]
-    fn celt_udiv(n: u32, d: u32) -> u32 {
+    pub(crate) fn celt_udiv(n: u32, d: u32) -> u32 {
         debug_assert!(d > 0);
-        n / d
+        if (2..=256).contains(&d) {
+            ((u128::from(n) * u128::from(RCP_U32[d as usize])) >> 64) as u32
+        } else if d == 1 {
+            n
+        } else {
+            n / d
+        }
     }
 
     #[inline(always)]
@@ -251,39 +318,7 @@ impl<'a> RangeCoder<'a> {
 
     #[inline(always)]
     fn normalize_encoder(&mut self) {
-        while self.rng <= EC_CODE_BOT {
-            let c = (self.val >> EC_CODE_SHIFT) as i32;
-            if c != EC_SYM_MAX as i32 {
-                let carry = c >> EC_SYM_BITS;
-                if self.rem >= 0 {
-                    if self.offs + self.end_offs < self.storage {
-                        self.buf.to_mut()[self.offs as usize] = (self.rem + carry) as u8;
-                        self.offs += 1;
-                    } else {
-                        self.error = 1;
-                    }
-                }
-                if self.ext > 0 {
-                    let sym = (EC_SYM_MAX as i32 + carry) & EC_SYM_MAX as i32;
-                    let ext = self.ext as usize;
-                    for _j in 0..ext {
-                        if self.offs + self.end_offs < self.storage {
-                            self.buf.to_mut()[self.offs as usize] = sym as u8;
-                            self.offs += 1;
-                        } else {
-                            self.error = 1;
-                        }
-                    }
-                    self.ext = 0;
-                }
-                self.rem = c & EC_SYM_MAX as i32;
-            } else {
-                self.ext += 1;
-            }
-            self.val = (self.val << EC_SYM_BITS) & (EC_CODE_TOP - 1);
-            self.rng <<= EC_SYM_BITS;
-            self.nbits_total = self.nbits_total.wrapping_add(EC_SYM_BITS as i32);
-        }
+        self.error = 1;
     }
 
     #[inline(always)]
@@ -318,22 +353,49 @@ impl<'a> RangeCoder<'a> {
         let mut s = self.rng;
         let d = self.val;
         let r = s >> ftb;
-        let mut ret = 0;
-        let mut t;
+        let mut ret = 0i32;
+        let mut t = s;
 
-        loop {
+        for &entry in icdf {
             t = s;
-            s = r.wrapping_mul(icdf[ret] as u32);
-            ret += 1;
+            s = r.wrapping_mul(entry as u32);
             if d >= s {
                 break;
             }
+            ret += 1;
         }
 
         self.val = d.wrapping_sub(s);
         self.rng = t.wrapping_sub(s);
         self.normalize_decoder();
-        (ret - 1) as i32
+        ret
+    }
+
+    /// Specialized `decode_icdf(&[p0, 0], 8)` for binary SILK signs and LSBs.
+    #[inline(always)]
+    pub fn decode_icdf_2_ftb8(&mut self, p0: u8) -> i32 {
+        let s0 = self.rng;
+        let d = self.val;
+        let s1 = (s0 >> 8).wrapping_mul(p0 as u32);
+        let ret = if d >= s1 {
+            self.val = d.wrapping_sub(s1);
+            self.rng = s0.wrapping_sub(s1);
+            0
+        } else {
+            self.rng = s1;
+            1
+        };
+        self.normalize_decoder();
+        ret
+    }
+
+    #[inline(always)]
+    pub fn decode_bin(&mut self, bits: u32) -> u32 {
+        let ft = 1u32 << bits;
+        let r = self.rng >> bits;
+        self.ext = r;
+        let s = self.val / r;
+        ft - ft.min(s.wrapping_add(1))
     }
 
     #[inline(always)]
@@ -353,7 +415,7 @@ impl<'a> RangeCoder<'a> {
         } else {
             self.rng.wrapping_sub(s)
         };
-        self.normalize_decoder();
+        self.normalize_decoder_inline();
     }
 
     fn laplace_get_freq1(&self, fs0: u32, decay: i32) -> u32 {
@@ -361,8 +423,9 @@ impl<'a> RangeCoder<'a> {
         ((ft as i32 * (16384 - decay)) >> 15) as u32
     }
 
+    #[inline]
     pub fn laplace_decode(&mut self, fs: u32, decay: i32) -> i32 {
-        let fm = self.decode(1 << 15);
+        let fm = self.decode_bin(15);
         let mut fl = 0;
         let mut fs_val = fs;
         let mut val = 0;
@@ -397,14 +460,8 @@ impl<'a> RangeCoder<'a> {
     }
 
     #[inline(always)]
-    fn write_byte_at_end(&mut self, value: u8) {
-        if self.offs + self.end_offs < self.storage {
-            self.end_offs += 1;
-            let idx = (self.storage - self.end_offs) as usize;
-            self.buf.to_mut()[idx] = value;
-        } else {
-            self.error = 1;
-        }
+    fn write_byte_at_end(&mut self, _value: u8) {
+        self.error = 1;
     }
 }
 
@@ -412,5 +469,25 @@ impl<'a> RangeCoder<'a> {
 mod tests {
     use super::*;
 
-    impl RangeCoder<'_> {}
+    #[test]
+    fn small_reciprocal_division_matches_u32_div() {
+        for d in 1..=256u32 {
+            let samples = [
+                0u32,
+                1,
+                d.saturating_sub(1),
+                d,
+                d + 1,
+                1 << 23,
+                (1 << 23) + d - 1,
+                1 << 31,
+                u32::MAX - d,
+                u32::MAX - 1,
+                u32::MAX,
+            ];
+            for n in samples {
+                assert_eq!(RangeCoder::celt_udiv(n, d), n / d, "n={n} d={d}");
+            }
+        }
+    }
 }

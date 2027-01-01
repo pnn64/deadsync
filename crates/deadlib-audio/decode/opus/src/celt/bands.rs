@@ -29,14 +29,12 @@ impl BandScratch {
 }
 
 pub struct BandCtx<'a, 'b> {
-    pub encode: bool,
     pub m: &'a CeltMode,
     pub i: usize,
     pub band_e: &'a [f32],
     pub rc: &'a mut RangeCoder<'b>,
     pub spread: i32,
     pub remaining_bits: i32,
-    pub resynth: bool,
     pub tf_change: i32,
     pub intensity: usize,
     pub avoid_split_noise: bool,
@@ -113,21 +111,60 @@ pub const SPREAD_AGGRESSIVE: i32 = 3;
 /// vectorisation belongs here with a differential test beside it, not as a
 /// second implementation the dispatcher declines to call.
 pub fn haar1(x: &mut [f32], n0: usize, stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if stride >= 8 && super::have_avx() {
+        unsafe {
+            haar1_avx(x, n0, stride);
+        }
+        return;
+    }
     haar1_scalar(x, n0, stride);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn haar1_avx(x: &mut [f32], n0: usize, stride: usize) {
+    use crate::x86_intrinsics::*;
+
+    let n = n0 >> 1;
+    let x = &mut x[..stride * (2 * n)];
+    let ptr = x.as_mut_ptr();
+    let scale = std::f32::consts::FRAC_1_SQRT_2;
+    let vscale = _mm256_set1_ps(scale);
+    for j in 0..n {
+        let p1 = ptr.add(stride * (2 * j));
+        let p2 = ptr.add(stride * (2 * j + 1));
+        let mut i = 0;
+        while i + 8 <= stride {
+            let t1 = _mm256_mul_ps(vscale, _mm256_loadu_ps(p1.add(i)));
+            let t2 = _mm256_mul_ps(vscale, _mm256_loadu_ps(p2.add(i)));
+            _mm256_storeu_ps(p1.add(i), _mm256_add_ps(t1, t2));
+            _mm256_storeu_ps(p2.add(i), _mm256_sub_ps(t1, t2));
+            i += 8;
+        }
+        while i < stride {
+            let t1 = scale * *p1.add(i);
+            let t2 = scale * *p2.add(i);
+            *p1.add(i) = t1 + t2;
+            *p2.add(i) = t1 - t2;
+            i += 1;
+        }
+    }
 }
 
 #[inline]
 fn haar1_scalar(x: &mut [f32], n0: usize, stride: usize) {
     let n = n0 >> 1;
     let scale = std::f32::consts::FRAC_1_SQRT_2;
-    for i in 0..stride {
-        for j in 0..n {
-            let idx1 = stride * 2 * j + i;
-            let idx2 = stride * (2 * j + 1) + i;
-            let tmp1 = scale * x[idx1];
-            let tmp2 = scale * x[idx2];
-            x[idx1] = tmp1 + tmp2;
-            x[idx2] = tmp1 - tmp2;
+    let x = &mut x[..stride * (2 * n)];
+    for j in 0..n {
+        let base1 = stride * (2 * j);
+        let base2 = base1 + stride;
+        for i in 0..stride {
+            let tmp1 = scale * x[base1 + i];
+            let tmp2 = scale * x[base2 + i];
+            x[base1 + i] = tmp1 + tmp2;
+            x[base2 + i] = tmp1 - tmp2;
         }
     }
 }
@@ -315,9 +352,101 @@ pub fn stereo_itheta(x: &[f32], y: &[f32], stereo: bool, n: usize) -> i32 {
     unsafe { stereo_itheta_neon(x, y, stereo, n) }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn stereo_itheta_avx_fma(x: &[f32], y: &[f32], stereo: bool, n: usize) -> i32 {
+    use crate::x86_intrinsics::*;
+
+    let x = &x[..n];
+    let y = &y[..n];
+    let xp = x.as_ptr();
+    let yp = y.as_ptr();
+    let mut sum_mid0 = _mm256_setzero_ps();
+    let mut sum_side0 = _mm256_setzero_ps();
+    let mut sum_mid1 = _mm256_setzero_ps();
+    let mut sum_side1 = _mm256_setzero_ps();
+    let mut i = 0;
+
+    if stereo {
+        while i + 16 <= n {
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            let y0 = _mm256_loadu_ps(yp.add(i));
+            let x1 = _mm256_loadu_ps(xp.add(i + 8));
+            let y1 = _mm256_loadu_ps(yp.add(i + 8));
+            let m0 = _mm256_add_ps(x0, y0);
+            let s0 = _mm256_sub_ps(x0, y0);
+            let m1 = _mm256_add_ps(x1, y1);
+            let s1 = _mm256_sub_ps(x1, y1);
+            sum_mid0 = _mm256_fmadd_ps(m0, m0, sum_mid0);
+            sum_side0 = _mm256_fmadd_ps(s0, s0, sum_side0);
+            sum_mid1 = _mm256_fmadd_ps(m1, m1, sum_mid1);
+            sum_side1 = _mm256_fmadd_ps(s1, s1, sum_side1);
+            i += 16;
+        }
+        while i + 8 <= n {
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            let y0 = _mm256_loadu_ps(yp.add(i));
+            let m0 = _mm256_add_ps(x0, y0);
+            let s0 = _mm256_sub_ps(x0, y0);
+            sum_mid0 = _mm256_fmadd_ps(m0, m0, sum_mid0);
+            sum_side0 = _mm256_fmadd_ps(s0, s0, sum_side0);
+            i += 8;
+        }
+    } else {
+        while i + 16 <= n {
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            let y0 = _mm256_loadu_ps(yp.add(i));
+            let x1 = _mm256_loadu_ps(xp.add(i + 8));
+            let y1 = _mm256_loadu_ps(yp.add(i + 8));
+            sum_mid0 = _mm256_fmadd_ps(x0, x0, sum_mid0);
+            sum_side0 = _mm256_fmadd_ps(y0, y0, sum_side0);
+            sum_mid1 = _mm256_fmadd_ps(x1, x1, sum_mid1);
+            sum_side1 = _mm256_fmadd_ps(y1, y1, sum_side1);
+            i += 16;
+        }
+        while i + 8 <= n {
+            let x0 = _mm256_loadu_ps(xp.add(i));
+            let y0 = _mm256_loadu_ps(yp.add(i));
+            sum_mid0 = _mm256_fmadd_ps(x0, x0, sum_mid0);
+            sum_side0 = _mm256_fmadd_ps(y0, y0, sum_side0);
+            i += 8;
+        }
+    }
+
+    let hsum = |v: __m256| -> f32 {
+        let lo = _mm256_castps256_ps128(v);
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2)))
+    };
+    let mut emid = 1e-15f32 + hsum(_mm256_add_ps(sum_mid0, sum_mid1));
+    let mut eside = 1e-15f32 + hsum(_mm256_add_ps(sum_side0, sum_side1));
+
+    if stereo {
+        for j in i..n {
+            let m = x[j] + y[j];
+            let s = x[j] - y[j];
+            emid += m * m;
+            eside += s * s;
+        }
+    } else {
+        for j in i..n {
+            emid += x[j] * x[j];
+            eside += y[j] * y[j];
+        }
+    }
+    let theta_norm = celt_atan2p_norm(eside.sqrt(), emid.sqrt());
+    (0.5 + 16384.0 * theta_norm) as i32
+}
+
 #[inline(always)]
 #[cfg(not(target_arch = "aarch64"))]
 pub fn stereo_itheta(x: &[f32], y: &[f32], stereo: bool, n: usize) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && super::have_avx_fma() {
+        return unsafe { stereo_itheta_avx_fma(x, y, stereo, n) };
+    }
     let mut emid = 1e-15f32;
     let mut eside = 1e-15f32;
     if stereo {
@@ -377,8 +506,8 @@ pub struct SplitCtx {
     pub qalloc: i32,
 }
 
-#[inline(always)]
-pub fn compute_theta(
+#[inline]
+pub fn compute_theta<const ENCODE: bool>(
     ctx: &mut BandCtx,
     sctx: &mut SplitCtx,
     x: &mut [f32],
@@ -400,14 +529,14 @@ pub fn compute_theta(
     }
 
     let mut itheta = 0;
-    if ctx.encode {
+    if ENCODE {
         itheta = stereo_itheta(x, y, stereo, n);
     }
 
     let tell_start = tell_frac_inline!(ctx.rc);
 
     if qn != 1 {
-        if ctx.encode {
+        if ENCODE {
             // libopus also has a directed-rounding path here, driven by
             // `ctx->theta_round`, for the second pass of its stereo-theta RDO
             // search (celt/bands.c, quant_band_stereo). That search is not
@@ -432,7 +561,7 @@ pub fn compute_theta(
             let p0 = 3;
             let x0 = qn / 2;
             let ft = p0 * (x0 + 1) + x0;
-            if ctx.encode {
+            if ENCODE {
                 let fl = if itheta <= x0 {
                     p0 * itheta
                 } else {
@@ -464,14 +593,14 @@ pub fn compute_theta(
                 ctx.rc.update(fl as u32, fh as u32, ft as u32);
             }
         } else if b0 > 1 || stereo {
-            if ctx.encode {
+            if ENCODE {
                 ctx.rc.enc_uint(itheta as u32, (qn + 1) as u32);
             } else {
                 itheta = ctx.rc.dec_uint((qn + 1) as u32) as i32;
             }
         } else {
             let ft = ((qn >> 1) + 1) * ((qn >> 1) + 1);
-            if ctx.encode {
+            if ENCODE {
                 let fs = if itheta <= (qn >> 1) {
                     itheta + 1
                 } else {
@@ -498,8 +627,8 @@ pub fn compute_theta(
                 }
             }
         }
-        itheta = (itheta as u32 * 16384 / qn as u32) as i32;
-        if ctx.encode && stereo {
+        itheta = RangeCoder::celt_udiv(itheta as u32 * 16384, qn as u32) as i32;
+        if ENCODE && stereo {
             if itheta == 0 {
                 intensity_stereo(ctx.m, x, y, ctx.band_e, ctx.i, n);
             } else {
@@ -507,7 +636,7 @@ pub fn compute_theta(
             }
         }
     } else if stereo {
-        if ctx.encode {
+        if ENCODE {
             let inv = itheta > 8192 && !ctx.disable_inv;
             if inv {
                 for yv in y[..n].iter_mut() {
@@ -656,7 +785,7 @@ fn quant_partition_encode(
         let b_blocks = (b_blocks + 1) >> 1;
         let (x_mid, x_side) = x.split_at_mut(mid);
 
-        compute_theta(
+        compute_theta::<true>(
             ctx,
             &mut sctx,
             x_mid,
@@ -793,8 +922,7 @@ fn quant_partition_encode(
     }
 }
 
-#[inline(always)]
-pub fn quant_partition(
+pub fn quant_partition<const RESYNTH: bool>(
     ctx: &mut BandCtx,
     x: &mut [f32],
     n: usize,
@@ -840,7 +968,7 @@ pub fn quant_partition(
         let b_blocks = (b_blocks + 1) >> 1;
         let (x_mid, x_side) = x.split_at_mut(mid);
 
-        compute_theta(
+        compute_theta::<false>(
             ctx,
             &mut sctx,
             x_mid,
@@ -883,26 +1011,26 @@ pub fn quant_partition(
         };
 
         if mbits >= sbits {
-            let mid_mask = quant_partition(
+            let mid_mask = quant_partition::<RESYNTH>(
                 ctx, x_mid, mid, mbits, b_blocks, lb_mid, lm, mid_gain, fill_mut,
             );
             let rebalance = mbits - (remaining_bits - ctx.remaining_bits);
             if rebalance > (3 << 3) && sctx.itheta != 0 {
                 sbits += rebalance - (3 << 3);
             }
-            let side_mask = quant_partition(
+            let side_mask = quant_partition::<RESYNTH>(
                 ctx, x_side, mid, sbits, b_blocks, lb_side, lm, side_gain, side_fill,
             );
             mid_mask | (side_mask << side_shift)
         } else {
-            let side_mask = quant_partition(
+            let side_mask = quant_partition::<RESYNTH>(
                 ctx, x_side, mid, sbits, b_blocks, lb_side, lm, side_gain, side_fill,
             );
             let rebalance = sbits - (remaining_bits - ctx.remaining_bits);
             if rebalance > (3 << 3) && sctx.itheta != 16384 {
                 mbits += rebalance - (3 << 3);
             }
-            let mid_mask = quant_partition(
+            let mid_mask = quant_partition::<RESYNTH>(
                 ctx, x_mid, mid, mbits, b_blocks, lb_mid, lm, mid_gain, fill_mut,
             );
             mid_mask | (side_mask << side_shift)
@@ -933,7 +1061,7 @@ pub fn quant_partition(
             )
         } else {
             let mut cm = 0u32;
-            if ctx.resynth {
+            if RESYNTH {
                 let cm_mask = (1u32 << b_blocks) - 1;
                 let fill_masked = fill & cm_mask;
                 if fill_masked == 0 {
@@ -1038,7 +1166,7 @@ const ORDERY_TABLE: [i32; 30] = [
     1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5,
 ];
 
-fn quant_band_n1(
+fn quant_band_n1<const ENCODE: bool, const RESYNTH: bool>(
     ctx: &mut BandCtx,
     x: &mut [f32],
     y: Option<&mut [f32]>,
@@ -1046,7 +1174,7 @@ fn quant_band_n1(
 ) -> u32 {
     let mut sign = 0;
     if ctx.remaining_bits >= 1 << BITRES {
-        if ctx.encode {
+        if ENCODE {
             sign = if x[0] < 0.0 { 1 } else { 0 };
             ctx.rc.enc_bits(sign as u32, 1);
         } else {
@@ -1054,13 +1182,13 @@ fn quant_band_n1(
         }
         ctx.remaining_bits -= 1 << BITRES;
     }
-    if ctx.resynth {
+    if RESYNTH {
         x[0] = if sign != 0 { -1.0 } else { 1.0 };
     }
     if let Some(y_val) = y {
         let mut y_sign = 0;
         if ctx.remaining_bits >= 1 << BITRES {
-            if ctx.encode {
+            if ENCODE {
                 y_sign = if y_val[0] < 0.0 { 1 } else { 0 };
                 ctx.rc.enc_bits(y_sign as u32, 1);
             } else {
@@ -1068,7 +1196,7 @@ fn quant_band_n1(
             }
             ctx.remaining_bits -= 1 << BITRES;
         }
-        if ctx.resynth {
+        if RESYNTH {
             y_val[0] = if y_sign != 0 { -1.0 } else { 1.0 };
         }
     }
@@ -1084,7 +1212,7 @@ fn quant_band_n1(
 }
 
 #[inline(always)]
-pub fn quant_band(
+pub fn quant_band<const ENCODE: bool, const RESYNTH: bool>(
     ctx: &mut BandCtx,
     x: &mut [f32],
     n: usize,
@@ -1101,11 +1229,16 @@ pub fn quant_band(
     let long_blocks = b0 == 1;
 
     if n == 1 {
-        return quant_band_n1(ctx, x, None, lowband_out);
+        return quant_band_n1::<ENCODE, RESYNTH>(ctx, x, None, lowband_out);
     }
 
     let mut b_blocks = b_blocks;
-    let mut n_b = n / b_blocks as usize;
+    let b_u = b_blocks as usize;
+    let mut n_b = if b_u.is_power_of_two() {
+        n >> b_u.trailing_zeros()
+    } else {
+        n / b_u
+    };
     let mut time_divide = 0;
     let mut recombine = 0;
     let mut tf_change_local = ctx.tf_change;
@@ -1120,7 +1253,7 @@ pub fn quant_band(
     static BIT_INTERLEAVE_TABLE: [u8; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3];
 
     for k in 0..recombine {
-        if ctx.encode {
+        if ENCODE {
             haar1(x, n >> k, 1 << k);
         }
         if let Some(ref mut lb) = lowband_buf {
@@ -1133,7 +1266,7 @@ pub fn quant_band(
     n_b <<= recombine;
 
     while n_b & 1 == 0 && tf_change_local < 0 {
-        if ctx.encode {
+        if ENCODE {
             haar1(x, n_b, b_blocks as usize);
         }
         if let Some(ref mut lb) = lowband_buf {
@@ -1150,7 +1283,7 @@ pub fn quant_band(
     let n_b0 = n_b;
 
     if b_blocks > 1 {
-        if ctx.encode {
+        if ENCODE {
             deinterleave_hadamard(
                 x,
                 n_b >> recombine as usize,
@@ -1170,13 +1303,13 @@ pub fn quant_band(
         }
     }
 
-    let cm = if ctx.encode {
+    let cm = if ENCODE {
         quant_partition_encode(ctx, x, n, b, b_blocks, lowband_buf, lm, gain, fill)
     } else {
-        quant_partition(ctx, x, n, b, b_blocks, lowband_buf, lm, gain, fill)
+        quant_partition::<RESYNTH>(ctx, x, n, b, b_blocks, lowband_buf, lm, gain, fill)
     };
 
-    if ctx.resynth {
+    if RESYNTH {
         let mut cm = cm;
 
         if b_blocks > 1 {
@@ -1211,6 +1344,15 @@ pub fn quant_band(
 
         if let Some(lb_out) = lowband_out {
             let scale = (n0 as f32).sqrt();
+            #[cfg(target_arch = "x86_64")]
+            if n0 >= 8 && super::have_avx2() {
+                unsafe { scale_slice_avx2(x, lb_out, scale, n0) };
+            } else {
+                for j in 0..n0 {
+                    lb_out[j] = scale * x[j];
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             for j in 0..n0 {
                 lb_out[j] = scale * x[j];
             }
@@ -1222,25 +1364,128 @@ pub fn quant_band(
     cm
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn stereo_merge_avx_fma(x: &mut [f32], y: &mut [f32], mid: f32, n: usize) {
+    use crate::x86_intrinsics::*;
+
+    let x = &mut x[..n];
+    let y = &mut y[..n];
+    let xp = x.as_mut_ptr();
+    let yp = y.as_mut_ptr();
+
+    let mut dot_xy0 = _mm256_setzero_ps();
+    let mut dot_yy0 = _mm256_setzero_ps();
+    let mut dot_xy1 = _mm256_setzero_ps();
+    let mut dot_yy1 = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let vx0 = _mm256_loadu_ps(xp.add(i));
+        let vy0 = _mm256_loadu_ps(yp.add(i));
+        let vx1 = _mm256_loadu_ps(xp.add(i + 8));
+        let vy1 = _mm256_loadu_ps(yp.add(i + 8));
+        dot_xy0 = _mm256_fmadd_ps(vy0, vx0, dot_xy0);
+        dot_yy0 = _mm256_fmadd_ps(vy0, vy0, dot_yy0);
+        dot_xy1 = _mm256_fmadd_ps(vy1, vx1, dot_xy1);
+        dot_yy1 = _mm256_fmadd_ps(vy1, vy1, dot_yy1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let vx0 = _mm256_loadu_ps(xp.add(i));
+        let vy0 = _mm256_loadu_ps(yp.add(i));
+        dot_xy0 = _mm256_fmadd_ps(vy0, vx0, dot_xy0);
+        dot_yy0 = _mm256_fmadd_ps(vy0, vy0, dot_yy0);
+        i += 8;
+    }
+    let hsum = |v: __m256| -> f32 {
+        let lo = _mm256_castps256_ps128(v);
+        let hi = _mm256_extractf128_ps::<1>(v);
+        let s4 = _mm_add_ps(lo, hi);
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2)))
+    };
+    let mut xy = hsum(_mm256_add_ps(dot_xy0, dot_xy1));
+    let mut side_e = hsum(_mm256_add_ps(dot_yy0, dot_yy1));
+    for j in i..n {
+        let vx = *xp.add(j);
+        let vy = *yp.add(j);
+        xy += vy * vx;
+        side_e += vy * vy;
+    }
+
+    let xp_val = mid * xy;
+    let el = mid * mid + side_e - 2.0 * xp_val;
+    let er = mid * mid + side_e + 2.0 * xp_val;
+    if er < 6e-4f32 || el < 6e-4f32 {
+        y.copy_from_slice(x);
+        return;
+    }
+
+    let lgain = 1.0 / el.sqrt();
+    let rgain = 1.0 / er.sqrt();
+    let vmid = _mm256_set1_ps(mid);
+    let vlg = _mm256_set1_ps(lgain);
+    let vrg = _mm256_set1_ps(rgain);
+    i = 0;
+    while i + 8 <= n {
+        let l = _mm256_mul_ps(vmid, _mm256_loadu_ps(xp.add(i)));
+        let r = _mm256_loadu_ps(yp.add(i));
+        _mm256_storeu_ps(xp.add(i), _mm256_mul_ps(vlg, _mm256_sub_ps(l, r)));
+        _mm256_storeu_ps(yp.add(i), _mm256_mul_ps(vrg, _mm256_add_ps(l, r)));
+        i += 8;
+    }
+    for j in i..n {
+        let l = mid * *xp.add(j);
+        let r = *yp.add(j);
+        *xp.add(j) = lgain * (l - r);
+        *yp.add(j) = rgain * (l + r);
+    }
+}
+
 pub fn stereo_merge(x: &mut [f32], y: &mut [f32], mid: f32, _side: f32, n: usize) {
-    let xp = mid * norm_inner_product(y, x, n);
-    let side_e = norm_inner_product(y, y, n);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 8 && super::have_avx_fma() {
+        unsafe {
+            stereo_merge_avx_fma(x, y, mid, n);
+        }
+        return;
+    }
+    let x = &mut x[..n];
+    let y = &mut y[..n];
+    let (mut xy, mut side_e) = (0.0f32, 0.0f32);
+    let (x_chunks, x_tail) = x.as_chunks::<4>();
+    let (y_chunks, y_tail) = y.as_chunks::<4>();
+    let mut xy4 = [0.0f32; 4];
+    let mut yy4 = [0.0f32; 4];
+    for (xc, yc) in x_chunks.iter().zip(y_chunks) {
+        for i in 0..4 {
+            xy4[i] += yc[i] * xc[i];
+            yy4[i] += yc[i] * yc[i];
+        }
+    }
+    xy += (xy4[0] + xy4[2]) + (xy4[1] + xy4[3]);
+    side_e += (yy4[0] + yy4[2]) + (yy4[1] + yy4[3]);
+    for (&xv, &yv) in x_tail.iter().zip(y_tail) {
+        xy += yv * xv;
+        side_e += yv * yv;
+    }
+    let xp = mid * xy;
     let el = mid * mid + side_e - 2.0 * xp;
     let er = mid * mid + side_e + 2.0 * xp;
 
     if er < 6e-4f32 || el < 6e-4f32 {
-        y[..n].copy_from_slice(&x[..n]);
+        y.copy_from_slice(x);
         return;
     }
 
     let lgain = 1.0 / el.sqrt();
     let rgain = 1.0 / er.sqrt();
 
-    for i in 0..n {
-        let l = mid * x[i];
-        let r = y[i];
-        x[i] = lgain * (l - r);
-        y[i] = rgain * (l + r);
+    for (xv, yv) in x.iter_mut().zip(y.iter_mut()) {
+        let l = mid * *xv;
+        let r = *yv;
+        *xv = lgain * (l - r);
+        *yv = rgain * (l + r);
     }
 }
 
@@ -1363,8 +1608,7 @@ fn prepare_lowband_views<'a>(
     (Some(&mut norm[lb_start..lb_end]), None)
 }
 
-#[inline(always)]
-pub fn quant_band_stereo(
+pub fn quant_band_stereo<const ENCODE: bool, const RESYNTH: bool>(
     ctx: &mut BandCtx,
     x: &mut [f32],
     y: &mut [f32],
@@ -1378,10 +1622,10 @@ pub fn quant_band_stereo(
     fill: u32,
 ) -> u32 {
     if n == 1 {
-        return quant_band_n1(ctx, x, Some(y), lowband_out);
+        return quant_band_n1::<ENCODE, RESYNTH>(ctx, x, Some(y), lowband_out);
     }
 
-    if ctx.encode
+    if ENCODE
         && (ctx.band_e[ctx.i] < MIN_STEREO_ENERGY
             || ctx.band_e[ctx.m.nb_ebands + ctx.i] < MIN_STEREO_ENERGY)
     {
@@ -1402,7 +1646,7 @@ pub fn quant_band_stereo(
     };
     let mut b_mut = b;
     let mut fill_mut = fill;
-    compute_theta(
+    compute_theta::<ENCODE>(
         ctx,
         &mut sctx,
         x,
@@ -1432,7 +1676,7 @@ pub fn quant_band_stereo(
 
         let mut sign = 0;
         if sbits != 0 {
-            if ctx.encode {
+            if ENCODE {
                 sign = if c {
                     if (y[0] * x[1] - y[1] * x[0]) < 0.0 {
                         1
@@ -1451,7 +1695,7 @@ pub fn quant_band_stereo(
         }
         let sign_val = (1 - 2 * sign) as f32;
         let cm = if c {
-            let cm = quant_band(
+            let cm = quant_band::<ENCODE, RESYNTH>(
                 ctx,
                 y,
                 n,
@@ -1467,7 +1711,7 @@ pub fn quant_band_stereo(
             x[1] = sign_val * y[0];
             cm
         } else {
-            let cm = quant_band(
+            let cm = quant_band::<ENCODE, RESYNTH>(
                 ctx,
                 x,
                 n,
@@ -1484,7 +1728,7 @@ pub fn quant_band_stereo(
             cm
         };
 
-        if ctx.resynth {
+        if RESYNTH {
             let x0 = x[0];
             let x1 = x[1];
             let y0 = y[0];
@@ -1517,7 +1761,7 @@ pub fn quant_band_stereo(
     let mut cm;
 
     if mbits >= sbits {
-        cm = quant_band(
+        cm = quant_band::<ENCODE, RESYNTH>(
             ctx,
             x,
             n,
@@ -1533,7 +1777,7 @@ pub fn quant_band_stereo(
         if rebalance > (3 << 3) && sctx.itheta != 0 {
             sbits += rebalance - (3 << 3);
         }
-        cm |= quant_band(
+        cm |= quant_band::<ENCODE, RESYNTH>(
             ctx,
             y,
             n,
@@ -1546,7 +1790,7 @@ pub fn quant_band_stereo(
             fill_mut >> b_blocks,
         );
     } else {
-        cm = quant_band(
+        cm = quant_band::<ENCODE, RESYNTH>(
             ctx,
             y,
             n,
@@ -1562,7 +1806,7 @@ pub fn quant_band_stereo(
         if rebalance > (3 << 3) && sctx.itheta != 16384 {
             mbits += rebalance - (3 << 3);
         }
-        cm |= quant_band(
+        cm |= quant_band::<ENCODE, RESYNTH>(
             ctx,
             x,
             n,
@@ -1576,7 +1820,7 @@ pub fn quant_band_stereo(
         );
     }
 
-    if ctx.resynth {
+    if RESYNTH {
         stereo_merge(x, y, mid_gain, side_gain, n);
         if sctx.inv {
             for yv in y[..n].iter_mut() {
@@ -1587,8 +1831,8 @@ pub fn quant_band_stereo(
     cm
 }
 
-pub(super) fn quant_all_bands(
-    encode: bool,
+#[inline(never)]
+pub(super) fn quant_all_bands<const ENCODE: bool, const RESYNTH: bool>(
     m: &CeltMode,
     start: usize,
     end: usize,
@@ -1607,7 +1851,6 @@ pub(super) fn quant_all_bands(
     rc: &mut RangeCoder,
     lm: i32,
     coded_bands: i32,
-    resynth: bool,
     disable_inv: bool,
     seed: &mut u32,
     scratch: &mut BandScratch,
@@ -1658,7 +1901,14 @@ pub(super) fn quant_all_bands(
 
         let mut b = 0i32;
         if i < coded_bands as usize {
-            let curr_balance = celt_sudiv(balance_val, 3i32.min(coded_bands - i as i32));
+            let rem_bands = coded_bands - i as i32;
+            let curr_balance = if rem_bands >= 3 {
+                balance_val / 3
+            } else if rem_bands == 2 {
+                balance_val / 2
+            } else {
+                balance_val
+            };
             b = 0i32.max(16383i32.min((remaining_bits + 1).min(pulses[i] + curr_balance)));
         }
 
@@ -1671,14 +1921,14 @@ pub(super) fn quant_all_bands(
 
         let band_start_abs = m_val * e_band_i;
         let start_abs = m_val * (e_bands[start] as usize);
-        if resynth
+        if RESYNTH
             && ((band_start_abs as isize - n as isize >= start_abs as isize) || i == start + 1)
             && (update_lowband || lowband_offset == 0)
         {
             lowband_offset = i;
         }
 
-        if resynth && i == start + 1 {
+        if RESYNTH && i == start + 1 {
             special_hybrid_folding(m, norm, start, m_val);
             if *dual_stereo {
                 special_hybrid_folding(m, norm2, start, m_val);
@@ -1724,14 +1974,12 @@ pub(super) fn quant_all_bands(
         }
 
         let mut ctx = BandCtx {
-            encode,
             m,
             i,
             band_e,
             rc,
             spread,
             remaining_bits,
-            resynth,
             tf_change,
             intensity,
             avoid_split_noise,
@@ -1743,10 +1991,10 @@ pub(super) fn quant_all_bands(
 
         let x_slice = &mut x[offset..offset + n];
         let band_uses_direct_norm = i >= m.eff_ebands;
-        let allow_lowband_scratch = !(band_uses_direct_norm || (last && !encode));
+        let allow_lowband_scratch = !(band_uses_direct_norm || (last && !ENCODE));
         if *dual_stereo && i == intensity {
             *dual_stereo = false;
-            if resynth {
+            if RESYNTH {
                 for j in 0..norm_pos {
                     norm[j] = 0.5 * (norm[j] + norm2[j]);
                 }
@@ -1765,7 +2013,7 @@ pub(super) fn quant_all_bands(
                 n,
                 !last,
             );
-            x_cm = quant_band(
+            x_cm = quant_band::<ENCODE, RESYNTH>(
                 &mut ctx,
                 x_slice,
                 n,
@@ -1787,7 +2035,7 @@ pub(super) fn quant_all_bands(
                 n,
                 !last,
             );
-            y_cm = quant_band(
+            y_cm = quant_band::<ENCODE, RESYNTH>(
                 &mut ctx,
                 y_slice,
                 n,
@@ -1810,7 +2058,7 @@ pub(super) fn quant_all_bands(
                 n,
                 !last,
             );
-            x_cm = quant_band_stereo(
+            x_cm = quant_band_stereo::<ENCODE, RESYNTH>(
                 &mut ctx,
                 x_slice,
                 y_slice,
@@ -1834,7 +2082,9 @@ pub(super) fn quant_all_bands(
                 n,
                 !last,
             );
-            x_cm = quant_band(&mut ctx, x_slice, n, b, b_blocks, lb, lm, lb_out, 1.0, x_cm);
+            x_cm = quant_band::<ENCODE, RESYNTH>(
+                &mut ctx, x_slice, n, b, b_blocks, lb, lm, lb_out, 1.0, x_cm,
+            );
             y_cm = x_cm;
         }
 
@@ -1931,6 +2181,37 @@ unsafe fn scale_slice_neon(src: &[f32], dst: &mut [f32], scale: f32, n: usize) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn exp2_db_f32_cold(clamped: f32) -> f32 {
+    (std::f64::consts::LN_2 * f64::from(clamped)).exp() as f32
+}
+
+/// Fast double-precision `2^(band_log.min(32.0))` cast to `f32`, avoiding 42 libm `exp()` calls per stereo frame.
+#[inline(always)]
+fn exp2_db_f32(band_log: f32) -> f32 {
+    let clamped = band_log.min(32.0);
+    if clamped < -126.0 {
+        return exp2_db_f32_cold(clamped);
+    }
+    let x = f64::from(clamped);
+    // Avoid libm `round()` on baseline x86-64 (no SSE4.1 `roundsd`): `x + 126.5 >= 0.5`
+    // truncates to the nearest integer in one `cvttsd2si`.
+    let k_int = (x + 126.5) as i64 - 126;
+    let t = (x - k_int as f64) * std::f64::consts::LN_2;
+    let pow2_k = f64::from_bits(((k_int + 1023) as u64) << 52);
+    let exp_t = 1.0
+        + t * (1.0
+            + t * (0.5
+                + t * (1.0 / 6.0
+                    + t * (1.0 / 24.0
+                        + t * (1.0 / 120.0
+                            + t * (1.0 / 720.0
+                                + t * (1.0 / 5_040.0
+                                    + t * (1.0 / 40_320.0 + t * (1.0 / 362_880.0)))))))));
+    (pow2_k * exp_t) as f32
+}
+
 pub fn denormalise_bands(
     m: &CeltMode,
     x: &[f32],
@@ -1948,7 +2229,7 @@ pub fn denormalise_bands(
     // inverse transform.
     let cutoff = frame_size / downsample;
     #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let use_avx2 = super::have_avx2();
 
     for (c, channel) in freq.chunks_exact_mut(frame_size).take(channels).enumerate() {
         let mut filled = ((m.e_bands[start] as usize) << lm).min(cutoff);
@@ -1970,7 +2251,7 @@ pub fn denormalise_bands(
             let band_log = band_e[c * m.nb_ebands + i];
 
             // Match C: celt_exp2_db(MIN32(32.f, lg)) — cap gain to prevent overflow
-            let g = (std::f64::consts::LN_2 * f64::from(band_log.min(32.0))).exp() as f32;
+            let g = exp2_db_f32(band_log);
             let src = &x[base..base + n];
             let dst = &mut channel[bin..bin + n];
             filled = bin + n;
@@ -2109,6 +2390,60 @@ fn norm_inner_product(x: &[f32], y: &[f32], n: usize) -> f32 {
     sum
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn renormalise_vector_avx_fma(x: &mut [f32], n: usize, gain: f32) {
+    use crate::x86_intrinsics::*;
+
+    let x = &mut x[..n];
+    let ptr = x.as_mut_ptr();
+    let mut sum0 = _mm256_setzero_ps();
+    let mut sum1 = _mm256_setzero_ps();
+    let mut i = 0;
+
+    while i + 16 <= n {
+        let v0 = _mm256_loadu_ps(ptr.add(i));
+        let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+        sum0 = _mm256_fmadd_ps(v0, v0, sum0);
+        sum1 = _mm256_fmadd_ps(v1, v1, sum1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        let v0 = _mm256_loadu_ps(ptr.add(i));
+        sum0 = _mm256_fmadd_ps(v0, v0, sum0);
+        i += 8;
+    }
+    let sum = _mm256_add_ps(sum0, sum1);
+    let lo = _mm256_castps256_ps128(sum);
+    let hi = _mm256_extractf128_ps::<1>(sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    let mut energy = 1e-15f32 + _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps::<1>(s2, s2)));
+    for j in i..n {
+        let v = *ptr.add(j);
+        energy += v * v;
+    }
+
+    let norm = energy.sqrt().recip() * gain;
+    let vnorm = _mm256_set1_ps(norm);
+    i = 0;
+    while i + 16 <= n {
+        let v0 = _mm256_loadu_ps(ptr.add(i));
+        let v1 = _mm256_loadu_ps(ptr.add(i + 8));
+        _mm256_storeu_ps(ptr.add(i), _mm256_mul_ps(v0, vnorm));
+        _mm256_storeu_ps(ptr.add(i + 8), _mm256_mul_ps(v1, vnorm));
+        i += 16;
+    }
+    while i + 8 <= n {
+        let v0 = _mm256_loadu_ps(ptr.add(i));
+        _mm256_storeu_ps(ptr.add(i), _mm256_mul_ps(v0, vnorm));
+        i += 8;
+    }
+    for j in i..n {
+        *ptr.add(j) *= norm;
+    }
+}
+
 pub fn renormalise_vector(x: &mut [f32], n: usize, gain: f32) {
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -2116,6 +2451,13 @@ pub fn renormalise_vector(x: &mut [f32], n: usize, gain: f32) {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        #[cfg(target_arch = "x86_64")]
+        if n >= 8 && super::have_avx_fma() {
+            unsafe {
+                renormalise_vector_avx_fma(x, n, gain);
+            }
+            return;
+        }
         let energy = 1e-15 + norm_inner_product(x, x, n);
         let norm = energy.sqrt().recip() * gain;
         for value in &mut x[..n] {
@@ -2392,6 +2734,67 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn simd_haar1_and_stereo_merge_match_scalar() {
+        for &stride in &[1usize, 2, 4, 8, 12, 16] {
+            for &n0 in &[2usize, 4, 8, 12] {
+                let src = noise(n0 * stride, 0x5101 ^ (n0 as u32) ^ ((stride as u32) << 8));
+                let mut got = src.clone();
+                haar1(&mut got, n0, stride);
+                let mut want = src;
+                haar1_scalar(&mut want, n0, stride);
+                for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        g.to_bits(),
+                        w.to_bits(),
+                        "haar1 n0={n0} stride={stride} elem {i}"
+                    );
+                }
+            }
+        }
+
+        for &n in &[2usize, 7, 8, 15, 16, 33, 176] {
+            let x_src = noise(n, 0x6101 ^ n as u32);
+            let y_src = noise(n, 0x6102 ^ n as u32);
+            let mid = 0.707_106_77f32;
+
+            let mut gx = x_src.clone();
+            let mut gy = y_src.clone();
+            stereo_merge(&mut gx, &mut gy, mid, 0.0, n);
+
+            let mut wx = x_src;
+            let mut wy = y_src;
+            let xp = mid * norm_inner_product(&wy, &wx, n);
+            let side_e = norm_inner_product(&wy, &wy, n);
+            let el = mid * mid + side_e - 2.0 * xp;
+            let er = mid * mid + side_e + 2.0 * xp;
+            if er < 6e-4 || el < 6e-4 {
+                wy.copy_from_slice(&wx);
+            } else {
+                let lgain = 1.0 / el.sqrt();
+                let rgain = 1.0 / er.sqrt();
+                for i in 0..n {
+                    let l = mid * wx[i];
+                    let r = wy[i];
+                    wx[i] = lgain * (l - r);
+                    wy[i] = rgain * (l + r);
+                }
+            }
+            close(&gx, &wx, 1e-5, &format!("stereo_merge x n={n}"));
+            close(&gy, &wy, 1e-5, &format!("stereo_merge y n={n}"));
+        }
+
+        for i in -2800..=3500 {
+            let v = i as f32 * 0.01;
+            let got = exp2_db_f32(v);
+            let want = (std::f64::consts::LN_2 * f64::from(v.min(32.0))).exp() as f32;
+            assert!(
+                got.to_bits().abs_diff(want.to_bits()) <= 1,
+                "exp2_db_f32({v}): {got} vs {want}"
+            );
         }
     }
 }

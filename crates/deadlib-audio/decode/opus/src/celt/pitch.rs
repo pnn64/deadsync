@@ -721,6 +721,42 @@ fn pitch_downsample_taps_neon(x: &[&[f32]], x_lp: &mut [f32], len: usize, c: usi
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx")]
+unsafe fn sum_sq_1_avx(y: &[f32]) -> f32 {
+    use crate::x86_intrinsics::*;
+    let len = y.len();
+    let ptr = y.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut j = 0;
+    while j + 16 <= len {
+        let y0 = _mm256_loadu_ps(ptr.add(j));
+        let y1 = _mm256_loadu_ps(ptr.add(j + 8));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(y0, y0));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(y1, y1));
+        j += 16;
+    }
+    while j + 8 <= len {
+        let y0 = _mm256_loadu_ps(ptr.add(j));
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(y0, y0));
+        j += 8;
+    }
+    let acc = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(acc);
+    let lo = _mm256_castps256_ps128(acc);
+    let sum4 = _mm_add_ps(lo, hi);
+    let tmp = _mm_movehl_ps(sum4, sum4);
+    let sum2 = _mm_add_ps(sum4, tmp);
+    let tmp2 = _mm_shuffle_ps::<0x55>(sum2, sum2);
+    let mut sum = 1.0f32 + _mm_cvtss_f32(_mm_add_ss(sum2, tmp2));
+    while j < len {
+        sum += *ptr.add(j) * *ptr.add(j);
+        j += 1;
+    }
+    sum
+}
+
 #[inline(always)]
 fn find_best_pitch(
     xcorr: &[f32],
@@ -764,44 +800,14 @@ fn find_best_pitch(
         sum
     };
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    let mut syy = unsafe {
-        if std::arch::is_x86_feature_detected!("avx") {
-            use crate::x86_intrinsics::*;
-            let mut acc0 = _mm256_setzero_ps();
-            let mut acc1 = _mm256_setzero_ps();
-            let mut j = 0;
-            while j + 16 <= len {
-                let y0 = _mm256_loadu_ps(y.as_ptr().add(j));
-                let y1 = _mm256_loadu_ps(y.as_ptr().add(j + 8));
-                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(y0, y0));
-                acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(y1, y1));
-                j += 16;
-            }
-            while j + 8 <= len {
-                let y0 = _mm256_loadu_ps(y.as_ptr().add(j));
-                acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(y0, y0));
-                j += 8;
-            }
-            let acc = _mm256_add_ps(acc0, acc1);
-            let hi = _mm256_extractf128_ps(acc, 1);
-            let lo = _mm256_castps256_ps128(acc);
-            let sum4 = _mm_add_ps(lo, hi);
-            let tmp = _mm_movehl_ps(sum4, sum4);
-            let sum2 = _mm_add_ps(sum4, tmp);
-            let tmp2 = _mm_shuffle_ps(sum2, sum2, 0x55);
-            let mut sum = 1.0f32 + _mm_cvtss_f32(_mm_add_ss(sum2, tmp2));
-            while j < len {
-                sum += y[j] * y[j];
-                j += 1;
-            }
-            sum
-        } else {
-            let mut sum = 1.0f32;
-            for j in 0..len {
-                sum += y[j] * y[j];
-            }
-            sum
+    let mut syy = if super::have_avx() {
+        unsafe { sum_sq_1_avx(&y[..len]) }
+    } else {
+        let mut sum = 1.0f32;
+        for j in 0..len {
+            sum += y[j] * y[j];
         }
+        sum
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
     let mut syy = {

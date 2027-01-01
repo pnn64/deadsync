@@ -35,3 +35,10 @@ impl FeatureCache {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn have_avx2() -> bool {
+    static CACHE: FeatureCache = FeatureCache::new();
+    CACHE.get(|| std::arch::is_x86_feature_detected!("avx2"))
+}

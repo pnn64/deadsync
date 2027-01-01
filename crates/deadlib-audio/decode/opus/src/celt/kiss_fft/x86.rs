@@ -123,3 +123,99 @@ pub(super) fn butterfly<const RADIX: usize>(
         }
     }
 }
+
+/// Bit-exact AVX `m == 1` radix-4 butterfly (processes 2 butterflies = 8 complex points per iteration).
+#[target_feature(enable = "avx")]
+pub(super) unsafe fn kf_bfly4_m1_avx(fout: &mut [KissCpx], n: usize) {
+    let fout = &mut fout[..4 * n];
+    let ptr = fout.as_mut_ptr() as *mut f32;
+    let sign_mask = _mm256_setr_ps(0.0, 0.0, 0.0, -0.0, 0.0, 0.0, 0.0, -0.0);
+
+    let mut i = 0;
+    while i + 2 <= n {
+        let p = ptr.add(i * 8);
+        let g0 = _mm256_loadu_ps(p);
+        let g1 = _mm256_loadu_ps(p.add(8));
+
+        let even01 = _mm256_permute2f128_ps::<0x20>(g0, g1);
+        let even23 = _mm256_permute2f128_ps::<0x31>(g0, g1);
+
+        let s = _mm256_add_ps(even01, even23);
+        let d = _mm256_sub_ps(even01, even23);
+
+        let lo = _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(s), _mm256_castps_pd(d)));
+        let hi = _mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(s), _mm256_castps_pd(d)));
+        let hi_rot = _mm256_xor_ps(_mm256_permute_ps::<0xb4>(hi), sign_mask);
+
+        let out01 = _mm256_add_ps(lo, hi_rot);
+        let out23 = _mm256_sub_ps(lo, hi_rot);
+
+        _mm256_storeu_ps(p, _mm256_permute2f128_ps::<0x20>(out01, out23));
+        _mm256_storeu_ps(p.add(8), _mm256_permute2f128_ps::<0x31>(out01, out23));
+        i += 2;
+    }
+
+    if i < n {
+        let base = i * 4;
+        let a = fout[base];
+        let b = fout[base + 1];
+        let c = fout[base + 2];
+        let d = fout[base + 3];
+        let scratch0 = KissCpx::new(a.r - c.r, a.i - c.i);
+        let sum02 = KissCpx::new(a.r + c.r, a.i + c.i);
+        let scratch1 = KissCpx::new(b.r + d.r, b.i + d.i);
+        let diff13 = KissCpx::new(b.r - d.r, b.i - d.i);
+        fout[base] = KissCpx::new(sum02.r + scratch1.r, sum02.i + scratch1.i);
+        fout[base + 2] = KissCpx::new(sum02.r - scratch1.r, sum02.i - scratch1.i);
+        fout[base + 1] = KissCpx::new(scratch0.r + diff13.i, scratch0.i - diff13.r);
+        fout[base + 3] = KissCpx::new(scratch0.r - diff13.i, scratch0.i + diff13.r);
+    }
+}
+
+/// Bit-exact AVX `m == 1` radix-2 butterfly (processes 2 butterflies = 4 complex points per iteration).
+#[target_feature(enable = "avx")]
+pub(super) unsafe fn kf_bfly2_m1_avx(fout: &mut [KissCpx], n: usize) {
+    let fout = &mut fout[..2 * n];
+    let ptr = fout.as_mut_ptr() as *mut f32;
+    let sign_mask = _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0);
+
+    let mut i = 0;
+    while i + 2 <= n {
+        let p = ptr.add(i * 4);
+        let v = _mm256_loadu_ps(p);
+        let a = _mm256_castpd_ps(_mm256_unpacklo_pd(_mm256_castps_pd(v), _mm256_castps_pd(v)));
+        let b = _mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(v), _mm256_castps_pd(v)));
+        let out = _mm256_add_ps(a, _mm256_xor_ps(b, sign_mask));
+        _mm256_storeu_ps(p, out);
+        i += 2;
+    }
+
+    if i < n {
+        let idx = i * 2;
+        let a = fout[idx];
+        let b = fout[idx + 1];
+        fout[idx] = KissCpx::new(a.r + b.r, a.i + b.i);
+        fout[idx + 1] = KissCpx::new(a.r - b.r, a.i - b.i);
+    }
+}
+
+/// AVX `m == 4` radix-2 butterfly (8 complex points per iteration).
+#[target_feature(enable = "avx")]
+pub(super) unsafe fn kf_bfly2_m4_avx(fout: &mut [KissCpx], n: usize) {
+    let fout = &mut fout[..8 * n];
+    let ptr = fout.as_mut_ptr() as *mut f32;
+    let tw = std::f32::consts::FRAC_1_SQRT_2;
+    let wr = _mm256_setr_ps(1.0, 1.0, tw, tw, 0.0, 0.0, -tw, -tw);
+    let wi = _mm256_setr_ps(0.0, 0.0, -tw, -tw, -1.0, -1.0, -tw, -tw);
+
+    for i in 0..n {
+        let p = ptr.add(i * 16);
+        let a = _mm256_loadu_ps(p);
+        let b = _mm256_loadu_ps(p.add(8));
+        let real = _mm256_mul_ps(b, wr);
+        let imag = _mm256_mul_ps(_mm256_permute_ps::<0xb1>(b), wi);
+        let t = _mm256_addsub_ps(real, imag);
+        _mm256_storeu_ps(p, _mm256_add_ps(a, t));
+        _mm256_storeu_ps(p.add(8), _mm256_sub_ps(a, t));
+    }
+}

@@ -297,9 +297,24 @@ fn kf_bfly2(fout: &mut [KissCpx], m: usize, n: usize) {
         unsafe {
             kf_bfly2_m1_neon(fout, n);
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        if n >= 2 && super::have_avx() {
+            unsafe {
+                x86::kf_bfly2_m1_avx(fout, n);
+            }
+        } else {
+            kf_bfly2_m1_scalar(fout, n);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         kf_bfly2_m1_scalar(fout, n);
     } else {
+        #[cfg(target_arch = "x86_64")]
+        if super::have_avx() {
+            unsafe {
+                x86::kf_bfly2_m4_avx(fout, n);
+            }
+            return;
+        }
         let tw: f32 = std::f32::consts::FRAC_1_SQRT_2;
         for i in 0..n {
             let base = i * 8;
@@ -436,7 +451,15 @@ fn kf_bfly4(
         unsafe {
             kf_bfly4_m1_neon(fout, n);
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        if n >= 2 && super::have_avx() {
+            unsafe {
+                x86::kf_bfly4_m1_avx(fout, n);
+            }
+        } else {
+            kf_bfly4_m1_scalar(fout, n);
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         kf_bfly4_m1_scalar(fout, n);
     } else {
         {
@@ -1252,6 +1275,12 @@ mod tests {
                     unsafe { kf_bfly2_m1_neon(&mut simd, n) };
                     close_cpx(&simd, &want, &format!("kf_bfly2 neon m=1 n={n}"));
                 }
+                #[cfg(target_arch = "x86_64")]
+                if super::super::have_avx() {
+                    let mut simd = src.clone();
+                    unsafe { x86::kf_bfly2_m1_avx(&mut simd, n) };
+                    close_cpx(&simd, &want, &format!("kf_bfly2 avx m=1 n={n}"));
+                }
             }
 
             // radix 4
@@ -1278,6 +1307,18 @@ mod tests {
                     let mut simd = src.clone();
                     unsafe { kf_bfly4_m1_neon(&mut simd, n) };
                     close_cpx(&simd, &want, &format!("kf_bfly4 neon m=1 n={n}"));
+                }
+                #[cfg(target_arch = "x86_64")]
+                if super::super::have_avx() {
+                    let mut simd = src.clone();
+                    unsafe { x86::kf_bfly4_m1_avx(&mut simd, n) };
+                    for (i, (g, w)) in simd.iter().zip(&want).enumerate() {
+                        assert_eq!(
+                            (g.r.to_bits(), g.i.to_bits()),
+                            (w.r.to_bits(), w.i.to_bits()),
+                            "kf_bfly4 avx m=1 n={n} elem {i}"
+                        );
+                    }
                 }
             }
         }
