@@ -67,6 +67,25 @@ pub enum Fullscreen {
     Exclusive(VideoModeHandle),
     Borderless(Option<MonitorHandle>),
 }
+
+// Wayland lets the client request an output, but the compositor owns its
+// video mode. Resolve before caching or comparing fullscreen state so both
+// creation and runtime changes use the same effective mode.
+pub(super) fn resolve_fullscreen(
+    kind: i32,
+    requested: Option<Fullscreen>,
+    monitors: &[MonitorHandle],
+) -> Option<Fullscreen> {
+    if kind == WAYLAND
+        && let Some(Fullscreen::Exclusive(mode)) = requested
+    {
+        let output = monitors.iter().find(|m| m.0.id == mode.monitor).cloned();
+        deadlib_log::info!("Wayland uses borderless fullscreen for exclusive requests");
+        return Some(Fullscreen::Borderless(output));
+    }
+    requested
+}
+
 fn mode_fields(mode: &Option<Fullscreen>) -> (i32, u64, u64) {
     match mode {
         None => (0, 0, 0),
@@ -214,23 +233,21 @@ impl Core {
     pub(super) fn create(&self, mut attrs: WindowAttributes) -> Result<Window, OsError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let hub = &self.hub;
-        if hub.kind == WAYLAND && matches!(attrs.fullscreen, Some(Fullscreen::Exclusive(_))) {
-            attrs.fullscreen = None;
-        }
-        let (fullscreen, monitor, mode) = mode_fields(&attrs.fullscreen);
         let p = attrs.position.unwrap_or_default();
-        let scale = {
+        let (fullscreen, monitor, mode, scale) = {
             let ms = hub.monitors.lock().unwrap();
-            let output = ms
-                .iter()
-                .find(|m| m.0.id == monitor)
-                .or_else(|| ms.iter().find(|m| m.0.primary))
-                .or_else(|| ms.first());
-            if attrs.low_dpi || hub.kind == WAYLAND {
+            attrs.fullscreen = resolve_fullscreen(hub.kind, attrs.fullscreen, &ms);
+            let (fullscreen, monitor, mode) = mode_fields(&attrs.fullscreen);
+            let scale = if attrs.low_dpi || hub.kind == WAYLAND {
                 1.
             } else {
-                output.map_or(1., |m| m.0.scale)
-            }
+                ms.iter()
+                    .find(|m| m.0.id == monitor)
+                    .or_else(|| ms.iter().find(|m| m.0.primary))
+                    .or_else(|| ms.first())
+                    .map_or(1., |m| m.0.scale)
+            };
+            (fullscreen, monitor, mode, scale)
         };
         let size = physical(attrs.size, scale);
         let title =
@@ -395,9 +412,7 @@ impl Window {
         self.0.fullscreen.lock().unwrap().clone()
     }
     pub fn set_fullscreen(&self, m: Option<Fullscreen>) {
-        if self.2 == WAYLAND && matches!(m, Some(Fullscreen::Exclusive(_))) {
-            return;
-        }
+        let m = resolve_fullscreen(self.2, m, &self.0.hub.monitors.lock().unwrap());
         let (kind, screen, mode) = mode_fields(&m);
         {
             let mut f = self.0.fullscreen.lock().unwrap();

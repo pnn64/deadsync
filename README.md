@@ -321,6 +321,11 @@ After running the game for the first time, configuration files and a `save` dire
 ### Game Settings
 You can edit `deadsync.ini` to change various settings, including renderer, video resolution, VSync, `GfxDebug` (backend validation/debugging), and the default theme color.
 
+On Wayland, select a monitor under **Graphics > Display Mode** to start
+fullscreen. Both **Exclusive** and **Borderless** request borderless fullscreen
+on that monitor. The compositor controls the display resolution and refresh
+rate. DeadSync keeps your fullscreen type preference for other window systems.
+
 ### Input bindings
 
 You can fully customize keyboard and gamepad controls in the `[Keymaps]` section of `deadsync.ini`. DeadSync maps **virtual actions** (e.g. `P1_Up`, `P1_Start`, `P1_Back`) to one or more **physical inputs**.

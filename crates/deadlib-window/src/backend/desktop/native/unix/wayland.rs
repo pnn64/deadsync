@@ -414,6 +414,11 @@ unsafe extern "C" fn command(ptr: usize, cmd: i32, a: i64, b: i64, _: i64) -> bo
                 while !o.is_null() && i64::from((*o).id) != b {
                     o = (*o).next;
                 }
+                // KWin keeps an already-fullscreen surface on its old output
+                // unless we leave fullscreen before requesting the new one.
+                if w.fullscreen && !o.is_null() && !w.entered.contains(&o) {
+                    send!(w.top, 12);
+                }
                 let proxy = if o.is_null() { null_mut() } else { (*o).proxy };
                 send!(w.top, 11, proxy);
             }

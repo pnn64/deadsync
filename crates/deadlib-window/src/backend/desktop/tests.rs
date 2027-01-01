@@ -10,6 +10,53 @@ fn desktop_ownership_contract() {
 }
 
 #[test]
+fn wayland_exclusive_uses_borderless_on_the_selected_output() {
+    let monitor = |id| {
+        MonitorHandle(Arc::new(Monitor {
+            id,
+            name: None,
+            label: None,
+            size: PhysicalSize::new(1920, 1080),
+            position: PhysicalPosition::default(),
+            rate: 144_000,
+            scale: 1.0,
+            primary: false,
+            modes: Vec::new(),
+        }))
+    };
+    let monitors = [monitor(17), monitor(42)];
+    let exclusive = Some(Fullscreen::Exclusive(VideoModeHandle {
+        monitor: 42,
+        id: 1,
+        size: monitors[1].size(),
+        rate: 144_000,
+    }));
+    let borderless = Some(Fullscreen::Borderless(Some(monitors[1].clone())));
+    assert_eq!(
+        resolve_fullscreen(WAYLAND, exclusive.clone(), &monitors),
+        borderless
+    );
+    assert_eq!(
+        resolve_fullscreen(WAYLAND, borderless.clone(), &monitors),
+        borderless
+    );
+    assert_eq!(resolve_fullscreen(WAYLAND, None, &monitors), None);
+
+    // If the output was unplugged, let the compositor choose another one.
+    assert_eq!(
+        resolve_fullscreen(WAYLAND, exclusive.clone(), &monitors[..1]),
+        Some(Fullscreen::Borderless(None))
+    );
+    for kind in [1, 3] {
+        // X11 and AppKit
+        assert_eq!(
+            resolve_fullscreen(kind, exclusive.clone(), &monitors),
+            exclusive
+        );
+    }
+}
+
+#[test]
 fn queued_text_owns_inline_and_long_utf8() {
     for s in ["a".to_owned(), "\u{00e9}".repeat(16), "\u{1f3b5}".repeat(9)] {
         let copy = s.clone();

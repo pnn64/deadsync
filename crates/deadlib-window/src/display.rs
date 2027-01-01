@@ -396,7 +396,7 @@ fn fullscreen_mode(
                     });
                 if let Some(mode) = best_mode {
                     info!(
-                        "Fullscreen: using EXCLUSIVE {}x{} @ {} mHz",
+                        "Fullscreen: requesting EXCLUSIVE {}x{} @ {} mHz",
                         width,
                         height,
                         mode.refresh_rate_millihertz()
