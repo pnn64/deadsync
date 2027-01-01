@@ -2,7 +2,6 @@
 use crate::{
     Error,
     checksum::{Crc32, crc32},
-    reserve,
     zlib::{self, Compression, RawInflater, StreamStatus},
 };
 use std::io::{self, Read};
@@ -15,11 +14,7 @@ const HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
 
 /// Encode one gzip member with the same deflate blocks as `zlib::compress`.
 pub fn compress(input: &[u8], mode: Compression) -> Result<Vec<u8>, Error> {
-    let mut bytes = zlib::compress(input, mode)?;
-    // Keep the deflate stream between zlib's 2-byte header and Adler-32 trailer.
-    bytes.truncate(bytes.len() - 4);
-    reserve(&mut bytes, HEADER.len() + 6)?;
-    bytes.splice(..2, HEADER);
+    let (mut bytes, _) = zlib::compress_deflate_with_header(input, mode, &HEADER, 8, false)?;
     bytes.extend_from_slice(&crc32(input).to_le_bytes());
     // ISIZE is the input length modulo 2^32.
     bytes.extend_from_slice(&(input.len() as u32).to_le_bytes());

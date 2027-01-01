@@ -38,6 +38,10 @@ impl Matcher {
     pub(super) fn chained(&self) -> bool {
         self.previous.is_some()
     }
+    #[inline(always)]
+    pub(super) fn previous_ring(&self) -> Option<&[u16; WINDOW]> {
+        self.previous.as_deref()
+    }
     pub(super) fn reset(&mut self, data: &[u8], processed: usize) {
         // Only links reachable from a current head are read. Inserting a
         // position writes its link, including in the strided match path.
@@ -61,7 +65,7 @@ impl Matcher {
     }
     /// Make `position` the head of the chain for `word`, its four bytes.
     #[inline(always)]
-    fn insert_word(&mut self, word: u32, position: usize) -> Option<usize> {
+    pub(super) fn insert_word(&mut self, word: u32, position: usize) -> Option<usize> {
         let hash = hash(word);
         let head = self.heads[hash];
         self.heads[hash] = position as u32;
@@ -115,7 +119,7 @@ impl Matcher {
             let first_position = base + from;
             self.insert_word(u32::from_le_bytes(*first), first_position);
             let bytes = words.as_flattened();
-            let run = if 4 % distance == 0 {
+            let run = if matches!(distance, 1 | 2 | 4) {
                 words.len() - 1
             } else {
                 prefix(&bytes[4..], &bytes[..bytes.len() - 4]) / 4
@@ -139,7 +143,7 @@ impl Matcher {
             self.insert(&data[next..], base + next);
         }
     }
-    #[inline]
+    #[inline(always)]
     pub(super) fn next(&self, candidate: usize, position: usize) -> Option<usize> {
         let distance = self.previous.as_ref()?[candidate & (WINDOW - 1)] as usize;
         if distance == 0 {

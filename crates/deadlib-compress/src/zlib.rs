@@ -311,23 +311,25 @@ impl<const SYMBOLS: usize> Huffman<SYMBOLS> {
         }
     }
 
-    fn wide_primary(&self) -> [u16; 4096] {
-        let mut fast = [0; 4096];
-        for prefix in fast.as_chunks_mut::<512>().0 {
-            *prefix = self.fast;
-        }
+    fn fill_wide_primary(&self, fast: &mut [[u16; 512]; 8]) {
+        let wide = fast.as_flattened_mut();
         for n in 10..=12 {
             for offset in 0..self.counts[n] {
                 let symbol = self.symbols[(self.offsets[n] + offset) as usize];
                 let code = self.first[n] + offset;
                 let mut index = (code.reverse_bits() >> (16 - n)) as usize;
-                while index < fast.len() {
-                    fast[index] = (symbol << 4) | n as u16;
+                while index < wide.len() {
+                    wide[index] = (symbol << 4) | n as u16;
                     index += 1 << n;
                 }
             }
         }
-        fast
+    }
+
+    fn wide_primary(&self) -> [u16; 4096] {
+        let mut fast = [self.fast; 8];
+        self.fill_wide_primary(&mut fast);
+        *<&[u16; 4096]>::try_from(fast.as_flattened()).unwrap()
     }
 }
 
@@ -555,12 +557,16 @@ const MATCH_WIDTH_SHIFT: u32 = 26;
 /// A twelve-bit primary table entry: `u16` for `wide_primary`, `u32` for
 /// `pair_primary`.
 trait Entry: Copy {
+    /// Whether this entry table pairs two literals into a single lookup.
+    const PAIRED: bool;
     /// The code bits the entry decodes, or 0 for a longer code.
     fn bits(self) -> u8;
     fn literal(self) -> bool;
     /// Store a literal entry's literals at `at`, returning how many. A
     /// surplus byte may follow them, overwritten before it becomes history.
     fn put(self, output: &mut [u8], at: usize) -> usize;
+    /// Packed little-endian literal byte(s) and count (`1` or `2`).
+    fn literal_u16(self) -> (u16, usize);
     /// The symbol of an entry that is not a literal.
     fn symbol(self) -> usize;
     /// A fused length and distance code among non-literal entries, or zero.
@@ -572,6 +578,7 @@ trait Entry: Copy {
 }
 
 impl Entry for u16 {
+    const PAIRED: bool = false;
     fn bits(self) -> u8 {
         (self & 15) as u8
     }
@@ -582,6 +589,10 @@ impl Entry for u16 {
         output[at] = (self >> 4) as u8;
         1
     }
+    #[inline(always)]
+    fn literal_u16(self) -> (u16, usize) {
+        (self >> 4, 1)
+    }
     fn symbol(self) -> usize {
         usize::from(self >> 4)
     }
@@ -591,6 +602,7 @@ impl Entry for u16 {
 }
 
 impl Entry for u32 {
+    const PAIRED: bool = true;
     fn bits(self) -> u8 {
         (self & 15) as u8
     }
@@ -600,6 +612,10 @@ impl Entry for u32 {
     fn put(self, output: &mut [u8], at: usize) -> usize {
         output[at..at + 2].copy_from_slice(&((self >> 4) as u16).to_le_bytes());
         (self >> 30) as usize
+    }
+    #[inline(always)]
+    fn literal_u16(self) -> (u16, usize) {
+        ((self >> 4) as u16, (self >> 30) as usize)
     }
     fn symbol(self) -> usize {
         (self >> 4) as usize
@@ -746,7 +762,7 @@ fn sized_length(bits: &mut Bits<'_>, index: usize, buffered: bool) -> Result<usi
 // A full refill holds the maximum 45-bit match token. Keep the accumulator
 // local while input and output have enough room for every legal token.
 #[inline(always)]
-fn inflate_sized_fast<E: Entry, const PARTIAL_OUTPUT: bool>(
+fn inflate_sized_fast<E: Entry, const PARTIAL_OUTPUT: bool, const AVX2: bool>(
     bits: &mut Bits<'_>,
     output: &mut [u8],
     pos: &mut usize,
@@ -755,6 +771,22 @@ fn inflate_sized_fast<E: Entry, const PARTIAL_OUTPUT: bool>(
     distance_fast: &[u32; 512],
     window: usize,
 ) -> Result<bool, Error> {
+    #[cfg(target_arch = "x86_64")]
+    if AVX2 {
+        #[allow(unsafe_code)]
+        // SAFETY: `AVX2 == true` is only instantiated inside `#[target_feature(enable = "avx2,bmi2,ssse3")]`.
+        return unsafe {
+            x86::inflate_fast_avx2::<E, PARTIAL_OUTPUT>(
+                bits,
+                output,
+                pos,
+                dist,
+                fast,
+                distance_fast,
+                window,
+            )
+        };
+    }
     let headroom = if PARTIAL_OUTPUT { 16 } else { 258 };
     if bits.input.len() < 8 || output.len() < headroom {
         return Ok(false);
@@ -928,7 +960,7 @@ fn inflate_sized_fast<E: Entry, const PARTIAL_OUTPUT: bool>(
 /// Without `FAST`, every symbol takes the slow path, and `written` is exact
 /// even when a symbol fails. With it, a failure leaves `written` behind.
 #[inline(always)]
-fn inflate_sized_codes<O: Output, const FAST: bool>(
+fn inflate_sized_codes<O: Output, const FAST: bool, const AVX2: bool>(
     bits: &mut Bits<'_>,
     buffer: O,
     written: &mut usize,
@@ -939,7 +971,7 @@ fn inflate_sized_codes<O: Output, const FAST: bool>(
     if fixed_codes {
         let (fast, distance_fast) = &*FIXED_PRIMARY;
         let tables = (&FIXED.0, &FIXED.1, fast, distance_fast);
-        return inflate_symbols::<O, _, FAST>(bits, buffer, written, tables, window, limit);
+        return inflate_symbols::<O, _, FAST, AVX2>(bits, buffer, written, tables, window, limit);
     }
     let (lit, dist) = dynamic(bits)?;
     let distance_fast = dist.distance_primary();
@@ -948,8 +980,12 @@ fn inflate_sized_codes<O: Output, const FAST: bool>(
         .then(|| lit.pairing())
         .filter(|pairing| pairing.slots * input >= PAIR_WORK);
     let Some(pairing) = pairing else {
-        let tables = (&lit, &dist, &lit.wide_primary(), &distance_fast);
-        return inflate_symbols::<O, _, FAST>(bits, buffer, written, tables, window, limit);
+        // Built in place: avoids an extra 8 KiB stack copy per dynamic block.
+        let mut primary = [lit.fast; 8];
+        lit.fill_wide_primary(&mut primary);
+        let fast = primary.as_flattened().try_into().unwrap();
+        let tables = (&lit, &dist, fast, &distance_fast);
+        return inflate_symbols::<O, _, FAST, AVX2>(bits, buffer, written, tables, window, limit);
     };
     // Built in place: a returned table would be copied.
     let mut primary = [lit.pair_prefix(&pairing); 8];
@@ -957,11 +993,11 @@ fn inflate_sized_codes<O: Output, const FAST: bool>(
     lit.combine_short_matches(&dist, &mut primary);
     let fast = primary.as_flattened().try_into().unwrap();
     let tables = (&lit, &dist, fast, &distance_fast);
-    inflate_symbols::<O, u32, FAST>(bits, buffer, written, tables, window, limit)
+    inflate_symbols::<O, u32, FAST, AVX2>(bits, buffer, written, tables, window, limit)
 }
 
 #[inline(always)]
-fn inflate_symbols<O: Output, E: Entry, const FAST: bool>(
+fn inflate_symbols<O: Output, E: Entry, const FAST: bool, const AVX2: bool>(
     bits: &mut Bits<'_>,
     mut buffer: O,
     written: &mut usize,
@@ -973,7 +1009,7 @@ fn inflate_symbols<O: Output, E: Entry, const FAST: bool>(
     loop {
         let output = buffer.slice();
         if FAST
-            && inflate_sized_fast::<E, false>(
+            && inflate_sized_fast::<E, false, AVX2>(
                 bits,
                 output,
                 &mut pos,
@@ -1312,7 +1348,7 @@ fn inflate_block<const DISPATCH: bool, O: Output>(
     if DISPATCH {
         return x86::inflate(bits, output, written, fixed, window, limit);
     }
-    inflate_sized_codes::<O, true>(bits, output, written, fixed, window, limit)
+    inflate_sized_codes::<O, true, false>(bits, output, written, fixed, window, limit)
 }
 
 #[inline(always)]
@@ -1425,7 +1461,7 @@ fn inflate_blocks<const DISPATCH: bool, F: FnMut(&[u8])>(
                     // with that length.
                     *bits = start;
                     *written = produced;
-                    let again = inflate_sized_codes::<_, false>(
+                    let again = inflate_sized_codes::<_, false, false>(
                         bits,
                         output,
                         written,
@@ -1963,36 +1999,56 @@ fn fast_block(
     end: usize,
     final_block: bool,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if x86::fast_block(w, matcher, data, base, start, end, final_block) {
+        return;
+    }
     let checkpoint = w.start_fixed(final_block);
     let mut pos = start;
     let mut misses = 0usize;
     while pos < end {
-        let mut length = 0;
+        let mut length = 2;
         let mut distance = 0;
         if pos + 3 < data.len() {
-            let mut candidate = matcher.insert(&data[pos..], base + pos);
+            let cur_word = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            let mut candidate = matcher.insert_word(cur_word, base + pos);
             let current = &data[pos..end.min(pos + 258)];
-            let mut searches = if matcher.chained() {
-                let bits = (w.bytes.len() - checkpoint.bytes) * 8 + w.count as usize
-                    - checkpoint.count as usize;
-                matcher::searches(bits, pos - start)
-            } else {
-                1
-            };
-            // Measure every candidate instead of pre-testing single bytes; only
-            // a strictly longer match replaces the earliest longest one.
-            while let Some(absolute) = candidate {
-                let previous = absolute - base;
-                let matched = matcher::prefix(&data[previous..previous + current.len()], current);
-                if matched > length {
-                    length = matched;
-                    distance = pos - previous;
+            if current.len() >= 3 {
+                let mut searches = if matcher.chained() {
+                    let bits = (w.bytes.len() - checkpoint.bytes) * 8 + w.count as usize
+                        - checkpoint.count as usize;
+                    matcher::searches(bits, pos - start)
+                } else {
+                    1
+                };
+                let cur_3 = cur_word & 0x00ff_ffff;
+                let mut end_byte = current[2];
+                // Only a strictly longer match replaces the earliest longest one;
+                // pre-testing byte `length` and the first 3 bytes preserves exact ties.
+                while let Some(absolute) = candidate {
+                    let previous = absolute - base;
+                    if data[previous + length] == end_byte
+                        && (u32::from_le_bytes(data[previous..previous + 4].try_into().unwrap())
+                            & 0x00ff_ffff)
+                            == cur_3
+                    {
+                        let matched =
+                            matcher::prefix(&data[previous..previous + current.len()], current);
+                        if matched > length {
+                            length = matched;
+                            distance = pos - previous;
+                            if length == current.len() {
+                                break;
+                            }
+                            end_byte = current[length];
+                        }
+                    }
+                    searches -= 1;
+                    if searches == 0 {
+                        break;
+                    }
+                    candidate = matcher.next(absolute, base + pos);
                 }
-                searches -= 1;
-                if length == current.len() || searches == 0 {
-                    break;
-                }
-                candidate = matcher.next(absolute, base + pos);
             }
         }
         if length >= 3 {
@@ -2056,24 +2112,43 @@ fn png_match_chains(adaptive: bool, depth: u8) -> bool {
     !(adaptive && depth == 16)
 }
 
-/// A zlib header with room for the worst-case encoding of `len` bytes.
-fn zlib_output(bytes: &mut Vec<u8>, len: usize, mode: Compression) -> Result<(), Error> {
+/// A framed output buffer with room for `header`, worst-case DEFLATE encoding of `len` bytes,
+/// and `trailer_extra` trailer bytes.
+fn framed_output(
+    bytes: &mut Vec<u8>,
+    len: usize,
+    mode: Compression,
+    header: &[u8],
+    trailer_extra: usize,
+) -> Result<(), Error> {
     let bound = len
         .checked_add(len.div_ceil(if mode == Compression::Rle { 4 } else { 8 }))
-        .and_then(|n| n.checked_add(64))
+        .and_then(|n| n.checked_add(64 + header.len() + trailer_extra))
         .ok_or(Error::LimitExceeded)?;
     bytes.clear();
     bytes
         .try_reserve_exact(bound)
         .map_err(|_| Error::Allocation)?;
-    bytes.extend_from_slice(&[0x78, 0x01]);
+    bytes.extend_from_slice(header);
     Ok(())
 }
 
-/// Encode zlib with stored blocks, fixed LZ77 codes, or an analytic zero-run tree.
-pub fn compress(input: &[u8], mode: Compression) -> Result<Vec<u8>, Error> {
+/// A zlib header with room for the worst-case encoding of `len` bytes.
+fn zlib_output(bytes: &mut Vec<u8>, len: usize, mode: Compression) -> Result<(), Error> {
+    framed_output(bytes, len, mode, &[0x78, 0x01], 0)
+}
+
+/// Encode raw DEFLATE prefixed by `header`, skipping Adler-32 calculation when the
+/// caller (such as gzip) computes its own checksum.
+pub(crate) fn compress_deflate_with_header(
+    input: &[u8],
+    mode: Compression,
+    header: &[u8],
+    trailer_extra: usize,
+    compute_adler: bool,
+) -> Result<(Vec<u8>, u32), Error> {
     let mut bytes = Vec::new();
-    zlib_output(&mut bytes, input.len(), mode)?;
+    framed_output(&mut bytes, input.len(), mode, header, trailer_extra)?;
     if mode == Compression::Stored {
         if input.is_empty() {
             bytes.extend_from_slice(&[1, 0, 0, 255, 255]);
@@ -2099,10 +2174,7 @@ pub fn compress(input: &[u8], mode: Compression) -> Result<Vec<u8>, Error> {
             writer.rle_block(&input[start..end], end == input.len(), &mut checksum);
         }
         writer.align();
-        writer
-            .bytes
-            .extend_from_slice(&checksum.finish().to_be_bytes());
-        return Ok(writer.bytes);
+        return Ok((writer.bytes, checksum.finish()));
     } else {
         let mut w = Writer {
             bytes,
@@ -2125,7 +2197,14 @@ pub fn compress(input: &[u8], mode: Compression) -> Result<Vec<u8>, Error> {
         w.align();
         bytes = w.bytes;
     }
-    bytes.extend_from_slice(&adler32(input).to_be_bytes());
+    let adler = if compute_adler { adler32(input) } else { 0 };
+    Ok((bytes, adler))
+}
+
+/// Encode zlib with stored blocks, fixed LZ77 codes, or an analytic zero-run tree.
+pub fn compress(input: &[u8], mode: Compression) -> Result<Vec<u8>, Error> {
+    let (mut bytes, adler) = compress_deflate_with_header(input, mode, &[0x78, 0x01], 0, true)?;
+    bytes.extend_from_slice(&adler.to_be_bytes());
     Ok(bytes)
 }
 
@@ -3440,7 +3519,7 @@ mod tests {
                         }
                         let mut pos = start;
                         assert!(
-                            !inflate_sized_fast::<_, true>(
+                            !inflate_sized_fast::<_, true, false>(
                                 &mut bits,
                                 &mut output,
                                 &mut pos,

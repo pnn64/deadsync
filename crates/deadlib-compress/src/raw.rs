@@ -137,6 +137,130 @@ impl<R: Read> Read for Reader<'_, R> {
             }
         }
     }
+
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        if self.started {
+            // Prior `read()` calls hold history in `self.scratch.output`; drain via `read()`.
+            let base = buf.len();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let n = self.read(&mut chunk)?;
+                if n == 0 {
+                    return Ok(buf.len() - base);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        self.scratch.input.resize(CHUNK, 0);
+        if let Some(raw) = &mut self.scratch.raw {
+            raw.reset();
+        } else {
+            self.scratch.raw = Some(RawInflater::new());
+        }
+        self.started = true;
+
+        let base_len = buf.len();
+        let mut written = 0usize;
+        if self.input_pos == self.input_len && !self.eof {
+            self.refill()?;
+        }
+        loop {
+            if base_len + written == buf.len() {
+                let spare = buf.capacity() - buf.len();
+                let add = if spare != 0 {
+                    spare.min(CHUNK)
+                } else {
+                    let grow = written.max(8192);
+                    buf.try_reserve(grow)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    (buf.capacity() - buf.len()).min(CHUNK)
+                };
+                buf.resize(base_len + written + add, 0);
+            }
+            let res = self
+                .scratch
+                .raw
+                .as_mut()
+                .unwrap()
+                .process(
+                    &self.scratch.input[self.input_pos..self.input_len],
+                    &mut buf[base_len..],
+                    written,
+                )
+                .map_err(error);
+            let progress = match res {
+                Ok(p) => p,
+                Err(e) => {
+                    buf.truncate(base_len + written);
+                    return Err(e);
+                }
+            };
+            self.input_pos += progress.consumed;
+            written += progress.written;
+            match progress.status {
+                StreamStatus::Done => {
+                    self.done = true;
+                    buf.truncate(base_len + written);
+                    return Ok(written);
+                }
+                StreamStatus::NeedOutput => {}
+                StreamStatus::NeedInput if self.eof => {
+                    buf.truncate(base_len + written);
+                    return Err(incomplete());
+                }
+                StreamStatus::NeedInput => {
+                    if let Err(e) = self.refill() {
+                        buf.truncate(base_len + written);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod raw_unit_tests {
+    use super::*;
+    use crate::zlib::{self, Compression};
+
+    #[test]
+    fn read_to_end_matches_chunked_read_with_prefix_and_partial_resume() {
+        let payload = b"raw deflate direct read_to_end test payload 0123456789\n".repeat(2048);
+        let z = zlib::compress(&payload, Compression::Fast).unwrap();
+        let raw_deflate = &z[2..z.len() - 4];
+
+        let mut scratch = Scratch::default();
+        // Direct read_to_end into pre-populated buffer
+        let mut out = b"PREFIX:".to_vec();
+        let n = scratch.reader(raw_deflate).read_to_end(&mut out).unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(&out[..7], b"PREFIX:");
+        assert_eq!(&out[7..], payload.as_slice());
+
+        // Partial read() followed by read_to_end()
+        let mut r = scratch.reader(raw_deflate);
+        let mut head = [0u8; 37];
+        let mut got = Vec::new();
+        let k = r.read(&mut head).unwrap();
+        got.extend_from_slice(&head[..k]);
+        let rest = r.read_to_end(&mut got).unwrap();
+        assert_eq!(k + rest, payload.len());
+        assert_eq!(got, payload);
+        assert_eq!(r.read_to_end(&mut got).unwrap(), 0);
+
+        // Truncated stream preserves valid prefix and returns UnexpectedEof
+        let mut partial = Vec::new();
+        let err = scratch
+            .reader(&raw_deflate[..raw_deflate.len() / 2])
+            .read_to_end(&mut partial)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(partial.as_slice(), &payload[..partial.len()]);
+    }
 }
 
 #[cfg(feature = "reference-tests")]

@@ -223,6 +223,99 @@ fn history_size(output_limit: usize) -> usize {
     output_limit.clamp(1, WINDOW_SIZE).next_power_of_two()
 }
 
+fn remember_ring(
+    history: &mut [u8],
+    history_pos: &mut usize,
+    total_out: &mut usize,
+    bytes: &[u8],
+) {
+    *total_out += bytes.len();
+    let size = history.len();
+    let end = *history_pos + bytes.len();
+    let next = end & (size - 1);
+    if end <= size {
+        history[*history_pos..end].copy_from_slice(bytes);
+    } else {
+        // A whole window can overwrite everything older in this copy.
+        let bytes = &bytes[bytes.len().saturating_sub(size)..];
+        let start = (next + size - bytes.len()) & (size - 1);
+        let (tail, head) = bytes.split_at(size - start);
+        history[start..].copy_from_slice(tail);
+        history[..head.len()].copy_from_slice(head);
+    }
+    *history_pos = next;
+}
+
+#[inline]
+fn copy_match_ring(
+    history: &mut [u8],
+    history_pos: &mut usize,
+    total_out: &mut usize,
+    distance: usize,
+    output: &mut [u8],
+) {
+    let n = output.len();
+    let size = history.len();
+    if distance == 1 {
+        let value = history[(*history_pos + size - 1) & (size - 1)];
+        output.fill(value);
+        let end = *history_pos + n;
+        if end <= size {
+            history[*history_pos..end].fill(value);
+        } else {
+            history[*history_pos..].fill(value);
+            history[..end - size].fill(value);
+        }
+        *history_pos = end & (size - 1);
+        *total_out += n;
+        return;
+    }
+    let start = (*history_pos + size - distance) & (size - 1);
+    if n >= 16 && matches!(distance, 2 | 4 | 8) {
+        copy_short_period_ring(history, history_pos, total_out, distance, start, output);
+        return;
+    }
+    let seed = distance.min(n);
+    let end = start + seed;
+    if end <= size {
+        output[..seed].copy_from_slice(&history[start..end]);
+    } else {
+        let first = size - start;
+        output[..first].copy_from_slice(&history[start..]);
+        output[first..seed].copy_from_slice(&history[..end - size]);
+    }
+    let mut filled = seed;
+    while filled < n {
+        let count = filled.min(n - filled);
+        output.copy_within(..count, filled);
+        filled += count;
+    }
+    remember_ring(history, history_pos, total_out, output);
+}
+
+#[inline(never)]
+fn copy_short_period_ring(
+    history: &mut [u8],
+    history_pos: &mut usize,
+    total_out: &mut usize,
+    distance: usize,
+    start: usize,
+    output: &mut [u8],
+) {
+    let mask = history.len() - 1;
+    let pattern = if distance == 8
+        && let Some(bytes) = history[start..].first_chunk::<8>()
+    {
+        *bytes
+    } else {
+        core::array::from_fn(|i| history[(start + (i & (distance - 1))) & mask])
+    };
+    let (words, tail) = output.as_chunks_mut::<8>();
+    words.fill(pattern);
+    tail.copy_from_slice(&pattern[..tail.len()]);
+    remember_ring(history, history_pos, total_out, output);
+}
+
 /// Why a streaming codec stopped. Only `Done` proves checksum-verified completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StreamStatus {
@@ -439,21 +532,12 @@ impl Inflater {
         }
     }
     fn remember(&mut self, bytes: &[u8]) {
-        self.total_out += bytes.len();
-        let size = self.history.len();
-        let end = self.history_pos + bytes.len();
-        let next = end & (size - 1);
-        if end <= size {
-            self.history[self.history_pos..end].copy_from_slice(bytes);
-        } else {
-            // A whole window can overwrite everything older in this copy.
-            let bytes = &bytes[bytes.len().saturating_sub(size)..];
-            let start = (next + size - bytes.len()) & (size - 1);
-            let (tail, head) = bytes.split_at(size - start);
-            self.history[start..].copy_from_slice(tail);
-            self.history[..head.len()].copy_from_slice(head);
-        }
-        self.history_pos = next;
+        remember_ring(
+            &mut self.history,
+            &mut self.history_pos,
+            &mut self.total_out,
+            bytes,
+        );
     }
     #[inline]
     fn begin_copy(&mut self, length: usize, distance: usize) -> Result<(), Error> {
@@ -471,58 +555,13 @@ impl Inflater {
     }
     #[inline]
     fn copy_match(&mut self, distance: usize, output: &mut [u8]) {
-        let n = output.len();
-        let size = self.history.len();
-        if distance == 1 {
-            let value = self.history[(self.history_pos + size - 1) & (size - 1)];
-            output.fill(value);
-            let end = self.history_pos + n;
-            if end <= size {
-                self.history[self.history_pos..end].fill(value);
-            } else {
-                self.history[self.history_pos..].fill(value);
-                self.history[..end - size].fill(value);
-            }
-            self.history_pos = end & (size - 1);
-            self.total_out += n;
-            return;
-        }
-        let start = (self.history_pos + size - distance) & (size - 1);
-        if n >= 16 && matches!(distance, 2 | 4 | 8) {
-            self.copy_short_period(distance, start, output);
-            return;
-        }
-        let seed = distance.min(n);
-        let end = start + seed;
-        if end <= size {
-            output[..seed].copy_from_slice(&self.history[start..end]);
-        } else {
-            let first = size - start;
-            output[..first].copy_from_slice(&self.history[start..]);
-            output[first..seed].copy_from_slice(&self.history[..end - size]);
-        }
-        let mut filled = seed;
-        while filled < n {
-            let count = filled.min(n - filled);
-            output.copy_within(..count, filled);
-            filled += count;
-        }
-        self.remember(output);
-    }
-    #[inline(never)]
-    fn copy_short_period(&mut self, distance: usize, start: usize, output: &mut [u8]) {
-        let mask = self.history.len() - 1;
-        let pattern = if distance == 8
-            && let Some(bytes) = self.history[start..].first_chunk::<8>()
-        {
-            *bytes
-        } else {
-            core::array::from_fn(|i| self.history[(start + (i & (distance - 1))) & mask])
-        };
-        let (words, tail) = output.as_chunks_mut::<8>();
-        words.fill(pattern);
-        tail.copy_from_slice(&pattern[..tail.len()]);
-        self.remember(output);
+        copy_match_ring(
+            &mut self.history,
+            &mut self.history_pos,
+            &mut self.total_out,
+            distance,
+            output,
+        );
     }
 
     #[inline]
@@ -552,6 +591,224 @@ impl Inflater {
         }
     }
 
+    /// Fast register-resident loop for non-contiguous streaming `Inflater::process`.
+    /// Decodes directly into `output[written..]` using the 9-bit primary Huffman
+    /// tables, copying in-buffer matches without touching the ring buffer and
+    /// flushing `self.remember` in bulk.
+    fn decode_stream_fast(
+        &mut self,
+        bits: &mut Bits<'_>,
+        output: &mut [u8],
+        written: &mut usize,
+    ) -> Result<bool, Error> {
+        let out_len = output.len();
+        if bits.input.len().saturating_sub(bits.pos) < 8 || out_len.saturating_sub(*written) < 16 {
+            return Ok(false);
+        }
+        let lit_fast = &self.literals.as_ref().unwrap_or(&FIXED.0).fast;
+        let dist_fast = &self.distances.as_ref().unwrap_or(&FIXED.1).fast;
+        let history = &mut self.history;
+        let history_pos = &mut self.history_pos;
+        let total_out = &mut self.total_out;
+
+        let input = bits.input;
+        let input_end = input.len() - 8;
+        let output_end = out_len - 16;
+        let start_cursor = bits.pos;
+        let mut cursor = start_cursor;
+        let mut word = bits.word;
+        let mut count = bits.count;
+        let mut pos = *written;
+        let mut synced = pos;
+        let mut ended = false;
+        let window = self.window;
+        let base_total_out = *total_out;
+        let limit = self.limit;
+
+        // Initial 64-bit refill (leaving `count` in 56..=63).
+        let bytes = u64::from_le_bytes(input[cursor..cursor + 8].try_into().unwrap());
+        word |= bytes << count;
+        cursor += usize::from((63 - count) / 8);
+        count |= 56;
+
+        'decode: loop {
+            let entry = lit_fast[(word & 511) as usize];
+            let n = (entry & 15) as u8;
+            if n == 0 {
+                break 'decode;
+            }
+            if entry < 4096 {
+                // Decode up to 3 literals per refill directly into `output`.
+                output[pos] = (entry >> 4) as u8;
+                pos += 1;
+                word >>= n;
+                count -= n;
+
+                let e2 = lit_fast[(word & 511) as usize];
+                if (1..4096).contains(&e2) {
+                    let n2 = (e2 & 15) as u8;
+                    output[pos] = (e2 >> 4) as u8;
+                    pos += 1;
+                    word >>= n2;
+                    count -= n2;
+
+                    let e3 = lit_fast[(word & 511) as usize];
+                    if (1..4096).contains(&e3) {
+                        let n3 = (e3 & 15) as u8;
+                        output[pos] = (e3 >> 4) as u8;
+                        pos += 1;
+                        word >>= n3;
+                        count -= n3;
+                    }
+                }
+            } else {
+                let token_word = word;
+                let token_count = count;
+                word >>= n;
+                count -= n;
+                let symbol = usize::from(entry >> 4);
+                if symbol == 256 {
+                    ended = true;
+                    break 'decode;
+                }
+                let index = symbol.wrapping_sub(257);
+                if index > 28 {
+                    if pos > synced {
+                        remember_ring(history, history_pos, total_out, &output[synced..pos]);
+                    }
+                    bits.pos = cursor;
+                    bits.word = word;
+                    bits.count = count;
+                    *written = pos;
+                    return Err(Error::Invalid("reserved literal symbol"));
+                }
+                let len = match index {
+                    0..=7 => index + 3,
+                    28 => 258,
+                    _ => {
+                        let extra_n = LENGTH_EXTRA[index];
+                        let extra = (word & ((1u64 << extra_n) - 1)) as usize;
+                        word >>= extra_n;
+                        count -= extra_n;
+                        LENGTH_BASE[index] + extra
+                    }
+                };
+                if len > out_len - pos {
+                    word = token_word;
+                    count = token_count;
+                    break 'decode;
+                }
+                let dist_entry = dist_fast[(word & 511) as usize];
+                let dist_n = (dist_entry & 15) as u8;
+                if dist_n == 0 {
+                    word = token_word;
+                    count = token_count;
+                    break 'decode;
+                }
+                let dist_sym = usize::from(dist_entry >> 4);
+                if dist_sym >= 30 {
+                    if pos > synced {
+                        remember_ring(history, history_pos, total_out, &output[synced..pos]);
+                    }
+                    bits.pos = cursor;
+                    bits.word = word;
+                    bits.count = count;
+                    *written = pos;
+                    return Err(Error::Invalid("reserved distance symbol"));
+                }
+                word >>= dist_n;
+                count -= dist_n;
+                let extra_n = DIST_EXTRA[dist_sym];
+                let distance = DIST_BASE[dist_sym] + (word & ((1u64 << extra_n) - 1)) as usize;
+                word >>= extra_n;
+                count -= extra_n;
+
+                let produced_total = base_total_out + (pos - *written);
+                if distance > produced_total || distance > window {
+                    if pos > synced {
+                        remember_ring(history, history_pos, total_out, &output[synced..pos]);
+                    }
+                    bits.pos = cursor;
+                    bits.word = word;
+                    bits.count = count;
+                    *written = pos;
+                    return Err(Error::Invalid("distance outside history window"));
+                }
+                if len > limit - produced_total {
+                    if pos > synced {
+                        remember_ring(history, history_pos, total_out, &output[synced..pos]);
+                    }
+                    bits.pos = cursor;
+                    bits.word = word;
+                    bits.count = count;
+                    *written = pos;
+                    return Err(Error::LimitExceeded);
+                }
+
+                if distance <= pos {
+                    // Match source lies completely within the current output slice.
+                    let start = pos - distance;
+                    if len <= 8 && distance >= 8 && out_len - pos >= 8 {
+                        output.copy_within(start..start + 8, pos);
+                    } else if len <= 16 && distance >= 8 && out_len - pos >= 16 {
+                        output.copy_within(start..start + 8, pos);
+                        let next = pos + 8 - distance;
+                        output.copy_within(next..next + 8, pos + 8);
+                    } else if distance == 1 {
+                        let b = output[start];
+                        output[pos..pos + len].fill(b);
+                    } else {
+                        let mut left = len;
+                        let mut dst = pos;
+                        while left != 0 {
+                            let chunk = (dst - start).min(left);
+                            output.copy_within(start..start + chunk, dst);
+                            dst += chunk;
+                            left -= chunk;
+                        }
+                    }
+                    pos += len;
+                } else {
+                    // Match reaches into the prior ring history; sync buffered bytes once.
+                    if pos > synced {
+                        remember_ring(history, history_pos, total_out, &output[synced..pos]);
+                    }
+                    copy_match_ring(
+                        history,
+                        history_pos,
+                        total_out,
+                        distance,
+                        &mut output[pos..pos + len],
+                    );
+                    pos += len;
+                    synced = pos;
+                }
+            }
+
+            if cursor > input_end || pos > output_end {
+                break 'decode;
+            }
+            let bytes = u64::from_le_bytes(input[cursor..cursor + 8].try_into().unwrap());
+            word |= bytes << count;
+            cursor += usize::from((63 - count) / 8);
+            count |= 56;
+        }
+
+        if pos > synced {
+            remember_ring(history, history_pos, total_out, &output[synced..pos]);
+        }
+        // Roll back whole prefetched bytes so the trailer or next chunk stays exact.
+        let unused = usize::from(count / 8).min(cursor - start_cursor);
+        cursor -= unused;
+        count -= 8 * unused as u8;
+        word &= (1u64 << count) - 1;
+        bits.pos = cursor;
+        bits.word = word;
+        bits.count = count;
+        *written = pos;
+        Ok(ended)
+    }
+
     #[inline(never)]
     fn wide_codes(
         &mut self,
@@ -563,12 +820,42 @@ impl Inflater {
         #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
         let ended = super::x86::wide_codes(self, bits, output, written, tables);
         #[cfg(any(not(target_arch = "x86_64"), target_feature = "bmi2"))]
-        let ended = self.decode_wide_codes(bits, output, written, tables);
+        let ended = self.decode_wide_codes::<false>(bits, output, written, tables);
         ended
     }
 
+    #[inline(never)]
+    fn ensure_wide_tables<'a>(
+        literals: &Huffman,
+        distances: &Huffman<32>,
+        tables: &'a mut Vec<WideTables>,
+    ) -> Result<&'a WideTables, Error> {
+        if tables.is_empty() {
+            tables.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
+            tables.push(WideTables {
+                valid: false,
+                literals: [[0; 512]; 8],
+                distances: [0; 512],
+            });
+        }
+        let table = &mut tables[0];
+        if !table.valid {
+            let pairing = literals.pairing();
+            table.literals[0] = literals.pair_prefix(&pairing);
+            let flat = table.literals.as_flattened_mut();
+            flat.copy_within(0..512, 512);
+            flat.copy_within(0..1024, 1024);
+            flat.copy_within(0..2048, 2048);
+            literals.pair_primary(&pairing, &mut table.literals);
+            literals.combine_short_matches(distances, &mut table.literals);
+            table.distances = distances.distance_primary();
+            table.valid = true;
+        }
+        Ok(&tables[0])
+    }
+
     #[inline(always)]
-    pub(super) fn decode_wide_codes(
+    pub(super) fn decode_wide_codes<const AVX2: bool>(
         &mut self,
         bits: &mut Bits<'_>,
         output: &mut [u8],
@@ -578,35 +865,23 @@ impl Inflater {
         let distances = self.distances.as_ref().unwrap_or(&FIXED.1);
         let start = *written;
         let ended = if let Some(literals) = &self.literals {
-            if tables.is_empty() {
-                tables.try_reserve_exact(1).map_err(|_| Error::Allocation)?;
-                tables.push(WideTables {
-                    valid: false,
-                    literals: [[0; 512]; 8],
-                    distances: [0; 512],
-                });
-            }
-            let tables = &mut tables[0];
-            if !tables.valid {
-                let pairing = literals.pairing();
-                tables.literals.fill(literals.pair_prefix(&pairing));
-                literals.pair_primary(&pairing, &mut tables.literals);
-                literals.combine_short_matches(distances, &mut tables.literals);
-                tables.distances = distances.distance_primary();
-                tables.valid = true;
-            }
-            inflate_sized_fast::<_, true>(
+            let table = if tables.first().is_some_and(|t| t.valid) {
+                &tables[0]
+            } else {
+                Self::ensure_wide_tables(literals, distances, tables)?
+            };
+            inflate_sized_fast::<_, true, AVX2>(
                 bits,
                 output,
                 written,
                 distances,
-                tables.literals.as_flattened().try_into().unwrap(),
-                &tables.distances,
+                table.literals.as_flattened().try_into().unwrap(),
+                &table.distances,
                 self.window,
             )?
         } else {
             let (literals, distance_fast) = &*FIXED_PRIMARY;
-            inflate_sized_fast::<_, true>(
+            inflate_sized_fast::<_, true, AVX2>(
                 bits,
                 output,
                 written,
@@ -821,6 +1096,14 @@ impl Inflater {
                         && output.len() - written >= if RAW { 256 } else { 16 }
                         && bits.input.len() - bits.pos >= 8
                         && self.wide_codes(bits, output, &mut written, tables)?
+                    {
+                        self.end_block::<RAW>();
+                        break;
+                    }
+                    if !CONTIGUOUS
+                        && output.len() - written >= 16
+                        && bits.input.len() - bits.pos >= 8
+                        && self.decode_stream_fast(bits, output, &mut written)?
                     {
                         self.end_block::<RAW>();
                         break;
