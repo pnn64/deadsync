@@ -26,6 +26,7 @@ pub use crate::score_import::{
 };
 pub use deadsync_score::{
     Grade, gameplay_run_failed, gameplay_run_passed, is_itl_unlocks_pack, itl_points_for_chart,
+    runtime_cached_best_and_wheel_scores as cached_best_and_wheel_scores,
     runtime_cached_best_itg_scores as cached_best_itg_scores,
     runtime_lock_score_caches as lock_score_caches,
 };

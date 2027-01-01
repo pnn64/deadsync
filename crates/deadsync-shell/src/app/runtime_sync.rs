@@ -469,7 +469,8 @@ impl App {
                 profile_data::FavoriteMembershipQuery::Song(song)
             }
         });
-        let favorite_membership = profile_data::runtime_favorite_membership(&favorite_queries);
+        let favorite_membership =
+            profile_data::runtime_favorite_membership_for_sides(joined, &favorite_queries);
         let unlock_song_dirs = request.slots.map(|slot| match slot {
             MusicWheelSlotRuntimeRequest::Song {
                 unlock_song_dir, ..
@@ -489,11 +490,19 @@ impl App {
                     _ => None,
                 }
             });
-        let cached_scores = request
-            .read_scores
-            .then(|| scores::cached_best_itg_scores(&score_queries));
-        let wheel_scores = (request.read_scores || read_percentages || has_srpg)
-            .then(|| deadsync_score::runtime_cached_wheel_scores(&score_queries));
+        let (bundled_scores, wheel_only_scores) = if request.read_scores {
+            (
+                Some(scores::cached_best_and_wheel_scores(&score_queries)),
+                None,
+            )
+        } else if read_percentages || has_srpg {
+            (
+                None,
+                Some(deadsync_score::runtime_cached_wheel_scores(&score_queries)),
+            )
+        } else {
+            (None, None)
+        };
         let slots = std::array::from_fn(|slot_idx| {
             let mut view = MusicWheelSlotRuntime::default();
             match request.slots[slot_idx] {
@@ -531,9 +540,10 @@ impl App {
                         side_view.locked =
                             unlock_song_dir.is_some() && !unlock_membership[slot_idx][side_idx];
                         if let Some(chart_hash) = chart_hash {
-                            side_view.score = cached_scores
+                            let slot_query_idx = slot_idx * 2 + side_idx;
+                            side_view.score = bundled_scores
                                 .as_ref()
-                                .and_then(|scores| scores[slot_idx * 2 + side_idx]);
+                                .and_then(|scores| scores[slot_query_idx].0);
                             side_view.itl_rank = match request.rank_source {
                                 MusicWheelRankSource::None => None,
                                 MusicWheelRankSource::Chart => context
@@ -543,9 +553,14 @@ impl App {
                                     .and_then(|ranks| ranks.get(chart_hash))
                                     .copied(),
                             };
-                            let personal = wheel_scores
+                            let personal = bundled_scores
                                 .as_ref()
-                                .map(|scores| scores[slot_idx * 2 + side_idx])
+                                .map(|scores| scores[slot_query_idx].1)
+                                .or_else(|| {
+                                    wheel_only_scores
+                                        .as_ref()
+                                        .map(|scores| scores[slot_query_idx])
+                                })
                                 .unwrap_or_default();
                             side_view.lamp = personal.lamp;
                             if is_srpg_event {

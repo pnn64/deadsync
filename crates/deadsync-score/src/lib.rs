@@ -7,7 +7,7 @@ use deadsync_rules::note::{HoldResult, MineResult, Note};
 use deadsync_rules::scroll::ScrollSpeedSetting;
 use deadsync_rules::{judgment, timing};
 use deadlib_log::{debug, warn};
-use deadlib_hash::FxBuildHasher;
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 use deadlib_collection::{SmallVec, smallvec};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -240,32 +240,32 @@ bincode::wire_struct! {
 bincode::wire_struct! {
     #[derive(Debug, Default, Clone, PartialEq)]
     pub struct LocalScoreIndex {
-        pub best_itg: HashMap<String, CachedScore>,
-        pub best_ex: HashMap<String, LocalScoreBestScalar>,
-        pub best_hard_ex: HashMap<String, LocalScoreBestScalar>,
-        pub best_pass_rate: HashMap<String, u32>,
+        pub best_itg: FxHashMap<String, CachedScore>,
+        pub best_ex: FxHashMap<String, LocalScoreBestScalar>,
+        pub best_hard_ex: FxHashMap<String, LocalScoreBestScalar>,
+        pub best_pass_rate: FxHashMap<String, u32>,
         // Part of the session profile index under the local-score mutex, with at
         // most one lamp per saved chart. Rebuilt at profile load and updated on
         // score append; wheel reads only look up entries, never scan or insert.
         // Misses fall back to available score lamps. No independent eviction or
         // maintenance; snapshots, destruction and logging follow the score index.
-        pub best_lamp: HashMap<String, CachedLamp>,
+        pub best_lamp: FxHashMap<String, CachedLamp>,
     }
 }
 
 #[derive(Default)]
 pub struct GsScoreCacheState {
-    pub loaded_profiles: HashMap<String, Arc<HashMap<String, CachedScore>>>,
+    pub loaded_profiles: FxHashMap<String, Arc<FxHashMap<String, CachedScore>>>,
 }
 
 #[derive(Default)]
 pub struct AcScoreCacheState {
-    pub loaded_profiles: HashMap<String, Arc<HashMap<String, ArrowCloudScores>>>,
+    pub loaded_profiles: FxHashMap<String, Arc<FxHashMap<String, ArrowCloudScores>>>,
 }
 
 #[derive(Default)]
 pub struct LocalScoreCacheState {
-    pub loaded_profiles: HashMap<String, Arc<LocalScoreIndex>>,
+    pub loaded_profiles: FxHashMap<String, Arc<LocalScoreIndex>>,
 }
 
 #[derive(Clone, Debug)]
@@ -305,7 +305,7 @@ impl GsScoreCacheState {
     pub fn insert_loaded_profile(
         &mut self,
         profile_id: &str,
-        by_chart: HashMap<String, CachedScore>,
+        by_chart: FxHashMap<String, CachedScore>,
     ) {
         self.loaded_profiles
             .entry(profile_id.to_string())
@@ -330,7 +330,7 @@ impl GsScoreCacheState {
         profile_id: &str,
         chart_hash: String,
         score: CachedScore,
-    ) -> Option<Arc<HashMap<String, CachedScore>>> {
+    ) -> Option<Arc<FxHashMap<String, CachedScore>>> {
         let profile = self.loaded_profiles.get_mut(profile_id)?;
         Arc::make_mut(profile).insert(chart_hash, fix_gs_cached_score(score));
         Some(Arc::clone(profile))
@@ -340,7 +340,7 @@ impl GsScoreCacheState {
         Arc::make_mut(
             self.loaded_profiles
                 .entry(profile_id.to_string())
-                .or_insert_with(|| Arc::new(HashMap::new())),
+                .or_insert_with(|| Arc::new(FxHashMap::default())),
         )
         .insert(chart_hash.to_string(), score);
     }
@@ -356,7 +356,7 @@ impl AcScoreCacheState {
     pub fn insert_loaded_profile(
         &mut self,
         profile_id: &str,
-        by_chart: HashMap<String, ArrowCloudScores>,
+        by_chart: FxHashMap<String, ArrowCloudScores>,
     ) {
         self.loaded_profiles
             .entry(profile_id.to_string())
@@ -390,7 +390,7 @@ impl AcScoreCacheState {
         &mut self,
         profile_id: &str,
         entries: impl IntoIterator<Item = (String, ArrowCloudScores)>,
-    ) -> Option<Arc<HashMap<String, ArrowCloudScores>>> {
+    ) -> Option<Arc<FxHashMap<String, ArrowCloudScores>>> {
         let profile = self.loaded_profiles.get_mut(profile_id)?;
         let map = Arc::make_mut(profile);
         for (hash, scores) in entries {
@@ -408,7 +408,7 @@ impl AcScoreCacheState {
         hard_ex_percent: f64,
         is_fail: bool,
         submitted_at: UtcDateTime,
-    ) -> Option<Arc<HashMap<String, ArrowCloudScores>>> {
+    ) -> Option<Arc<FxHashMap<String, ArrowCloudScores>>> {
         let new_scores = ArrowCloudScores {
             itg: arrowcloud_score_from_submit_percent(itg_percent, is_fail, submitted_at),
             ex: arrowcloud_score_from_submit_percent(ex_percent, is_fail, submitted_at),
@@ -2045,6 +2045,27 @@ pub fn runtime_cached_wheel_scores<const N: usize>(
     })
 }
 
+/// Read both merged best ITG scores and wheel metrics under one cache
+/// transaction, sharing local/GS/AC map lookups for each slot.
+pub fn runtime_cached_best_and_wheel_scores<const N: usize>(
+    queries: &[Option<(&str, &str)>; N],
+) -> [(Option<CachedScore>, CachedWheelScores); N] {
+    if queries.iter().all(Option::is_none) {
+        return [(None, CachedWheelScores::default()); N];
+    }
+    let caches = runtime_lock_score_caches();
+    let mut profiles = [None; 2];
+    std::array::from_fn(|index| {
+        queries[index]
+            .and_then(|(profile_id, chart_hash)| {
+                caches
+                    .batch_profile(&mut profiles, profile_id)
+                    .map(|profile| profile.best_and_wheel_scores(chart_hash))
+            })
+            .unwrap_or_default()
+    })
+}
+
 fn wheel_scalar_score(
     local: Option<LocalScalarScore>,
     online_passes: impl IntoIterator<Item = Option<f64>>,
@@ -2090,13 +2111,27 @@ pub struct HeldScoreCaches {
 struct HeldProfileScores<'a> {
     profile_id: &'a str,
     local: Option<&'a LocalScoreIndex>,
-    gs: Option<&'a HashMap<String, CachedScore>>,
-    ac: Option<&'a HashMap<String, ArrowCloudScores>>,
+    gs: Option<&'a FxHashMap<String, CachedScore>>,
+    ac: Option<&'a FxHashMap<String, ArrowCloudScores>>,
+}
+
+#[inline]
+fn map_get<'a, V>(map: &'a FxHashMap<String, V>, key: &str) -> Option<&'a V> {
+    if map.is_empty() {
+        return None;
+    }
+    map.get(key)
 }
 
 impl HeldProfileScores<'_> {
-    fn wheel_scores(&self, chart_hash: &str) -> CachedWheelScores {
-        let local_itg = self.local.and_then(|index| index.best_itg.get(chart_hash));
+    fn wheel_scores_from_sources(
+        &self,
+        chart_hash: &str,
+        local_itg: Option<CachedScore>,
+        gs: Option<CachedScore>,
+        ac: Option<&ArrowCloudScores>,
+        ac_itg: Option<CachedScore>,
+    ) -> CachedWheelScores {
         let local_scalar = |hard_ex| {
             self.local.and_then(|index| {
                 let scores = if hard_ex {
@@ -2104,18 +2139,15 @@ impl HeldProfileScores<'_> {
                 } else {
                     &index.best_ex
                 };
-                scores.get(chart_hash).map(|score| LocalScalarScore {
+                map_get(scores, chart_hash).map(|score| LocalScalarScore {
                     percent: score.percent,
                     is_fail: score.grade == Grade::Failed,
                 })
             })
         };
-        let gs_pass = self
-            .gs
-            .and_then(|scores| scores.get(chart_hash))
+        let gs_pass = gs
             .filter(|score| score.grade != Grade::Failed)
             .map(|score| score.score_percent * 100.0);
-        let ac = self.ac.and_then(|scores| scores.get(chart_hash));
         let ac_pass = |score: Option<ArrowCloudScore>| {
             score
                 .filter(|score| !score.is_fail)
@@ -2124,17 +2156,13 @@ impl HeldProfileScores<'_> {
         CachedWheelScores {
             lamp: self
                 .local
-                .and_then(|index| index.best_lamp.get(chart_hash).copied())
+                .and_then(|index| map_get(&index.best_lamp, chart_hash).copied())
                 .into_iter()
                 .chain(
-                    [
-                        local_itg.copied(),
-                        self.gs.and_then(|scores| scores.get(chart_hash).copied()),
-                        ac.and_then(ArrowCloudScores::to_cached_itg_score),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(CachedLamp::from_score),
+                    [local_itg, gs, ac_itg]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(CachedLamp::from_score),
                 )
                 .min_by_key(|lamp| lamp.priority()),
             itg: wheel_scalar_score(
@@ -2154,18 +2182,46 @@ impl HeldProfileScores<'_> {
             ),
             pass_rate_hundredths: self
                 .local
-                .and_then(|index| index.best_pass_rate.get(chart_hash).copied()),
+                .and_then(|index| map_get(&index.best_pass_rate, chart_hash).copied()),
         }
+    }
+
+    fn wheel_scores(&self, chart_hash: &str) -> CachedWheelScores {
+        let local_itg = self
+            .local
+            .and_then(|index| map_get(&index.best_itg, chart_hash).copied());
+        let gs = self
+            .gs
+            .and_then(|scores| map_get(scores, chart_hash).copied());
+        let ac = self.ac.and_then(|scores| map_get(scores, chart_hash));
+        let ac_itg = ac.and_then(ArrowCloudScores::to_cached_itg_score);
+        self.wheel_scores_from_sources(chart_hash, local_itg, gs, ac, ac_itg)
+    }
+
+    fn best_and_wheel_scores(&self, chart_hash: &str) -> (Option<CachedScore>, CachedWheelScores) {
+        let local_itg = self
+            .local
+            .and_then(|index| map_get(&index.best_itg, chart_hash).copied());
+        let gs = self
+            .gs
+            .and_then(|scores| map_get(scores, chart_hash).copied());
+        let ac = self.ac.and_then(|scores| map_get(scores, chart_hash));
+        let ac_itg = ac.and_then(ArrowCloudScores::to_cached_itg_score);
+        let best = best_cached_itg_score([local_itg, gs, ac_itg]);
+        let wheel = self.wheel_scores_from_sources(chart_hash, local_itg, gs, ac, ac_itg);
+        (best, wheel)
     }
 
     fn merged(&self, chart_hash: &str) -> Option<CachedScore> {
         let local = self
             .local
-            .and_then(|index| index.best_itg.get(chart_hash).copied());
-        let gs = self.gs.and_then(|scores| scores.get(chart_hash).copied());
+            .and_then(|index| map_get(&index.best_itg, chart_hash).copied());
+        let gs = self
+            .gs
+            .and_then(|scores| map_get(scores, chart_hash).copied());
         let ac = self
             .ac
-            .and_then(|scores| scores.get(chart_hash))
+            .and_then(|scores| map_get(scores, chart_hash))
             .and_then(ArrowCloudScores::to_cached_itg_score);
         best_cached_itg_score([local, gs, ac])
     }
@@ -2190,9 +2246,9 @@ fn sort_profile_scores(scores: &mut [(String, CachedScore)]) {
 }
 
 fn merged_profile_scores_from_sources<'a>(
-    local: Option<&'a HashMap<String, CachedScore>>,
-    gs: Option<&'a HashMap<String, CachedScore>>,
-    ac: Option<&'a HashMap<String, ArrowCloudScores>>,
+    local: Option<&'a FxHashMap<String, CachedScore>>,
+    gs: Option<&'a FxHashMap<String, CachedScore>>,
+    ac: Option<&'a FxHashMap<String, ArrowCloudScores>>,
 ) -> Vec<(String, CachedScore)> {
     let local = local.filter(|scores| !scores.is_empty());
     let gs = gs.filter(|scores| !scores.is_empty());
@@ -5070,7 +5126,7 @@ pub fn encode_local_score_index(index: &LocalScoreIndex) -> Option<Vec<u8>> {
 }
 
 fn update_local_score_best_scalar(
-    best_by_chart: &mut HashMap<String, LocalScoreBestScalar>,
+    best_by_chart: &mut FxHashMap<String, LocalScoreBestScalar>,
     chart_hash: &str,
     new: LocalScoreBestScalar,
 ) {
@@ -7379,11 +7435,11 @@ mod tests {
                 "chart".into(),
                 cached(if local_failed { 0.92 } else { 0.88 }, local_failed),
             );
-            let gs = HashMap::from([(
+            let gs = FxHashMap::from_iter([(
                 "chart".into(),
                 cached(if gs_failed { 0.99 } else { 0.88 }, gs_failed),
             )]);
-            let ac = HashMap::from([(
+            let ac = FxHashMap::from_iter([(
                 "chart".into(),
                 ArrowCloudScores {
                     itg: Some(remote(if ac_failed { 0.99 } else { 0.88 }, ac_failed)),
@@ -7435,7 +7491,7 @@ mod tests {
             },
         );
         local.best_pass_rate.insert("chart".into(), 120);
-        let ac = HashMap::from([(
+        let ac = FxHashMap::from_iter([(
             "chart".into(),
             ArrowCloudScores {
                 ex: Some(ArrowCloudScore {
@@ -8064,9 +8120,9 @@ mod tests {
         };
 
         let mut gs = GsScoreCacheState::default();
-        let mut first_gs = HashMap::new();
+        let mut first_gs = FxHashMap::default();
         first_gs.insert("chart".to_string(), first);
-        let mut second_gs = HashMap::new();
+        let mut second_gs = FxHashMap::default();
         second_gs.insert("chart".to_string(), second);
         assert!(!gs.profile_is_loaded("profile"));
         gs.insert_loaded_profile("profile", first_gs);
@@ -8075,7 +8131,7 @@ mod tests {
         assert_eq!(gs.get_profile_score("profile", "chart"), Some(first));
 
         let mut ac = AcScoreCacheState::default();
-        let mut first_ac = HashMap::new();
+        let mut first_ac = FxHashMap::default();
         first_ac.insert(
             "chart".to_string(),
             ArrowCloudScores {
@@ -8089,7 +8145,7 @@ mod tests {
                 ..ArrowCloudScores::default()
             },
         );
-        let mut second_ac = HashMap::new();
+        let mut second_ac = FxHashMap::default();
         second_ac.insert("chart".to_string(), ArrowCloudScores::default());
         assert!(!ac.profile_is_loaded("profile"));
         ac.insert_loaded_profile("profile", first_ac);
@@ -8135,7 +8191,10 @@ mod tests {
         RUNTIME_GS_SCORE_CACHE
             .lock()
             .unwrap()
-            .insert_loaded_profile(PROFILE, HashMap::from([("shared".to_string(), gs_shared)]));
+            .insert_loaded_profile(
+                PROFILE,
+                FxHashMap::from_iter([("shared".to_string(), gs_shared)]),
+            );
 
         let queries = [
             Some((PROFILE, "shared")),
@@ -8145,10 +8204,12 @@ mod tests {
             Some(("", "shared")),
         ];
 
-        assert_eq!(
-            runtime_cached_best_itg_scores(&queries),
-            [Some(gs_shared), None, Some(local_only), None, None]
-        );
+        let expected_best = [Some(gs_shared), None, Some(local_only), None, None];
+        assert_eq!(runtime_cached_best_itg_scores(&queries), expected_best);
+        let expected_wheel = runtime_cached_wheel_scores(&queries);
+        let bundled = runtime_cached_best_and_wheel_scores(&queries);
+        assert_eq!(bundled.map(|(best, _)| best), expected_best);
+        assert_eq!(bundled.map(|(_, wheel)| wheel), expected_wheel);
     }
 
     #[test]
@@ -8166,7 +8227,10 @@ mod tests {
         RUNTIME_GS_SCORE_CACHE
             .lock()
             .unwrap()
-            .insert_loaded_profile(P2, HashMap::from([("chart-b".to_string(), p2)]));
+            .insert_loaded_profile(
+                P2,
+                FxHashMap::from_iter([("chart-b".to_string(), p2)]),
+            );
 
         let queries = [
             Some((P1, "chart-a")),
@@ -8614,7 +8678,7 @@ mod tests {
         high_score.lamp_judge_count = None;
         update_local_score_index(&mut local, "chart", &fc.header());
         update_local_score_index(&mut local, "chart", &high_score.header());
-        let ac = HashMap::from([(
+        let ac = FxHashMap::from_iter([(
             "chart".into(),
             ArrowCloudScores {
                 itg: Some(ArrowCloudScore {
@@ -8632,7 +8696,7 @@ mod tests {
             (cached_score(Grade::Tier03, 0.97, Some(2), Some(2)), 2),
             (cached_score(Grade::Failed, 1.0, Some(0), None), 4),
         ] {
-            let gs = HashMap::from([("chart".into(), remote)]);
+            let gs = FxHashMap::from_iter([("chart".into(), remote)]);
             let profile = HeldProfileScores {
                 profile_id: "player",
                 local: Some(&local),
@@ -10280,10 +10344,10 @@ mod tests {
             let bytes = bincode::encode_to_vec(scores, config).unwrap();
             let (scores, _): (ArrowCloudScores, _) =
                 bincode::decode_from_slice(&bytes, config).unwrap();
-            let ac = HashMap::from([("chart".to_string(), scores)]);
+            let ac = FxHashMap::from_iter([("chart".to_string(), scores)]);
             let mut local = LocalScoreIndex::default();
             local.best_itg.insert("chart".to_string(), quad);
-            let gs = HashMap::from([("chart".to_string(), quad)]);
+            let gs = FxHashMap::from_iter([("chart".to_string(), quad)]);
             for (local, gs) in [(None, None), (Some(&local), Some(&gs))] {
                 let profile = HeldProfileScores {
                     profile_id: "player",
@@ -11831,7 +11895,10 @@ mod tests {
         let replacement = score_cache_snapshot_score(1);
 
         let mut gs = GsScoreCacheState::default();
-        gs.insert_loaded_profile("profile", HashMap::from([("chart".to_string(), original)]));
+        gs.insert_loaded_profile(
+            "profile",
+            FxHashMap::from_iter([("chart".to_string(), original)]),
+        );
         let gs_first = gs
             .set_profile_score("profile", "chart".to_string(), original)
             .unwrap();
@@ -11845,7 +11912,7 @@ mod tests {
         let mut ac = AcScoreCacheState::default();
         ac.insert_loaded_profile(
             "profile",
-            HashMap::from([("chart".to_string(), ArrowCloudScores::default())]),
+            FxHashMap::from_iter([("chart".to_string(), ArrowCloudScores::default())]),
         );
         let ac_first = ac
             .set_profile_scores_bulk(

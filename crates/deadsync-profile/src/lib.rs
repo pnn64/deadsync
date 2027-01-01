@@ -1135,6 +1135,14 @@ pub fn runtime_favorite_membership<const N: usize>(
     favorite_membership(&runtime_lock_profiles(), queries)
 }
 
+#[must_use]
+pub fn runtime_favorite_membership_for_sides<const N: usize>(
+    joined: [bool; PLAYER_SLOTS],
+    queries: &[FavoriteMembershipQuery<'_>; N],
+) -> [[bool; PLAYER_SLOTS]; N] {
+    favorite_membership_for_sides(&runtime_lock_profiles(), joined, queries)
+}
+
 pub fn runtime_seed_favorite_for_side(side: PlayerSide, chart_hash: &str) {
     let mut profiles = runtime_lock_profiles();
     seed_favorite_for_side(&mut profiles, side, chart_hash);
@@ -3250,21 +3258,48 @@ pub fn favorite_membership<const N: usize>(
     profiles: &[Profile; PLAYER_SLOTS],
     queries: &[FavoriteMembershipQuery<'_>; N],
 ) -> [[bool; PLAYER_SLOTS]; N] {
-    std::array::from_fn(|query_idx| {
-        std::array::from_fn(|side_idx| match queries[query_idx] {
-            FavoriteMembershipQuery::None | FavoriteMembershipQuery::Pack(None) => false,
-            FavoriteMembershipQuery::Pack(Some(pack)) => {
-                profiles[side_idx].favorited_packs.contains(pack)
-            }
-            FavoriteMembershipQuery::Series(series) => {
-                profiles[side_idx].favorited_series.contains(series)
-            }
-            FavoriteMembershipQuery::Song(song) => song
-                .charts
-                .iter()
-                .any(|chart| profiles[side_idx].favorites.contains(&chart.short_hash)),
-        })
-    })
+    favorite_membership_for_sides(profiles, [true; PLAYER_SLOTS], queries)
+}
+
+#[inline]
+#[must_use]
+pub fn favorite_membership_for_sides<const N: usize>(
+    profiles: &[Profile; PLAYER_SLOTS],
+    joined: [bool; PLAYER_SLOTS],
+    queries: &[FavoriteMembershipQuery<'_>; N],
+) -> [[bool; PLAYER_SLOTS]; N] {
+    let mut out = [[false; PLAYER_SLOTS]; N];
+    for side_idx in 0..PLAYER_SLOTS {
+        if !joined[side_idx] {
+            continue;
+        }
+        let profile = &profiles[side_idx];
+        let has_packs = !profile.favorited_packs.is_empty();
+        let has_series = !profile.favorited_series.is_empty();
+        let has_favorites = !profile.favorites.is_empty();
+        if !(has_packs | has_series | has_favorites) {
+            continue;
+        }
+        for (slot, query) in out.iter_mut().zip(queries) {
+            slot[side_idx] = match *query {
+                FavoriteMembershipQuery::None | FavoriteMembershipQuery::Pack(None) => false,
+                FavoriteMembershipQuery::Pack(Some(pack)) => {
+                    has_packs && profile.favorited_packs.contains(pack)
+                }
+                FavoriteMembershipQuery::Series(series) => {
+                    has_series && profile.favorited_series.contains(series)
+                }
+                FavoriteMembershipQuery::Song(song) => {
+                    has_favorites
+                        && song
+                            .charts
+                            .iter()
+                            .any(|chart| profile.favorites.contains(&chart.short_hash))
+                }
+            };
+        }
+    }
+    out
 }
 
 pub fn toggle_favorited_pack_for_side(
@@ -3299,7 +3334,7 @@ pub fn seed_favorited_pack_for_side(
 
 #[must_use]
 pub fn profile_has_favorited_pack(profile: &Profile, pack_name: &str) -> bool {
-    profile.favorited_packs.iter().any(|p| *p == pack_name)
+    profile.favorited_packs.contains(pack_name)
 }
 
 #[must_use]

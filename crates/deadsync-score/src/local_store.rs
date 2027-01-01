@@ -1,4 +1,4 @@
-use deadlib_hash::FxBuildHasher;
+use deadlib_hash::{FxBuildHasher, FxHashMap};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::fs;
@@ -70,7 +70,7 @@ pub struct ScoreProfilePaths {
 
 #[derive(Debug)]
 pub struct GsScoreCacheLoad {
-    pub by_chart: HashMap<String, CachedScore>,
+    pub by_chart: FxHashMap<String, CachedScore>,
     pub write_error: Option<ScoreIndexWriteError>,
 }
 
@@ -194,9 +194,9 @@ fn write_index_file<T: bincode::Encode>(
 }
 
 #[must_use]
-pub fn load_gs_score_index_file(path: &Path) -> Option<(HashMap<String, CachedScore>, bool)> {
+pub fn load_gs_score_index_file(path: &Path) -> Option<(FxHashMap<String, CachedScore>, bool)> {
     let bytes = fs::read(path).ok()?;
-    let (mut by_chart, _) = bincode::decode_from_slice::<HashMap<String, CachedScore>, _>(
+    let (mut by_chart, _) = bincode::decode_from_slice::<FxHashMap<String, CachedScore>, _>(
         &bytes,
         bincode::config::standard(),
     )
@@ -210,9 +210,9 @@ pub fn load_gs_score_index_file(path: &Path) -> Option<(HashMap<String, CachedSc
     Some((by_chart, changed))
 }
 
-pub fn save_gs_score_index_file(
+pub fn save_gs_score_index_file<S: BuildHasher>(
     path: &Path,
-    by_chart: &HashMap<String, CachedScore>,
+    by_chart: &HashMap<String, CachedScore, S>,
 ) -> Result<(), ScoreIndexWriteError> {
     write_index_file(path, by_chart)
 }
@@ -220,7 +220,7 @@ pub fn save_gs_score_index_file(
 #[must_use]
 pub fn load_gs_score_index_or_scan(
     paths: &ScoreProfilePaths,
-) -> (HashMap<String, CachedScore>, Option<ScoreIndexWriteError>) {
+) -> (FxHashMap<String, CachedScore>, Option<ScoreIndexWriteError>) {
     let index_path = paths.gs_index_path();
     if let Some((by_chart, changed)) = load_gs_score_index_file(&index_path) {
         let write_error = changed
@@ -244,9 +244,9 @@ pub fn load_gs_score_cache_from_paths(paths: &ScoreProfilePaths) -> GsScoreCache
 }
 
 #[must_use]
-pub fn load_ac_score_index_file(path: &Path) -> Option<HashMap<String, ArrowCloudScores>> {
+pub fn load_ac_score_index_file(path: &Path) -> Option<FxHashMap<String, ArrowCloudScores>> {
     let bytes = fs::read(path).ok()?;
-    let (by_chart, _) = bincode::decode_from_slice::<HashMap<String, ArrowCloudScores>, _>(
+    let (by_chart, _) = bincode::decode_from_slice::<FxHashMap<String, ArrowCloudScores>, _>(
         &bytes,
         bincode::config::standard(),
     )
@@ -254,9 +254,9 @@ pub fn load_ac_score_index_file(path: &Path) -> Option<HashMap<String, ArrowClou
     Some(by_chart)
 }
 
-pub fn save_ac_score_index_file(
+pub fn save_ac_score_index_file<S: BuildHasher>(
     path: &Path,
-    by_chart: &HashMap<String, ArrowCloudScores>,
+    by_chart: &HashMap<String, ArrowCloudScores, S>,
 ) -> Result<(), ScoreIndexWriteError> {
     write_index_file(path, by_chart)
 }
@@ -264,7 +264,7 @@ pub fn save_ac_score_index_file(
 #[must_use]
 pub fn load_ac_score_index_for_profile(
     paths: &ScoreProfilePaths,
-) -> HashMap<String, ArrowCloudScores> {
+) -> FxHashMap<String, ArrowCloudScores> {
     load_ac_score_index_file(&paths.ac_index_path()).unwrap_or_default()
 }
 
@@ -799,7 +799,7 @@ pub fn machine_local_score_bests_from_profiles(
 
 fn merge_machine_scalars(
     machine: &mut HashMap<String, MachineBestScalar>,
-    profile: HashMap<String, crate::LocalScoreBestScalar>,
+    profile: FxHashMap<String, crate::LocalScoreBestScalar>,
     initials: &str,
 ) {
     for (chart_hash, score) in profile {
@@ -1402,7 +1402,7 @@ where
 
 fn scan_gs_scores_dir(
     dir: &Path,
-    best_by_chart: &mut HashMap<String, CachedScore>,
+    best_by_chart: &mut FxHashMap<String, CachedScore>,
     buf: &mut Vec<u8>,
 ) {
     let Ok(read_dir) = fs::read_dir(dir) else {
@@ -1460,8 +1460,8 @@ fn scan_gs_scores_dir(
 }
 
 #[must_use]
-pub fn best_gs_scores_from_dir(dir: &Path) -> HashMap<String, CachedScore> {
-    let mut best_by_chart: HashMap<String, CachedScore> = HashMap::new();
+pub fn best_gs_scores_from_dir(dir: &Path) -> FxHashMap<String, CachedScore> {
+    let mut best_by_chart: FxHashMap<String, CachedScore> = FxHashMap::default();
 
     if !dir.is_dir() {
         return best_by_chart;
