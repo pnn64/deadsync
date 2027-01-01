@@ -1161,19 +1161,24 @@ mod tests {
 
     #[test]
     fn saved_content_round_trips_note_scroll_clock() {
-        let mut cfg = Config::default();
-        cfg.note_scroll_clock = crate::audio::NoteScrollClock::FrameStable;
-        let content =
-            build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
-        assert!(content.contains("NoteScrollClock=FrameStable"));
+        use crate::audio::NoteScrollClock;
+        for clock in [
+            NoteScrollClock::RawAudio,
+            NoteScrollClock::FrameStable,
+            NoteScrollClock::RefreshAware,
+        ] {
+            let mut cfg = Config::default();
+            cfg.note_scroll_clock = clock;
+            let content =
+                build_saved_app_config_file(&cfg, &Keymap::default(), "", &[], &[], "", "", "", "");
+            assert!(content.contains(&format!("NoteScrollClock={}", clock.as_str())));
 
-        let mut conf = SimpleIni::new();
-        conf.load_str(&content);
-        let loaded = crate::audio::load_audio_options(&conf, crate::audio::AudioOptions::default());
-        assert_eq!(
-            loaded.note_scroll_clock,
-            crate::audio::NoteScrollClock::FrameStable
-        );
+            let mut conf = SimpleIni::new();
+            conf.load_str(&content);
+            let loaded =
+                crate::audio::load_audio_options(&conf, crate::audio::AudioOptions::default());
+            assert_eq!(loaded.note_scroll_clock, clock);
+        }
     }
 
     #[test]

@@ -23,6 +23,17 @@ where
         }
     }
 
+    /// Supply display timing separately from the authoritative song clock.
+    /// No history is allocated until a supported display provides a sample.
+    pub fn set_note_scroll_refresh(&mut self, sample: Option<NoteScrollRefresh>) {
+        if self.setup.config.note_scroll_clock != GameplayNoteScrollClock::RefreshAware {
+            return;
+        }
+        if sample.is_some() || self.refresh_scroll.is_some() {
+            self.refresh_scroll.get_or_insert_with(Box::default).sample = sample;
+        }
+    }
+
     pub fn advance_frame_clock(
         &mut self,
         audio_snapshot: GameplayAudioSnapshot,
@@ -93,11 +104,20 @@ where
             song_clock.seconds_per_second,
             first_update,
         );
-        let visual_scroll_music_time_ns = note_scroll_music_time_ns(
-            self.setup.config.note_scroll_clock,
-            music_time_ns,
-            display_music_time_ns,
-        );
+        let mode = self.setup.config.note_scroll_clock;
+        if (first_update || self.control.paused || !song_clock.mapped_audio)
+            && let Some(clock) = self.refresh_scroll.as_deref_mut()
+        {
+            *clock = refresh_scroll::Clock::default();
+        }
+        let visual_scroll_music_time_ns = match (mode, &mut self.refresh_scroll) {
+            (GameplayNoteScrollClock::RefreshAware, Some(clock)) => clock.advance(
+                song_clock.valid_at_host_nanos,
+                music_time_ns,
+                song_clock.seconds_per_second,
+            ),
+            _ => note_scroll_music_time_ns(mode, music_time_ns, display_music_time_ns),
+        };
         self.clock.song_position.current_music_time_display =
             song_time_ns_to_seconds(display_music_time_ns);
 
@@ -3654,6 +3674,7 @@ where
     pub fn set_current_music_time_ns(&mut self, music_time_ns: SongTimeNs) {
         self.reset_time_to_beat_caches();
         self.clock.song_position.current_music_time_ns = music_time_ns;
+        self.refresh_scroll = None;
         let display_time_ns = self.clock.display_clock.reset(music_time_ns);
         let visual_scroll_time_ns = note_scroll_music_time_ns(
             self.setup.config.note_scroll_clock,

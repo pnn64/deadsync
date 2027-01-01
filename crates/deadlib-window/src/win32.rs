@@ -348,8 +348,23 @@ pub const WS_SIZEBOX: u32 = 0x40000;
 pub const WS_SYSMENU: u32 = 0x80000;
 pub const WS_VISIBLE: u32 = 0x10000000;
 
+// Byte-packed DWM_TIMING_INFO from dwmapi.h. Only the leading timing
+// fields are used. The remaining counters must still be writable by DWM.
+#[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+#[repr(C, packed(1))]
+pub struct DWM_TIMING_INFO {
+    pub cbSize: u32,
+    pub rateRefresh: [u32; 2],
+    pub qpcRefreshPeriod: u64,
+    pub rateCompose: [u32; 2],
+    pub qpcVBlank: u64,
+    pub counters: [u8; 256],
+}
+
 #[link(name = "dwmapi")]
 unsafe extern "system" {
+    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    pub fn DwmGetCompositionTimingInfo(hwnd: HWND, info: *mut DWM_TIMING_INFO) -> HRESULT;
     pub fn DwmEnableBlurBehindWindow(hwnd: HWND, pblurbehind: *const DWM_BLURBEHIND) -> HRESULT;
 }
 

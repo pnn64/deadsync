@@ -214,6 +214,54 @@ impl App {
             )
     }
 
+    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    fn sync_note_scroll_refresh(&mut self, window: &Window) {
+        use deadlib_window::monitor::RefreshSampler;
+        use deadsync_gameplay::{GameplayNoteScrollClock, NoteScrollRefresh};
+
+        let screens = &mut self.state.screens;
+        let active = match screens.current_screen {
+            CurrentScreen::Gameplay => screens.gameplay_state.as_mut(),
+            CurrentScreen::Practice => screens.practice_state.as_mut().map(|s| &mut s.gameplay),
+            _ => None,
+        };
+        let Some(game) = active.filter(|game| {
+            game.setup.config.note_scroll_clock == GameplayNoteScrollClock::RefreshAware
+        }) else {
+            self.refresh_sampler = None;
+            return;
+        };
+
+        // This estimate was calibrated for the ordinary uncapped Mailbox
+        // path. Check the actual swapchain mode in case of driver fallback.
+        let shell = &self.state.shell;
+        let supported = self.backend_type == BackendType::Vulkan
+            && !shell.vsync_enabled
+            && shell.frame_loop.frame_interval().is_none()
+            && shell.frame_loop.surface_active()
+            && !shell.frame_loop.window_occluded()
+            && shell.present_mode_policy == PresentModePolicy::Mailbox
+            && shell.last_present_stats.mode == deadlib_render_core::PresentModeTrace::Mailbox
+            && self
+                .live_case
+                .as_ref()
+                .and_then(|case| case.vulkan_wait_after_present())
+                != Some(false);
+        if !supported {
+            self.refresh_sampler = None;
+            game.set_note_scroll_refresh(None);
+            return;
+        }
+        let sampler = self
+            .refresh_sampler
+            .get_or_insert_with(|| RefreshSampler::new(window));
+        game.set_note_scroll_refresh(sampler.latest(window).map(|s| NoteScrollRefresh {
+            sampled_ns: s.sampled_ns,
+            vblank_ns: s.vblank_ns,
+            period_ns: s.period_ns,
+        }));
+    }
+
     pub(super) fn run_frame(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -265,6 +313,8 @@ impl App {
         self.preload_gameplay();
         self.poll_gameplay_preload(event_loop);
         self.poll_pending_gameplay_init(event_loop);
+        #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+        self.sync_note_scroll_refresh(&window);
 
         let screens = &mut self.state.screens;
         let mut sampled_ages = None;

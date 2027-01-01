@@ -491,7 +491,7 @@ impl Window {
     }
 
     #[inline]
-    fn raw(&self) -> HWND {
+    pub(super) fn raw(&self) -> HWND {
         self.hwnd as HWND
     }
     #[inline]

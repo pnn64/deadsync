@@ -21,6 +21,7 @@ pub enum NoteScrollClock {
     #[default]
     RawAudio,
     FrameStable,
+    RefreshAware,
 }
 
 impl NoteScrollClock {
@@ -30,6 +31,7 @@ impl NoteScrollClock {
         match self {
             Self::RawAudio => "RawAudio",
             Self::FrameStable => "FrameStable",
+            Self::RefreshAware => "RefreshAware",
         }
     }
 
@@ -39,16 +41,17 @@ impl NoteScrollClock {
         match self {
             Self::RawAudio => 0,
             Self::FrameStable => 1,
+            Self::RefreshAware => 2,
         }
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn from_choice(index: usize) -> Self {
-        if index == 1 {
-            Self::FrameStable
-        } else {
-            Self::RawAudio
+        match index {
+            1 => Self::FrameStable,
+            2 => Self::RefreshAware,
+            _ => Self::RawAudio,
         }
     }
 }
@@ -61,6 +64,8 @@ impl FromStr for NoteScrollClock {
         match value.as_bytes() {
             [b'0'] => Ok(Self::RawAudio),
             [b'1'] => Ok(Self::FrameStable),
+            [b'2'] => Ok(Self::RefreshAware),
+            _ if value.eq_ignore_ascii_case("RefreshAware") => Ok(Self::RefreshAware),
             [] | [_] => Err(()),
             [a, b, c, d, e, f, g, h] => {
                 match u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]) | 0x2020202020202020 {
@@ -639,6 +644,12 @@ mod tests {
             NoteScrollClock::from_str("off"),
             Ok(NoteScrollClock::RawAudio)
         );
+        for value in ["RefreshAware", " refreshaware ", "2"] {
+            assert_eq!(
+                NoteScrollClock::from_str(value),
+                Ok(NoteScrollClock::RefreshAware)
+            );
+        }
         assert!(NoteScrollClock::from_str("unknown").is_err());
     }
 }

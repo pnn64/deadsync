@@ -1194,6 +1194,7 @@ pub struct GameplayRuntimeState<Profile, OverlayActor, CapturedActor, StateDelta
     pub timing_runtime: GameplayTimingRuntimeState,
     pub chart_runtime: GameplayChartRuntimeState,
     pub clock: GameplayClockRuntimeState,
+    refresh_scroll: Option<Box<refresh_scroll::Clock>>,
     pub hold_runtime: GameplayHoldRuntimeState,
     pub players_runtime: GameplayPlayersRuntimeState,
     pub display: GameplayDisplayRuntimeState,

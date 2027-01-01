@@ -1290,7 +1290,11 @@ pub fn init(view: OptionsInitView) -> State {
         &mut state.sub[SubmenuKind::Gameplay].choice_indices,
         GAMEPLAY_OPTIONS_ROWS,
         SubRowId::NoteScrollClock,
-        cfg.note_scroll_clock.choice_index(),
+        match cfg.note_scroll_clock {
+            #[cfg(not(all(windows, target_pointer_width = "64", not(target_vendor = "win7"))))]
+            config::audio::NoteScrollClock::RefreshAware => 0,
+            clock => clock.choice_index(),
+        },
     );
     set_choice_by_id(
         &mut state.sub[SubmenuKind::Gameplay].choice_indices,

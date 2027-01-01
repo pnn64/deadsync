@@ -109,6 +109,20 @@ graphics API has one entry. Existing `VideoRenderer` values including
   supported drivers. Saved Vulkan (Preview) settings select the same backend.
   On Windows 7 and 32-bit builds, saved Vulkan choices use OpenGL.
 
+### Experimental note scroll timing
+
+**Gameplay > Note Scroll Clock > Refresh-aware (Experimental)** adjusts
+only the travel of scrolling notes. You can also set
+`NoteScrollClock=RefreshAware` under `[Options]` in `deadsync.ini`.
+`RawAudio` remains the default. Input, judgments, replay timing and audio
+always use the original song clock.
+
+The experiment needs a visible game on the primary display, 64-bit Windows
+with Vulkan, Mailbox, VSync off and no FPS cap. It uses the measured
+desktop refresh interval. If timing is unavailable, the notes return to
+Raw Audio. On other operating systems the menu keeps its existing choices
+and a copied `RefreshAware` setting uses Raw Audio.
+
 ### macOS build dependencies (Homebrew)
 
 Install the toolchain and native libraries:

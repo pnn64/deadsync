@@ -145,6 +145,8 @@ include!("input_slots.rs");
 include!("autosync.rs");
 include!("display_clock.rs");
 include!("scroll_clock.rs");
+mod refresh_scroll;
+pub use refresh_scroll::NoteScrollRefresh;
 include!("controls.rs");
 include!("stage_life.rs");
 include!("stage_score.rs");

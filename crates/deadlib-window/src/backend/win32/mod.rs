@@ -4,6 +4,10 @@ mod dpi;
 mod event_loop;
 mod keyboard;
 mod monitor;
+#[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+mod refresh;
+#[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+pub use refresh::{RefreshSample, RefreshSampler};
 mod taskbar;
 mod window;
 

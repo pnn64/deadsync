@@ -2334,6 +2334,43 @@ mod runtime_regression_tests {
     const INPUT_SETTLEMENT_HOST: u64 = 9_000_000_000_000_000;
 
     #[test]
+    fn refresh_scroll_changes_only_note_travel_and_resets_on_seek() {
+        let mut game = input_settlement_state(0.0);
+        let mut control = input_settlement_state(0.0);
+        game.setup.config.note_scroll_clock = GameplayNoteScrollClock::RefreshAware;
+        game.boundary.total_elapsed_in_screen = 1.0;
+        control.boundary.total_elapsed_in_screen = 1.0;
+        let start = game.clock.song_position.current_music_time_ns;
+        for i in 0..=32 {
+            let time = start + i * 2_500_000;
+            let host = INPUT_SETTLEMENT_HOST + (time - start) as u64;
+            let snapshot = input_settlement_snapshot(&game, time, host);
+            game.set_note_scroll_refresh(Some(NoteScrollRefresh {
+                sampled_ns: host,
+                vblank_ns: host - host % 4_000_000,
+                period_ns: 4_000_000,
+            }));
+            let raw = control.advance_frame_clock(snapshot, 0.0025, || host);
+            let frame = game.advance_frame_clock(snapshot, 0.0025, || host);
+            assert_eq!(frame.song_clock.song_time_ns, time);
+            assert_eq!(frame.music_time_ns, raw.music_time_ns);
+            assert_eq!(frame.display_music_time_ns, raw.display_music_time_ns);
+            assert_eq!(game.clock.song_position, control.clock.song_position);
+            assert_eq!(
+                game.settled_music_time_ns(time),
+                control.settled_music_time_ns(time)
+            );
+            let correction = if i == 32 { 665_000 } else { 0 };
+            assert_eq!(frame.visual_scroll_music_time_ns, time + correction);
+        }
+        game.set_current_music_time_ns(start);
+        assert!(game.refresh_scroll.is_none());
+        let snapshot = input_settlement_snapshot(&game, start, INPUT_SETTLEMENT_HOST);
+        let frame = game.advance_frame_clock(snapshot, 0.0025, || INPUT_SETTLEMENT_HOST);
+        assert_eq!(frame.visual_scroll_music_time_ns, start);
+    }
+
+    #[test]
     fn input_settlement_respects_default_margin_and_long_debounce() {
         for debounce in [0.02, 0.2] {
             let mut state = input_settlement_state(debounce);

@@ -35,6 +35,8 @@ pub mod error {
 }
 
 pub mod monitor {
+    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    pub use crate::backend::{RefreshSample, RefreshSampler};
     pub use crate::backend::{MonitorHandle, VideoModeHandle};
 }
 
