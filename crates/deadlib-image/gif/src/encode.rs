@@ -56,21 +56,32 @@ impl<W: Write> EncoderOutput<W> {
     }
     fn write_header(&mut self, header: &Header) -> Result<(), Error> {
         let writer = &mut self.writer;
-        writer.write_all(match header.version {
+        let sig = match header.version {
             Version::Gif87a => b"GIF87a",
             Version::Gif89a => b"GIF89a",
-        })?;
-        writer.write_all(&header.width.to_le_bytes())?;
-        writer.write_all(&header.height.to_le_bytes())?;
+        };
+        let [w0, w1] = header.width.to_le_bytes();
+        let [h0, h1] = header.height.to_le_bytes();
         let size = header
             .global_palette
             .as_ref()
             .map_or(0, |p| (p.len().ilog2() - 1) as u8);
+        let packed = u8::from(header.global_palette.is_some()) << 7
+            | (header.color_resolution - 1) << 4
+            | u8::from(header.sorted) << 3
+            | size;
         writer.write_all(&[
-            u8::from(header.global_palette.is_some()) << 7
-                | (header.color_resolution - 1) << 4
-                | u8::from(header.sorted) << 3
-                | size,
+            sig[0],
+            sig[1],
+            sig[2],
+            sig[3],
+            sig[4],
+            sig[5],
+            w0,
+            w1,
+            h0,
+            h1,
+            packed,
             header.background_index,
             header.pixel_aspect_ratio,
         ])?;
@@ -137,35 +148,69 @@ impl<W: Write> EncoderOutput<W> {
         // not increase the code width. No indices or palette entries change.
         let minimum = (8 - index_bits.leading_zeros() as u8).max(2);
         self.control(header.version, f.control)?;
-        self.writer.write_all(&[0x2c])?;
-        for n in [f.left, f.top, f.width, f.height] {
-            self.writer.write_all(&n.to_le_bytes())?;
-        }
+        let [l0, l1] = f.left.to_le_bytes();
+        let [t0, t1] = f.top.to_le_bytes();
+        let [w0, w1] = f.width.to_le_bytes();
+        let [h0, h1] = f.height.to_le_bytes();
         let size = f
             .local_palette
             .as_ref()
             .map_or(0, |p| (p.len().ilog2() - 1) as u8);
-        self.writer
-            .write_all(&[u8::from(f.local_palette.is_some()) << 7
-                | u8::from(f.interlaced) << 6
-                | u8::from(f.sorted) << 5
-                | size])?;
+        let packed = u8::from(f.local_palette.is_some()) << 7
+            | u8::from(f.interlaced) << 6
+            | u8::from(f.sorted) << 5
+            | size;
         if let Some(p) = &f.local_palette {
+            self.writer
+                .write_all(&[0x2c, l0, l1, t0, t1, w0, w1, h0, h1, packed])?;
             self.writer.write_all(p.as_flattened())?;
+            self.writer.write_all(&[minimum])?;
+        } else {
+            self.writer
+                .write_all(&[0x2c, l0, l1, t0, t1, w0, w1, h0, h1, packed, minimum])?;
         }
-        self.writer.write_all(&[minimum])?;
-        let size = self.options.image_sub_block_size;
+        let block_size = self.options.image_sub_block_size;
+        if block_size == 255 {
+            let mut sink = SubBlock255::new(&mut self.writer);
+            if f.interlaced {
+                let w = f.width as usize;
+                let rows = interlace_rows(f.height as usize).map(|y| {
+                    let start = y * w;
+                    &f.indices[start..start + w]
+                });
+                lzw::Encoder::encode_rows(rows, &f.indices, minimum, repeated, &mut sink)?;
+            } else {
+                lzw::Encoder::encode_rows(
+                    std::iter::once(f.indices.as_slice()),
+                    &f.indices,
+                    minimum,
+                    repeated,
+                    &mut sink,
+                )?;
+            }
+            return sink.finish();
+        }
+        self.frame_custom_sub_blocks(f, minimum, repeated, block_size)
+    }
+    #[cold]
+    #[inline(never)]
+    fn frame_custom_sub_blocks(
+        &mut self,
+        f: &Frame,
+        minimum: u8,
+        repeated: Option<u8>,
+        size: u8,
+    ) -> Result<(), Error> {
         let capacity = usize::from(size);
         // Pad for whole-word stores and for loading the tail after a drain.
         let mut buffer = [0; 255 + 2 * size_of::<u64>()];
         let writer = &mut self.writer;
         let mut filled = 0;
-        let emit = |bits: u64, count: usize| {
+        let mut emit = |bits: u64, count: usize| {
             let bytes = bits.to_le_bytes();
             if capacity == 1 {
                 for byte in bytes[..count].as_chunks::<1>().0 {
-                    writer.write_all(&[1])?;
-                    writer.write_all(byte)?;
+                    writer.write_all(&[1, byte[0]])?;
                 }
                 return Ok(());
             }
@@ -174,8 +219,7 @@ impl<W: Write> EncoderOutput<W> {
                 let bytes = (prefix | (bits << (filled * 8))).to_le_bytes();
                 let (pairs, tail) = bytes[..filled + count].as_chunks::<2>();
                 for pair in pairs {
-                    writer.write_all(&[2])?;
-                    writer.write_all(pair)?;
+                    writer.write_all(&[2, pair[0], pair[1]])?;
                 }
                 if let [byte] = tail {
                     buffer[0] = *byte;
@@ -202,20 +246,22 @@ impl<W: Write> EncoderOutput<W> {
             }
             Ok(())
         };
+        let mut sink =
+            lzw::DynSink::new(&mut emit as &mut dyn FnMut(u64, usize) -> Result<(), Error>);
         if f.interlaced {
             let w = f.width as usize;
             let rows = interlace_rows(f.height as usize).map(|y| {
                 let start = y * w;
                 &f.indices[start..start + w]
             });
-            lzw::Encoder::encode_rows(rows, &f.indices, minimum, repeated, emit)?;
+            lzw::Encoder::encode_rows(rows, &f.indices, minimum, repeated, &mut sink)?;
         } else {
             lzw::Encoder::encode_rows(
                 std::iter::once(f.indices.as_slice()),
                 &f.indices,
                 minimum,
                 repeated,
-                emit,
+                &mut sink,
             )?;
         }
         if filled != 0 {
@@ -290,6 +336,78 @@ impl<W: Write> EncoderOutput<W> {
         Ok(())
     }
 }
+struct SubBlock255<'a, W: Write> {
+    writer: &'a mut W,
+    // Byte 0 holds the sub-block length (255 during streaming); payload bytes
+    // live at 1..256 with 8 bytes of staging/overflow at 256..264.
+    buf: [u8; 264],
+    filled: u8,
+}
+
+impl<'a, W: Write> SubBlock255<'a, W> {
+    #[inline]
+    fn new(writer: &'a mut W) -> Self {
+        let mut buf = [0u8; 264];
+        buf[0] = 255;
+        Self {
+            writer,
+            buf,
+            filled: 1,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_full(&mut self, next: usize) -> Result<(), Error> {
+        self.writer.write_all(&self.buf[..256])?;
+        let tail = *self.buf[256..].first_chunk::<8>().unwrap();
+        self.buf[1..9].copy_from_slice(&tail);
+        self.filled = (next - 255) as u8;
+        Ok(())
+    }
+
+    #[inline]
+    fn finish(mut self) -> Result<(), Error> {
+        let payload_len = usize::from(self.filled) - 1;
+        if payload_len != 0 {
+            self.buf[0] = payload_len as u8;
+            self.buf[1 + payload_len] = 0;
+            self.writer.write_all(&self.buf[..payload_len + 2])?;
+        } else {
+            self.writer.write_all(&[0])?;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> lzw::BitSink for SubBlock255<'_, W> {
+    #[inline(always)]
+    fn write_chunk(&mut self, bits: u64) -> Result<(), Error> {
+        let pos = usize::from(self.filled);
+        self.buf[pos..pos + 8].copy_from_slice(&bits.to_le_bytes());
+        let next = pos + 6;
+        if next >= 256 {
+            self.flush_full(next)
+        } else {
+            self.filled = next as u8;
+            Ok(())
+        }
+    }
+
+    #[inline(never)]
+    fn write_tail(&mut self, bits: u64, count: usize) -> Result<(), Error> {
+        let pos = usize::from(self.filled);
+        self.buf[pos..pos + 8].copy_from_slice(&bits.to_le_bytes());
+        let next = pos + count;
+        if next >= 256 {
+            self.flush_full(next)
+        } else {
+            self.filled = next as u8;
+            Ok(())
+        }
+    }
+}
+
 fn validate_header(header: &Header, options: &EncodeOptions) -> Result<(), Error> {
     header.validate()?;
     if options.image_sub_block_size == 0 {

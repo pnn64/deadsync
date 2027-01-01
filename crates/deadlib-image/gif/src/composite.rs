@@ -489,6 +489,42 @@ fn draw_local_colors<P: std::ops::Index<usize, Output = [u8; 3]> + ?Sized>(
     }
 }
 
+#[inline(always)]
+fn paint_transparent_row(dest: &mut [[u8; 4]], indices: &[u8], table: &[[u8; 4]; 256], t: u8) {
+    let t_splat = u64::from_ne_bytes([t; 8]);
+    let (src_chunks, src_tail) = indices[..dest.len()].as_chunks::<8>();
+    let (dst_chunks, dst_tail) = dest.as_chunks_mut::<8>();
+    for (dst, src) in dst_chunks.iter_mut().zip(src_chunks) {
+        let word = u64::from_ne_bytes(*src);
+        if word == t_splat {
+            continue;
+        }
+        let diff = word ^ t_splat;
+        let has_transparent =
+            diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
+        if has_transparent == 0 {
+            let (s4, _) = src.as_chunks::<4>();
+            let (d4, _) = dst.as_chunks_mut::<4>();
+            d4[0] = s4[0].map(|index| table[usize::from(index)]);
+            d4[1] = s4[1].map(|index| table[usize::from(index)]);
+        } else {
+            for (pixel, &index) in dst.iter_mut().zip(src) {
+                let source = if index == t {
+                    &*pixel
+                } else {
+                    &table[usize::from(index)]
+                };
+                *pixel = *source;
+            }
+        }
+    }
+    for (pixel, &index) in dst_tail.iter_mut().zip(src_tail) {
+        if index != t {
+            *pixel = table[usize::from(index)];
+        }
+    }
+}
+
 #[inline(never)]
 fn draw_indices(
     (canvas, stride): (&mut [[u8; 4]], usize),
@@ -511,71 +547,41 @@ fn draw_indices(
     };
     if width < 32 && r.w == stride && width == stride {
         if let Some(t) = transparent {
-            draw_narrow_transparent(rows, indices, table, t);
+            paint_transparent_row(rows, indices, table, t);
         } else {
             paint_opaque(rows, indices);
         }
         return;
     }
-    for (source, target) in indices
-        .chunks_exact(width)
-        .zip(rows.chunks_exact_mut(stride))
-    {
-        let indices = &source[..r.w];
-        let dest = &mut target[r.x..r.x + r.w];
-        if let Some(index) = uniform_index(indices) {
-            if transparent != Some(index) {
-                dest.fill(table[index as usize]);
+    if let Some(t) = transparent {
+        for (source, target) in indices
+            .chunks_exact(width)
+            .zip(rows.chunks_exact_mut(stride))
+        {
+            let indices = &source[..r.w];
+            let dest = &mut target[r.x..r.x + r.w];
+            if let Some(index) = uniform_index(indices) {
+                if t != index {
+                    dest.fill(table[index as usize]);
+                }
+                continue;
             }
-            continue;
+            paint_transparent_row(dest, indices, table, t);
         }
-        if let Some(t) = transparent {
-            if indices.len() >= 64
-                && frequent_transparency_changes(*indices.first_chunk::<8>().unwrap(), t)
-            {
-                for (pixel, &index) in dest.iter_mut().zip(indices) {
-                    let source = if index == t {
-                        &*pixel
-                    } else {
-                        &table[usize::from(index)]
-                    };
-                    *pixel = *source;
-                }
-            } else {
-                for (pixel, &index) in dest.iter_mut().zip(indices) {
-                    if index != t {
-                        *pixel = table[usize::from(index)];
-                    }
-                }
+    } else {
+        for (source, target) in indices
+            .chunks_exact(width)
+            .zip(rows.chunks_exact_mut(stride))
+        {
+            let indices = &source[..r.w];
+            let dest = &mut target[r.x..r.x + r.w];
+            if let Some(index) = uniform_index(indices) {
+                dest.fill(table[index as usize]);
+                continue;
             }
-        } else {
             paint_opaque(dest, indices);
         }
     }
-}
-
-#[inline(never)]
-fn draw_narrow_transparent(
-    dest: &mut [[u8; 4]],
-    indices: &[u8],
-    table: &[[u8; 4]; 256],
-    transparent: u8,
-) {
-    for (pixel, &index) in dest.iter_mut().zip(indices) {
-        if index != transparent {
-            *pixel = table[usize::from(index)];
-        }
-    }
-}
-
-fn frequent_transparency_changes(sample: [u8; 8], transparent: u8) -> bool {
-    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    let different = u64::from_le_bytes(sample) ^ u64::from_le_bytes([transparent; 8]);
-    // A byte's high bit stays clear only when all of its bits were zero.
-    let matches = !(((different & !HIGH_BITS).wrapping_add(!HIGH_BITS)) | different) & HIGH_BITS;
-    let changes = matches ^ (matches << 8);
-    let after_first = changes & changes.wrapping_sub(1);
-    after_first & after_first.wrapping_sub(1) != 0
 }
 
 #[inline(never)]
@@ -653,6 +659,12 @@ fn uniform_index(indices: &[u8]) -> Option<u8> {
 }
 
 fn expand_palette(colors: &[[u8; 3]]) -> [[u8; 4]; 256] {
+    if let Some(full) = colors.first_chunk::<256>() {
+        return std::array::from_fn(|i| {
+            let [r, g, b] = full[i];
+            [r, g, b, 255]
+        });
+    }
     let mut table = [[0; 4]; 256];
     for (dest, &[r, g, b]) in table.iter_mut().zip(colors) {
         *dest = [r, g, b, 255];

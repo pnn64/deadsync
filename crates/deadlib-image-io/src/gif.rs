@@ -127,38 +127,89 @@ fn gif_error(error: deadlib_image_gif::Error) -> ImageError {
     decode_error(Format::Gif, error)
 }
 
+fn expand_colors(palette: &[[u8; 3]], transparent: Option<u8>) -> [[u8; 4]; 256] {
+    let mut colors = if let Some(full) = palette.first_chunk::<256>() {
+        std::array::from_fn(|i| {
+            let [red, green, blue] = full[i];
+            [red, green, blue, 255]
+        })
+    } else {
+        let mut table = [[0; 4]; 256];
+        for (color, &[red, green, blue]) in table.iter_mut().zip(palette) {
+            *color = [red, green, blue, 255];
+        }
+        table
+    };
+    if let Some(index) = transparent {
+        colors[index as usize] = [0; 4];
+    }
+    colors
+}
+
+#[inline]
+fn uniform_index(indices: &[u8]) -> Option<u8> {
+    if indices.len() < 32 || indices[0] != indices[1] {
+        return None;
+    }
+    let index = indices[0];
+    let (chunks, tail) = indices.as_chunks::<16>();
+    (chunks.iter().all(|chunk| *chunk == [index; 16]) && tail.iter().all(|&value| value == index))
+        .then_some(index)
+}
+
+#[inline]
+fn expand_row(dest: &mut [[u8; 4]], source: &[u8], colors: &[[u8; 4]; 256]) {
+    if let Some(index) = uniform_index(source) {
+        dest.fill(colors[usize::from(index)]);
+        return;
+    }
+    let (src_chunks, src_tail) = source[..dest.len()].as_chunks::<4>();
+    let (dst_chunks, dst_tail) = dest.as_chunks_mut::<4>();
+    for (pixels, indices) in dst_chunks.iter_mut().zip(src_chunks) {
+        *pixels = indices.map(|index| colors[usize::from(index)]);
+    }
+    for (pixel, &index) in dst_tail.iter_mut().zip(src_tail) {
+        *pixel = colors[usize::from(index)];
+    }
+}
+
 fn render_first(header: &Header, frame: Frame) -> ImageResult<RgbaImage> {
     let width = u32::from(header.width);
     let height = u32::from(header.height);
-    let mut colors = [[0; 4]; 256];
-    let palette = frame.palette(header).unwrap_or_default();
-    for (color, &[red, green, blue]) in colors.iter_mut().zip(palette) {
-        *color = [red, green, blue, 255];
-    }
-    if let Some(index) = frame.control.and_then(|control| control.transparent_index) {
-        colors[index as usize] = [0; 4];
+    let colors = expand_colors(
+        frame.palette(header).unwrap_or_default(),
+        frame.control.and_then(|control| control.transparent_index),
+    );
+    let byte_len = output_len(width, height)?;
+    if frame.width == header.width && frame.height == header.height {
+        let pixel_count = byte_len / 4;
+        let mut pixels: Vec<[u8; 4]> = Vec::new();
+        pixels
+            .try_reserve_exact(pixel_count)
+            .map_err(|_| ImageError::LimitExceeded)?;
+        if let Some(index) = uniform_index(&frame.indices) {
+            pixels.resize(pixel_count, colors[usize::from(index)]);
+        } else {
+            pixels.extend(
+                frame
+                    .indices
+                    .iter()
+                    .map(|&index| colors[usize::from(index)]),
+            );
+        }
+        return rgba(width, height, pixels.into_flattened());
     }
     let mut output = output_buffer(width, height)?;
-    if frame.width == header.width && frame.height == header.height {
-        output.extend(
-            frame
-                .indices
-                .into_iter()
-                .flat_map(|index| colors[index as usize]),
-        );
-    } else {
-        // A texture's first frame starts on a transparent logical canvas.
-        output.resize(output_len(width, height)?, 0);
-        let rows = output
-            .chunks_exact_mut(width as usize * 4)
-            .skip(usize::from(frame.top));
-        for (row, source) in rows.zip(frame.indices.chunks_exact(usize::from(frame.width))) {
-            let start = usize::from(frame.left) * 4;
-            let pixels = row[start..].as_chunks_mut::<4>().0;
-            for (pixel, &index) in pixels.iter_mut().zip(source) {
-                *pixel = colors[index as usize];
-            }
-        }
+    // A texture's first frame starts on a transparent logical canvas.
+    output.resize(byte_len, 0);
+    let frame_w = usize::from(frame.width);
+    let rows = output
+        .chunks_exact_mut(width as usize * 4)
+        .skip(usize::from(frame.top));
+    for (row, source) in rows.zip(frame.indices.chunks_exact(frame_w)) {
+        let start = usize::from(frame.left) * 4;
+        let pixels = &mut row[start..].as_chunks_mut::<4>().0[..frame_w];
+        expand_row(pixels, source, &colors);
     }
     rgba(width, height, output)
 }
