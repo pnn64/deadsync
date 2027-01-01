@@ -102,21 +102,25 @@ type LumaSeg = [[i32; 4]; 8];
 /// (a line for a vertical edge, a tap for a horizontal one) is read as one
 /// slice, so there is one bounds check per run rather than per sample.
 #[inline(always)]
-fn load_luma_seg<P: Pixel>(plane: &[P], base: usize, xstride: isize, ystride: isize) -> LumaSeg {
+fn load_luma_seg<P: Pixel, const VERT: bool>(
+    plane: &[P],
+    base: usize,
+    stride: isize,
+) -> LumaSeg {
     let mut seg = [[0i32; 4]; 8];
-    if xstride == 1 {
+    if VERT {
         // Vertical edge: each line is 8 contiguous samples p3..q3.
         for l in 0..4 {
-            let start = (base as isize + l as isize * ystride - 4) as usize;
+            let start = (base as isize + l as isize * stride - 4) as usize;
             let line = &plane[start..start + 8];
             for t in 0..8 {
                 seg[t][l] = line[t].to_i32();
             }
         }
     } else {
-        // Horizontal edge (ystride == 1): each tap is 4 contiguous samples.
+        // Horizontal edge: each tap is 4 contiguous samples.
         for (t, tap) in seg.iter_mut().enumerate() {
-            let start = (base as isize + (t as isize - 4) * xstride) as usize;
+            let start = (base as isize + (t as isize - 4) * stride) as usize;
             for (v, &p) in tap.iter_mut().zip(&plane[start..start + 4]) {
                 *v = p.to_i32();
             }
@@ -128,18 +132,17 @@ fn load_luma_seg<P: Pixel>(plane: &[P], base: usize, xstride: isize, ystride: is
 /// Store taps `taps` of `seg` back to the plane (inverse of
 /// `load_luma_seg`), clipping to the sample range.
 #[inline(always)]
-fn store_luma_seg<P: Pixel>(
+fn store_luma_seg<P: Pixel, const VERT: bool>(
     plane: &mut [P],
     base: usize,
-    xstride: isize,
-    ystride: isize,
+    stride: isize,
     seg: &LumaSeg,
     taps: std::ops::Range<usize>,
     bit_depth: u8,
 ) {
-    if xstride == 1 {
+    if VERT {
         for l in 0..4 {
-            let start = (base as isize + l as isize * ystride - 4) as usize;
+            let start = (base as isize + l as isize * stride - 4) as usize;
             let line = &mut plane[start..start + 8];
             for t in taps.clone() {
                 line[t] = P::from_i32_clamped(seg[t][l], bit_depth);
@@ -147,7 +150,7 @@ fn store_luma_seg<P: Pixel>(
         }
     } else {
         for t in taps {
-            let start = (base as isize + (t as isize - 4) * xstride) as usize;
+            let start = (base as isize + (t as isize - 4) * stride) as usize;
             for (p, &v) in plane[start..start + 4].iter_mut().zip(&seg[t]) {
                 *p = P::from_i32_clamped(v, bit_depth);
             }
@@ -233,11 +236,10 @@ fn loop_filter_chroma_weak<P: Pixel>(
 /// the sample layout (vertical edge: xstride=1, ystride=plane_stride;
 /// horizontal edge: xstride=plane_stride, ystride=1).
 #[allow(clippy::too_many_arguments)]
-fn filter_luma_edge<P: Pixel>(
+fn filter_luma_edge<P: Pixel, const VERT: bool>(
     plane: &mut [P],
     pix_base: usize,
-    xstride: isize,
-    ystride: isize,
+    plane_stride: isize,
     qp_avg: i32,
     bs0: i32,
     bs1: i32,
@@ -259,6 +261,7 @@ fn filter_luma_edge<P: Pixel>(
             0
         },
     ];
+    let ystride = if VERT { plane_stride } else { 1 };
 
     for (j, &tc) in tcs.iter().enumerate() {
         if tc == 0 {
@@ -266,7 +269,7 @@ fn filter_luma_edge<P: Pixel>(
         }
         // Each j-half is 4 lines along the edge, starting at line j*4.
         let j_base = (pix_base as isize + (j as isize * 4) * ystride) as usize;
-        let mut seg = load_luma_seg(plane, j_base, xstride, ystride);
+        let mut seg = load_luma_seg::<P, VERT>(plane, j_base, plane_stride);
         let [p3, p2, p1, p0, q0, q1, q2, q3] = seg;
 
         // Decisions use lines 0 and 3 only (spec 8.7.2.5.3).
@@ -290,10 +293,10 @@ fn filter_luma_edge<P: Pixel>(
             luma_strong_seg(&mut seg, tc << 1);
             // P/Q samples of a lossless or PCM-protected block stay unchanged.
             if !no_filter[j][0] {
-                store_luma_seg(plane, j_base, xstride, ystride, &seg, 1..4, bit_depth);
+                store_luma_seg::<P, VERT>(plane, j_base, plane_stride, &seg, 1..4, bit_depth);
             }
             if !no_filter[j][1] {
-                store_luma_seg(plane, j_base, xstride, ystride, &seg, 4..7, bit_depth);
+                store_luma_seg::<P, VERT>(plane, j_base, plane_stride, &seg, 4..7, bit_depth);
             }
         } else {
             let side = (beta + (beta >> 1)) >> 3;
@@ -302,10 +305,10 @@ fn filter_luma_edge<P: Pixel>(
             luma_weak_seg(&mut seg, tc, nd_p, nd_q);
             // P/Q samples of a lossless or PCM-protected block stay unchanged.
             if !no_filter[j][0] {
-                store_luma_seg(plane, j_base, xstride, ystride, &seg, 2..4, bit_depth);
+                store_luma_seg::<P, VERT>(plane, j_base, plane_stride, &seg, 2..4, bit_depth);
             }
             if !no_filter[j][1] {
-                store_luma_seg(plane, j_base, xstride, ystride, &seg, 4..6, bit_depth);
+                store_luma_seg::<P, VERT>(plane, j_base, plane_stride, &seg, 4..6, bit_depth);
             }
         }
     }
@@ -584,10 +587,9 @@ pub(crate) fn luma_vertical_edges<P: Pixel>(
                     >> 1;
                 let nf = edge_no_filter(state, (x - 1, y), (x, y), (0, 4));
                 let (beta_offset, tc_offset) = deblock_offsets(state, x, y);
-                filter_luma_edge::<P>(
+                filter_luma_edge::<P, true>(
                     plane,
                     (y - row0) * stride_y + x,
-                    1,
                     stride_y as isize,
                     qp_avg,
                     bs0,
@@ -635,11 +637,10 @@ pub(crate) fn luma_horizontal_edges<P: Pixel>(
                     >> 1;
                 let nf = edge_no_filter(state, (x, y - 1), (x, y), (4, 0));
                 let (beta_offset, tc_offset) = deblock_offsets(state, x, y);
-                filter_luma_edge::<P>(
+                filter_luma_edge::<P, false>(
                     plane,
                     (y - row0) * stride_y + x,
                     stride_y as isize,
-                    1,
                     qp_avg,
                     bs0,
                     bs1,

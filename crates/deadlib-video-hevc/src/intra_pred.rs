@@ -223,6 +223,23 @@ pub fn predict_planar<P: Pixel>(
     let top_p = &top[1..];
     let left_p = &left[1..];
 
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if P::BITS == 8
+        && bit_depth == 8
+        && (2..=5).contains(&log2_size)
+        && top_p.len() > size
+        && left_p.len() > size
+        && (size - 1) * dst_stride + size <= dst.len()
+    {
+        // SAFETY: SSE2 is baseline on x86_64, P::BITS == 8, and bounds are verified above.
+        if size >= 16 && crate::cpu_features::have_avx2() {
+            unsafe { predict_planar_u8_avx2(dst, dst_stride, top_p, left_p, log2_size) };
+        } else {
+            unsafe { predict_planar_u8_sse2(dst, dst_stride, top_p, left_p, log2_size) };
+        }
+        return;
+    }
+
     let shift = log2_size as u32 + 1;
     for y in 0..size {
         for x in 0..size {
@@ -232,6 +249,142 @@ pub fn predict_planar<P: Pixel>(
                 + (y + 1) as i32 * left_p[size].to_i32()
                 + size as i32;
             dst[y * dst_stride + x] = P::from_i32_clamped(pred >> shift, bit_depth);
+        }
+    }
+}
+
+/// 8-bit planar intra prediction in 16-bit SSE2 lanes (max numerator 16,352 < i16::MAX).
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn predict_planar_u8_sse2<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    top_p: &[P],
+    left_p: &[P],
+    log2_size: u8,
+) {
+    use core::arch::x86_64::*;
+    let size = 1usize << log2_size;
+    let zero = _mm_setzero_si128();
+    let t_tr = _mm_set1_epi16(top_p[size].to_i32() as i16);
+    let l_bl = _mm_set1_epi16(left_p[size].to_i32() as i16);
+    let vsize = _mm_set1_epi16(size as i16);
+    let vsize_m1 = _mm_set1_epi16((size - 1) as i16);
+    let shift = _mm_cvtsi32_si128(log2_size as i32 + 1);
+
+    if size == 4 {
+        let t4 = _mm_unpacklo_epi8(
+            _mm_cvtsi32_si128(unsafe { top_p.as_ptr().cast::<i32>().read_unaligned() }),
+            zero,
+        );
+        let hw = _mm_setr_epi16(3, 2, 1, 0, 0, 0, 0, 0);
+        let hbase = _mm_mullo_epi16(_mm_setr_epi16(1, 2, 3, 4, 0, 0, 0, 0), t_tr);
+        let mut vacc = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(vsize_m1, t4), l_bl), vsize);
+        let dv = _mm_sub_epi16(l_bl, t4);
+        let dptr = dst.as_mut_ptr();
+        for (y, &lv) in left_p.iter().enumerate().take(4) {
+            let ly = _mm_set1_epi16(lv.to_i32() as i16);
+            let sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(hw, ly), hbase), vacc);
+            let res = _mm_srli_epi16::<3>(sum);
+            let packed = _mm_packus_epi16(res, res);
+            // SAFETY: Caller verified (size - 1) * dst_stride + size <= dst.len().
+            unsafe {
+                dptr.add(y * dst_stride)
+                    .cast::<i32>()
+                    .write_unaligned(_mm_cvtsi128_si32(packed));
+            }
+            vacc = _mm_add_epi16(vacc, dv);
+        }
+        return;
+    }
+
+    let chunks = size / 8;
+    let mut hw = [zero; 4];
+    let mut hbase = [zero; 4];
+    let mut vacc = [zero; 4];
+    let mut dv = [zero; 4];
+    let ramp_up = _mm_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8);
+    let ramp_dn = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    for c in 0..chunks {
+        let base_x = (c * 8) as i16;
+        let x1 = _mm_add_epi16(ramp_up, _mm_set1_epi16(base_x));
+        hw[c] = _mm_sub_epi16(vsize_m1, _mm_add_epi16(ramp_dn, _mm_set1_epi16(base_x)));
+        hbase[c] = _mm_mullo_epi16(x1, t_tr);
+        // SAFETY: c * 8 + 8 <= size < top_p.len().
+        let tx = _mm_unpacklo_epi8(
+            unsafe { _mm_loadl_epi64(top_p.as_ptr().add(c * 8).cast()) },
+            zero,
+        );
+        vacc[c] = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(vsize_m1, tx), l_bl), vsize);
+        dv[c] = _mm_sub_epi16(l_bl, tx);
+    }
+    let dptr = dst.as_mut_ptr();
+    for (y, &lv) in left_p.iter().enumerate().take(size) {
+        let ly = _mm_set1_epi16(lv.to_i32() as i16);
+        let row_ptr = unsafe { dptr.add(y * dst_stride) };
+        for c in 0..chunks {
+            let sum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(hw[c], ly), hbase[c]), vacc[c]);
+            let res = _mm_srl_epi16(sum, shift);
+            let packed = _mm_packus_epi16(res, res);
+            // SAFETY: Caller verified bounds; c * 8 + 8 <= size.
+            unsafe { _mm_storel_epi64(row_ptr.add(c * 8).cast(), packed) };
+            vacc[c] = _mm_add_epi16(vacc[c], dv[c]);
+        }
+    }
+}
+
+/// AVX2 16-wide 8-bit planar intra prediction for 16×16 and 32×32 blocks.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn predict_planar_u8_avx2<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    top_p: &[P],
+    left_p: &[P],
+    log2_size: u8,
+) {
+    use core::arch::x86_64::*;
+    let size = 1usize << log2_size;
+    let t_tr = _mm256_set1_epi16(top_p[size].to_i32() as i16);
+    let l_bl = _mm256_set1_epi16(left_p[size].to_i32() as i16);
+    let vsize = _mm256_set1_epi16(size as i16);
+    let vsize_m1 = _mm256_set1_epi16((size - 1) as i16);
+    let shift = _mm_cvtsi32_si128(log2_size as i32 + 1);
+
+    let ramp_up = _mm256_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+    let ramp_dn = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let chunks = size / 16;
+    let mut hw = [_mm256_setzero_si256(); 2];
+    let mut hbase = [_mm256_setzero_si256(); 2];
+    let mut vacc = [_mm256_setzero_si256(); 2];
+    let mut dv = [_mm256_setzero_si256(); 2];
+    for c in 0..chunks {
+        let base_x = (c * 16) as i16;
+        let x1 = _mm256_add_epi16(ramp_up, _mm256_set1_epi16(base_x));
+        hw[c] = _mm256_sub_epi16(vsize_m1, _mm256_add_epi16(ramp_dn, _mm256_set1_epi16(base_x)));
+        hbase[c] = _mm256_mullo_epi16(x1, t_tr);
+        // SAFETY: c * 16 + 16 <= size < top_p.len().
+        let tx = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(top_p.as_ptr().add(c * 16).cast()) });
+        vacc[c] = _mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(vsize_m1, tx), l_bl), vsize);
+        dv[c] = _mm256_sub_epi16(l_bl, tx);
+    }
+    let dptr = dst.as_mut_ptr();
+    for (y, &lv) in left_p.iter().enumerate().take(size) {
+        let ly = _mm256_set1_epi16(lv.to_i32() as i16);
+        let row_ptr = unsafe { dptr.add(y * dst_stride) };
+        for c in 0..chunks {
+            let sum = _mm256_add_epi16(
+                _mm256_add_epi16(_mm256_mullo_epi16(hw[c], ly), hbase[c]),
+                vacc[c],
+            );
+            let res = _mm256_srl_epi16(sum, shift);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(res, res));
+            // SAFETY: Caller verified bounds; c * 16 + 16 <= size.
+            unsafe {
+                _mm_storeu_si128(row_ptr.add(c * 16).cast(), _mm256_castsi256_si128(packed));
+            }
+            vacc[c] = _mm256_add_epi16(vacc[c], dv[c]);
         }
     }
 }
@@ -261,9 +414,7 @@ pub fn predict_dc<P: Pixel>(
     let dc = P::from_i32_clamped(dc_val, bit_depth);
 
     for y in 0..size {
-        for x in 0..size {
-            dst[y * dst_stride + x] = dc;
-        }
+        dst[y * dst_stride..y * dst_stride + size].fill(dc);
     }
 
     if apply_luma_filter && size < 32 {
@@ -332,9 +483,7 @@ pub fn predict_angular<P: Pixel>(
         let ref_origin = size;
 
         ref_buf[ref_origin] = corner;
-        for i in 0..2 * size {
-            ref_buf[ref_origin + 1 + i] = top_p[i];
-        }
+        ref_buf[ref_origin + 1..ref_origin + 1 + 2 * size].copy_from_slice(&top_p[..2 * size]);
 
         if angle < 0 && last < -1 {
             for x in last..=-1 {
@@ -343,22 +492,51 @@ pub fn predict_angular<P: Pixel>(
             }
         }
 
-        for y in 0..size {
-            let idx = (((y + 1) as i32) * angle) >> 5;
-            let fact = (((y + 1) as i32) * angle) & 31;
-            if fact != 0 {
-                for x in 0..size {
-                    let ri = (ref_origin as i32 + x as i32 + idx + 1) as usize;
-                    dst[y * dst_stride + x] = P::from_i32_clamped(
-                        ((32 - fact) * ref_buf[ri].to_i32() + fact * ref_buf[ri + 1].to_i32() + 16)
-                            >> 5,
-                        bit_depth,
-                    );
+        #[cfg(target_arch = "x86_64")]
+        let handled = if P::BITS == 8
+            && bit_depth == 8
+            && (2..=5).contains(&log2_size)
+            && (size - 1) * dst_stride + size <= dst.len()
+        {
+            if size >= 16 && crate::cpu_features::have_avx2() {
+                // SAFETY: AVX2 checked, P::BITS == 8, dst and ref_buf bounds verified.
+                unsafe {
+                    predict_angular_horiz_u8_avx2(dst, dst_stride, &ref_buf, size, angle);
                 }
+                true
+            } else if crate::cpu_features::have_ssse3() {
+                // SAFETY: SSSE3 checked, P::BITS == 8, dst and ref_buf bounds verified.
+                unsafe {
+                    predict_angular_horiz_u8_ssse3(dst, dst_stride, &ref_buf, size, angle);
+                }
+                true
             } else {
-                for x in 0..size {
-                    let ri = (ref_origin as i32 + x as i32 + idx + 1) as usize;
-                    dst[y * dst_stride + x] = ref_buf[ri];
+                false
+            }
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let handled = false;
+
+        if !handled {
+            for y in 0..size {
+                let idx = (((y + 1) as i32) * angle) >> 5;
+                let fact = (((y + 1) as i32) * angle) & 31;
+                let ri0 = (ref_origin as i32 + idx + 1) as usize;
+                let drow = &mut dst[y * dst_stride..y * dst_stride + size];
+                if fact != 0 {
+                    let s0 = &ref_buf[ri0..ri0 + size];
+                    let s1 = &ref_buf[ri0 + 1..ri0 + 1 + size];
+                    let w0 = 32 - fact;
+                    for x in 0..size {
+                        drow[x] = P::from_i32_clamped(
+                            (w0 * s0[x].to_i32() + fact * s1[x].to_i32() + 16) >> 5,
+                            bit_depth,
+                        );
+                    }
+                } else {
+                    drow.copy_from_slice(&ref_buf[ri0..ri0 + size]);
                 }
             }
         }
@@ -370,15 +548,25 @@ pub fn predict_angular<P: Pixel>(
                 dst[y * dst_stride] = P::from_i32_clamped(val, bit_depth);
             }
         }
+    } else if mode == 10 {
+        // Pure horizontal (angle == 0): every row repeats its left neighbor.
+        for y in 0..size {
+            dst[y * dst_stride..y * dst_stride + size].fill(left_p[y]);
+        }
+        // Mode 10 (pure horizontal) luma boundary filter.
+        if c_idx == 0 && size < 32 {
+            for x in 0..size {
+                let val = left_p[0].to_i32() + ((top_p[x].to_i32() - corner.to_i32()) >> 1);
+                dst[x] = P::from_i32_clamped(val, bit_depth);
+            }
+        }
     } else {
         // ---- Vertical-like (modes 2..17): iterate x (cols), index into left ref ----
         let mut ref_buf = [P::zero(); ANGULAR_REF_LEN];
         let ref_origin = size;
 
         ref_buf[ref_origin] = corner;
-        for i in 0..2 * size {
-            ref_buf[ref_origin + 1 + i] = left_p[i];
-        }
+        ref_buf[ref_origin + 1..ref_origin + 1 + 2 * size].copy_from_slice(&left_p[..2 * size]);
 
         if angle < 0 && last < -1 {
             for x in last..=-1 {
@@ -390,28 +578,121 @@ pub fn predict_angular<P: Pixel>(
         for x in 0..size {
             let idx = (((x + 1) as i32) * angle) >> 5;
             let fact = (((x + 1) as i32) * angle) & 31;
+            let ri0 = (ref_origin as i32 + idx + 1) as usize;
             if fact != 0 {
+                let w0 = 32 - fact;
+                let s0 = &ref_buf[ri0..ri0 + size];
+                let s1 = &ref_buf[ri0 + 1..ri0 + 1 + size];
                 for y in 0..size {
-                    let ri = (ref_origin as i32 + y as i32 + idx + 1) as usize;
                     dst[y * dst_stride + x] = P::from_i32_clamped(
-                        ((32 - fact) * ref_buf[ri].to_i32() + fact * ref_buf[ri + 1].to_i32() + 16)
-                            >> 5,
+                        (w0 * s0[y].to_i32() + fact * s1[y].to_i32() + 16) >> 5,
                         bit_depth,
                     );
                 }
             } else {
+                let s0 = &ref_buf[ri0..ri0 + size];
                 for y in 0..size {
-                    let ri = (ref_origin as i32 + y as i32 + idx + 1) as usize;
-                    dst[y * dst_stride + x] = ref_buf[ri];
+                    dst[y * dst_stride + x] = s0[y];
                 }
             }
         }
+    }
+}
 
-        // Mode 10 (pure horizontal) luma boundary filter.
-        if mode == 10 && c_idx == 0 && size < 32 {
-            for x in 0..size {
-                let val = left_p[0].to_i32() + ((top_p[x].to_i32() - corner.to_i32()) >> 1);
-                dst[x] = P::from_i32_clamped(val, bit_depth);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn predict_angular_horiz_u8_ssse3<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_buf: &[P; ANGULAR_REF_LEN],
+    size: usize,
+    angle: i32,
+) {
+    use core::arch::x86_64::*;
+    let v16 = _mm_set1_epi16(16);
+    let rptr = ref_buf.as_ptr();
+    let dptr = dst.as_mut_ptr();
+    for y in 0..size {
+        let pos = ((y + 1) as i32) * angle;
+        let idx = pos >> 5;
+        let fact = pos & 31;
+        let ri = (size as i32 + idx + 1) as usize;
+        // SAFETY: ri + size + 1 <= 3*size + 2 < ANGULAR_REF_LEN; dst bounds checked by caller.
+        let sptr = unsafe { rptr.add(ri) };
+        let row_ptr = unsafe { dptr.add(y * dst_stride) };
+        if fact == 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(sptr, row_ptr, size);
+            }
+            continue;
+        }
+        let weights = _mm_set1_epi16(i16::from_le_bytes([(32 - fact) as u8, fact as u8]));
+        if size == 4 {
+            let a = _mm_cvtsi32_si128(unsafe { sptr.cast::<i32>().read_unaligned() });
+            let b = _mm_cvtsi32_si128(unsafe { sptr.add(1).cast::<i32>().read_unaligned() });
+            let pairs = _mm_unpacklo_epi8(a, b);
+            let sum = _mm_srli_epi16::<5>(_mm_add_epi16(_mm_maddubs_epi16(pairs, weights), v16));
+            let packed = _mm_packus_epi16(sum, sum);
+            unsafe {
+                row_ptr
+                    .cast::<i32>()
+                    .write_unaligned(_mm_cvtsi128_si32(packed));
+            }
+        } else {
+            for x in (0..size).step_by(8) {
+                let a = unsafe { _mm_loadl_epi64(sptr.add(x).cast()) };
+                let b = unsafe { _mm_loadl_epi64(sptr.add(x + 1).cast()) };
+                let pairs = _mm_unpacklo_epi8(a, b);
+                let sum =
+                    _mm_srli_epi16::<5>(_mm_add_epi16(_mm_maddubs_epi16(pairs, weights), v16));
+                let packed = _mm_packus_epi16(sum, sum);
+                unsafe { _mm_storel_epi64(row_ptr.add(x).cast(), packed) };
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn predict_angular_horiz_u8_avx2<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    ref_buf: &[P; ANGULAR_REF_LEN],
+    size: usize,
+    angle: i32,
+) {
+    use core::arch::x86_64::*;
+    let v16 = _mm256_set1_epi16(16);
+    let rptr = ref_buf.as_ptr();
+    let dptr = dst.as_mut_ptr();
+    for y in 0..size {
+        let pos = ((y + 1) as i32) * angle;
+        let idx = pos >> 5;
+        let fact = pos & 31;
+        let ri = (size as i32 + idx + 1) as usize;
+        // SAFETY: ri + size + 1 <= 3*size + 2 < ANGULAR_REF_LEN; dst bounds checked by caller.
+        let sptr = unsafe { rptr.add(ri) };
+        let row_ptr = unsafe { dptr.add(y * dst_stride) };
+        if fact == 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(sptr, row_ptr, size);
+            }
+            continue;
+        }
+        let weights = _mm256_set1_epi16(i16::from_le_bytes([(32 - fact) as u8, fact as u8]));
+        for x in (0..size).step_by(16) {
+            let a = unsafe { _mm_loadu_si128(sptr.add(x).cast()) };
+            let b = unsafe { _mm_loadu_si128(sptr.add(x + 1).cast()) };
+            let lo = _mm_unpacklo_epi8(a, b);
+            let hi = _mm_unpackhi_epi8(a, b);
+            let pairs = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+            let sum = _mm256_srli_epi16::<5>(_mm256_add_epi16(
+                _mm256_maddubs_epi16(pairs, weights),
+                v16,
+            ));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(sum, sum));
+            unsafe {
+                _mm_storeu_si128(row_ptr.add(x).cast(), _mm256_castsi256_si128(packed));
             }
         }
     }
@@ -546,10 +827,93 @@ pub fn add_residual<P: Pixel>(
     bit_depth: u8,
 ) {
     let size = 1usize << log2_size;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    if P::BITS == 8
+        && bit_depth == 8
+        && (2..=5).contains(&log2_size)
+        && residual.len() >= size * size
+        && (size - 1) * dst_stride + size <= dst.len()
+    {
+        if size >= 16 && crate::cpu_features::have_avx2() {
+            // SAFETY: AVX2 checked, P::BITS == 8, slice lengths verified above.
+            unsafe { add_residual_u8_avx2(dst, dst_stride, residual, size) };
+        } else {
+            // SAFETY: SSE2 is baseline on x86_64, P::BITS == 8, slice lengths verified above.
+            unsafe { add_residual_u8_sse2(dst, dst_stride, residual, size) };
+        }
+        return;
+    }
     for y in 0..size {
         for x in 0..size {
             let pixel = dst[y * dst_stride + x].to_i32() + residual[y * size + x] as i32;
             dst[y * dst_stride + x] = P::from_i32_clamped(pixel, bit_depth);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "sse2")]
+unsafe fn add_residual_u8_sse2<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    residual: &[i16],
+    size: usize,
+) {
+    use core::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let dptr = dst.as_mut_ptr();
+    let rptr = residual.as_ptr();
+    if size == 4 {
+        for y in 0..4 {
+            // SAFETY: Caller verified bounds for 4x4 block.
+            let dp = unsafe { dptr.add(y * dst_stride) };
+            let px = _mm_unpacklo_epi8(
+                _mm_cvtsi32_si128(unsafe { dp.cast::<i32>().read_unaligned() }),
+                zero,
+            );
+            let res = unsafe { _mm_loadl_epi64(rptr.add(y * 4).cast()) };
+            let sum = _mm_adds_epi16(px, res);
+            let packed = _mm_packus_epi16(sum, sum);
+            unsafe { dp.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(packed)) };
+        }
+        return;
+    }
+    for y in 0..size {
+        let dp = unsafe { dptr.add(y * dst_stride) };
+        let rp = unsafe { rptr.add(y * size) };
+        for x in (0..size).step_by(8) {
+            // SAFETY: Caller verified bounds; size is a multiple of 8.
+            let px = _mm_unpacklo_epi8(unsafe { _mm_loadl_epi64(dp.add(x).cast()) }, zero);
+            let res = unsafe { _mm_loadu_si128(rp.add(x).cast()) };
+            let sum = _mm_adds_epi16(px, res);
+            let packed = _mm_packus_epi16(sum, sum);
+            unsafe { _mm_storel_epi64(dp.add(x).cast(), packed) };
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_residual_u8_avx2<P: Pixel>(
+    dst: &mut [P],
+    dst_stride: usize,
+    residual: &[i16],
+    size: usize,
+) {
+    use core::arch::x86_64::*;
+    let dptr = dst.as_mut_ptr();
+    let rptr = residual.as_ptr();
+    for y in 0..size {
+        let dp = unsafe { dptr.add(y * dst_stride) };
+        let rp = unsafe { rptr.add(y * size) };
+        for x in (0..size).step_by(16) {
+            // SAFETY: Caller verified bounds; size is 16 or 32.
+            let px = _mm256_cvtepu8_epi16(unsafe { _mm_loadu_si128(dp.add(x).cast()) });
+            let res = unsafe { _mm256_loadu_si256(rp.add(x).cast()) };
+            let sum = _mm256_adds_epi16(px, res);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(sum, sum));
+            unsafe { _mm_storeu_si128(dp.add(x).cast(), _mm256_castsi256_si128(packed)) };
         }
     }
 }
@@ -678,5 +1042,158 @@ mod tests {
             "expected all 0x80 (= 128), got first row: {:?}",
             &block[..8]
         );
+    }
+
+    #[test]
+    fn simd_intra_pred_and_add_residual_match_scalar() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for log2_size in 2u8..=5 {
+            let size = 1usize << log2_size;
+            let stride = size + 7;
+            let mut top = [0u8; MAX_REF_LEN];
+            let mut left = [0u8; MAX_REF_LEN];
+            for v in &mut top {
+                *v = (rnd() & 0xff) as u8;
+            }
+            for v in &mut left {
+                *v = (rnd() & 0xff) as u8;
+            }
+            left[0] = top[0];
+
+            // Planar
+            let mut got = vec![0xA5u8; size * stride];
+            let mut expected = vec![0xA5u8; size * stride];
+            predict_planar(&mut got, stride, &top, &left, log2_size, 8);
+            let shift = log2_size as u32 + 1;
+            for y in 0..size {
+                for x in 0..size {
+                    let pred = (size - 1 - x) as i32 * left[1 + y] as i32
+                        + (x + 1) as i32 * top[1 + size] as i32
+                        + (size - 1 - y) as i32 * top[1 + x] as i32
+                        + (y + 1) as i32 * left[1 + size] as i32
+                        + size as i32;
+                    expected[y * stride + x] = (pred >> shift).clamp(0, 255) as u8;
+                }
+            }
+            assert_eq!(got, expected, "planar mismatch size {size}");
+
+            // Angular: all 33 modes (2..=34), luma and chroma
+            static INTRA_PRED_ANGLE: [i32; 33] = [
+                32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17,
+                -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+            ];
+            static INV_ANGLE: [i32; 15] = [
+                -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910,
+                -1638, -4096,
+            ];
+            for mode in 2u8..=34 {
+                for c_idx in [0u8, 1u8] {
+                    got.fill(0x5A);
+                    expected.fill(0x5A);
+                    predict_angular(&mut got, stride, &top, &left, log2_size, mode, c_idx, 8);
+                    let angle = INTRA_PRED_ANGLE[(mode - 2) as usize];
+                    let last = ((size as i32) * angle) >> 5;
+                    let mut rb = [0u8; ANGULAR_REF_LEN];
+                    rb[size] = top[0];
+                    if mode >= 18 {
+                        rb[size + 1..size + 1 + 2 * size].copy_from_slice(&top[1..1 + 2 * size]);
+                        if angle < 0 && last < -1 {
+                            for x in last..=-1 {
+                                let li = -1 + ((x * INV_ANGLE[(mode - 11) as usize] + 128) >> 8);
+                                rb[(size as i32 + x) as usize] = left[1 + li as usize];
+                            }
+                        }
+                        for y in 0..size {
+                            let idx = (((y + 1) as i32) * angle) >> 5;
+                            let fact = (((y + 1) as i32) * angle) & 31;
+                            for x in 0..size {
+                                let ri = (size as i32 + x as i32 + idx + 1) as usize;
+                                expected[y * stride + x] = if fact != 0 {
+                                    (((32 - fact) * rb[ri] as i32
+                                        + fact * rb[ri + 1] as i32
+                                        + 16)
+                                        >> 5)
+                                        .clamp(0, 255) as u8
+                                } else {
+                                    rb[ri]
+                                };
+                            }
+                        }
+                        if mode == 26 && c_idx == 0 && size < 32 {
+                            for y in 0..size {
+                                let v = top[1] as i32 + ((left[1 + y] as i32 - top[0] as i32) >> 1);
+                                expected[y * stride] = v.clamp(0, 255) as u8;
+                            }
+                        }
+                    } else {
+                        rb[size + 1..size + 1 + 2 * size].copy_from_slice(&left[1..1 + 2 * size]);
+                        if angle < 0 && last < -1 {
+                            for x in last..=-1 {
+                                let ti = -1 + ((x * INV_ANGLE[(mode - 11) as usize] + 128) >> 8);
+                                rb[(size as i32 + x) as usize] = top[1 + ti as usize];
+                            }
+                        }
+                        for x in 0..size {
+                            let idx = (((x + 1) as i32) * angle) >> 5;
+                            let fact = (((x + 1) as i32) * angle) & 31;
+                            for y in 0..size {
+                                let ri = (size as i32 + y as i32 + idx + 1) as usize;
+                                expected[y * stride + x] = if fact != 0 {
+                                    (((32 - fact) * rb[ri] as i32
+                                        + fact * rb[ri + 1] as i32
+                                        + 16)
+                                        >> 5)
+                                        .clamp(0, 255) as u8
+                                } else {
+                                    rb[ri]
+                                };
+                            }
+                        }
+                        if mode == 10 && c_idx == 0 && size < 32 {
+                            for x in 0..size {
+                                let v =
+                                    left[1] as i32 + ((top[1 + x] as i32 - top[0] as i32) >> 1);
+                                expected[x] = v.clamp(0, 255) as u8;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        got, expected,
+                        "angular mismatch size {size} mode {mode} c_idx {c_idx}"
+                    );
+                }
+            }
+
+            // add_residual (including extreme saturating i16 values)
+            let mut residual = vec![0i16; size * size];
+            for (i, r) in residual.iter_mut().enumerate() {
+                *r = match i {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    2 => -300,
+                    3 => 300,
+                    _ => (rnd() % 1024) as i16 - 512,
+                };
+            }
+            for p in &mut got {
+                *p = (rnd() & 0xff) as u8;
+            }
+            expected.copy_from_slice(&got);
+            add_residual(&mut got, stride, &residual, log2_size, 8);
+            for y in 0..size {
+                for x in 0..size {
+                    let v = expected[y * stride + x] as i32 + residual[y * size + x] as i32;
+                    expected[y * stride + x] = v.clamp(0, 255) as u8;
+                }
+            }
+            assert_eq!(got, expected, "add_residual mismatch size {size}");
+        }
     }
 }

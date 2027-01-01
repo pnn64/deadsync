@@ -354,6 +354,8 @@ pub struct RecycledBuffers<P: Pixel> {
     pub planes: Option<[Vec<P>; 3]>,
     /// Motion field of a picture that left the DPB.
     pub mvf: Option<Vec<MvField>>,
+    /// CTB slice address map of a picture that left the DPB.
+    pub slice_addr: Option<Vec<i32>>,
 }
 
 impl<P: Pixel> Default for RecycledBuffers<P> {
@@ -362,6 +364,7 @@ impl<P: Pixel> Default for RecycledBuffers<P> {
             state: None,
             planes: None,
             mvf: None,
+            slice_addr: None,
         }
     }
 }
@@ -885,7 +888,13 @@ impl<P: Pixel> PictureState<P> {
                 let ctb_size = 1u32 << log2_ctb_size;
                 let pw = w.div_ceil(ctb_size) as usize;
                 let ph = h.div_ceil(ctb_size) as usize;
-                refill(reuse!(tab_slice_addr_rs), pw * ph, -1i32)
+                refill(
+                    recycled
+                        .slice_addr
+                        .or_else(|| reuse!(tab_slice_addr_rs).map(Vec::from)),
+                    pw * ph,
+                    -1i32,
+                )
             },
             filter_slice_edges: {
                 let ctb_size = 1u32 << log2_ctb_size;
@@ -944,10 +953,17 @@ impl<P: Pixel> PictureState<P> {
                 None => crate::inter_pred::McScratch::new(),
             },
             row_filter: None,
-            decoded_rows: crate::rowfilter::DecodedRows::new(
-                (w as usize).div_ceil(1 << log2_ctb_size),
-                (h as usize).div_ceil(1 << log2_ctb_size),
-            ),
+            decoded_rows: {
+                let w_ctbs = (w as usize).div_ceil(1 << log2_ctb_size);
+                let h_ctbs = (h as usize).div_ceil(1 << log2_ctb_size);
+                match reuse!(decoded_rows) {
+                    Some(mut dr) => {
+                        dr.reset(w_ctbs, h_ctbs);
+                        dr
+                    }
+                    None => crate::rowfilter::DecodedRows::new(w_ctbs, h_ctbs),
+                }
+            },
             row_exact: false,
             block_buf: reuse!(block_buf).unwrap_or_default(),
         }
@@ -4632,6 +4648,7 @@ fn predict_intra_luma<P: Pixel>(
     let edge_filters = !(sps.range.implicit_rdpcm_enabled_flag && cu_transquant_bypass);
     let cip = constrained_intra_pred_flag
         .then(|| cip_masks(state, x0 as usize, y0 as usize, size, (0, 0)));
+    let cip_len = 2 * size + 1;
     let (mut top, mut left) = build_reference_samples(
         &state.y_plane,
         state.y_stride,
@@ -4642,7 +4659,7 @@ fn predict_intra_luma<P: Pixel>(
         log2_size,
         state.bit_depth,
         avail,
-        cip.as_ref().map(|(t, l)| (t.as_slice(), l.as_slice())),
+        cip.as_ref().map(|(t, l)| (&t[..cip_len], &l[..cip_len])),
     );
 
     // Reference sample filtering (spec 8.4.4.2.3). Applied for all non-DC
@@ -4865,7 +4882,10 @@ fn cip_masks<P: Pixel>(
     y0: usize,
     size: usize,
     (sw, sh): (u32, u32),
-) -> (Vec<bool>, Vec<bool>) {
+) -> (
+    [bool; crate::intra_pred::MAX_REF_LEN],
+    [bool; crate::intra_pred::MAX_REF_LEN],
+) {
     let intra_at = |x: isize, y: isize| -> bool {
         if x < 0 || y < 0 {
             return false;
@@ -4877,8 +4897,8 @@ fn cip_masks<P: Pixel>(
     };
     let (x0, y0) = (x0 as isize, y0 as isize);
     let corner = intra_at(x0 - 1, y0 - 1);
-    let mut top = vec![corner; 2 * size + 1];
-    let mut left = vec![corner; 2 * size + 1];
+    let mut top = [corner; crate::intra_pred::MAX_REF_LEN];
+    let mut left = [corner; crate::intra_pred::MAX_REF_LEN];
     for i in 0..2 * size {
         top[1 + i] = intra_at(x0 + i as isize, y0 - 1);
         left[1 + i] = intra_at(x0 - 1, y0 + i as isize);
@@ -4943,7 +4963,8 @@ fn predict_intra_chroma<P: Pixel>(
                 log2_size,
                 state.bit_depth_c,
                 avail,
-                cip.as_ref().map(|(t, l)| (t.as_slice(), l.as_slice())),
+                cip.as_ref()
+                    .map(|(t, l)| (&t[..2 * size + 1], &l[..2 * size + 1])),
             )
         };
 

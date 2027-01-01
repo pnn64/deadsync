@@ -249,6 +249,60 @@ fn sao_band_filter<P: Pixel>(
         offset_table[(k + sao_left_class as usize) & 31] = offset_val[k + 1];
     }
     let shift = bit_depth - 5;
+    #[cfg(target_arch = "x86_64")]
+    if P::BITS == 8
+        && bit_depth == 8
+        && width >= 16
+        && [offset_val[1], offset_val[2], offset_val[3], offset_val[4]]
+            .iter()
+            .all(|&o| i8::try_from(o).is_ok())
+    {
+        let offs = [
+            offset_val[1] as i8,
+            offset_val[2] as i8,
+            offset_val[3] as i8,
+            offset_val[4] as i8,
+        ];
+        if width >= 32 && crate::cpu_features::have_avx2() {
+            // SAFETY: AVX2 checked above; bounds verified for every row inside the block helper.
+            unsafe {
+                sao_band_block_u8_avx2(
+                    dst,
+                    dst_row0,
+                    src,
+                    stride_dst,
+                    stride_src,
+                    offs,
+                    &offset_table,
+                    sao_left_class,
+                    width,
+                    height,
+                    x0,
+                    y0,
+                );
+            }
+            return;
+        } else if crate::cpu_features::have_ssse3() {
+            // SAFETY: SSSE3 checked above; bounds verified for every row inside the block helper.
+            unsafe {
+                sao_band_block_u8_ssse3(
+                    dst,
+                    dst_row0,
+                    src,
+                    stride_dst,
+                    stride_src,
+                    offs,
+                    &offset_table,
+                    sao_left_class,
+                    width,
+                    height,
+                    x0,
+                    y0,
+                );
+            }
+            return;
+        }
+    }
     for y in 0..height {
         for x in 0..width {
             let sample = src[(y0 + y) * stride_src + (x0 + x)].to_i32();
@@ -256,6 +310,116 @@ fn sao_band_filter<P: Pixel>(
             let new_val = sample + offset_table[band as usize] as i32;
             dst[(y0 + y - dst_row0) * stride_dst + (x0 + x)] =
                 P::from_i32_clamped(new_val, bit_depth);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sao_band_block_u8_avx2<P: Pixel>(
+    dst: &mut [P],
+    dst_row0: usize,
+    src: &[P],
+    stride_dst: usize,
+    stride_src: usize,
+    [o0, o1, o2, o3]: [i8; 4],
+    offset_table: &[i16; 32],
+    left_class: u8,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+) {
+    use core::arch::x86_64::*;
+    let bias = _mm256_set1_epi8(i8::MIN);
+    let mask31 = _mm256_set1_epi8(31);
+    let vleft = _mm256_set1_epi8(left_class as i8);
+    let vfour = _mm256_set1_epi8(4);
+    let table128 = _mm_setr_epi8(o0, o1, o2, o3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let table = _mm256_broadcastsi128_si256(table128);
+    let bias128 = _mm256_castsi256_si128(bias);
+    let mask31_128 = _mm256_castsi256_si128(mask31);
+    let vleft128 = _mm256_castsi256_si128(vleft);
+    let vfour128 = _mm256_castsi256_si128(vfour);
+    for y in 0..height {
+        let srow = &src[(y0 + y) * stride_src + x0..][..width];
+        let drow = &mut dst[(y0 + y - dst_row0) * stride_dst + x0..][..width];
+        let mut x = 0;
+        while x + 32 <= width {
+            // SAFETY: x + 32 <= width and P::BITS == 8.
+            let px = unsafe { _mm256_loadu_si256(srow.as_ptr().add(x).cast()) };
+            let band = _mm256_and_si256(_mm256_srli_epi16::<3>(px), mask31);
+            let rel = _mm256_and_si256(_mm256_sub_epi8(band, vleft), mask31);
+            let idx = _mm256_min_epu8(rel, vfour);
+            let off = _mm256_shuffle_epi8(table, idx);
+            let res = _mm256_xor_si256(_mm256_adds_epi8(_mm256_xor_si256(px, bias), off), bias);
+            // SAFETY: x + 32 <= width and P::BITS == 8.
+            unsafe { _mm256_storeu_si256(drow.as_mut_ptr().add(x).cast(), res) };
+            x += 32;
+        }
+        if x + 16 <= width {
+            // SAFETY: x + 16 <= width and P::BITS == 8.
+            let px = unsafe { _mm_loadu_si128(srow.as_ptr().add(x).cast()) };
+            let band = _mm_and_si128(_mm_srli_epi16::<3>(px), mask31_128);
+            let rel = _mm_and_si128(_mm_sub_epi8(band, vleft128), mask31_128);
+            let idx = _mm_min_epu8(rel, vfour128);
+            let off = _mm_shuffle_epi8(table128, idx);
+            let res = _mm_xor_si128(_mm_adds_epi8(_mm_xor_si128(px, bias128), off), bias128);
+            // SAFETY: x + 16 <= width and P::BITS == 8.
+            unsafe { _mm_storeu_si128(drow.as_mut_ptr().add(x).cast(), res) };
+            x += 16;
+        }
+        for i in x..width {
+            let sample = srow[i].to_i32();
+            let band = (sample >> 3) & 31;
+            drow[i] = P::from_i32_clamped(sample + offset_table[band as usize] as i32, 8);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sao_band_block_u8_ssse3<P: Pixel>(
+    dst: &mut [P],
+    dst_row0: usize,
+    src: &[P],
+    stride_dst: usize,
+    stride_src: usize,
+    [o0, o1, o2, o3]: [i8; 4],
+    offset_table: &[i16; 32],
+    left_class: u8,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+) {
+    use core::arch::x86_64::*;
+    let end = width & !15;
+    let bias = _mm_set1_epi8(i8::MIN);
+    let mask31 = _mm_set1_epi8(31);
+    let vleft = _mm_set1_epi8(left_class as i8);
+    let vfour = _mm_set1_epi8(4);
+    let table = _mm_setr_epi8(o0, o1, o2, o3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    for y in 0..height {
+        let srow = &src[(y0 + y) * stride_src + x0..][..width];
+        let drow = &mut dst[(y0 + y - dst_row0) * stride_dst + x0..][..width];
+        for x in (0..end).step_by(16) {
+            // SAFETY: x + 16 <= width and P::BITS == 8.
+            let px = unsafe { _mm_loadu_si128(srow.as_ptr().add(x).cast()) };
+            let band = _mm_and_si128(_mm_srli_epi16::<3>(px), mask31);
+            let rel = _mm_and_si128(_mm_sub_epi8(band, vleft), mask31);
+            let idx = _mm_min_epu8(rel, vfour);
+            let off = _mm_shuffle_epi8(table, idx);
+            let res = _mm_xor_si128(_mm_adds_epi8(_mm_xor_si128(px, bias), off), bias);
+            // SAFETY: x + 16 <= width and P::BITS == 8.
+            unsafe { _mm_storeu_si128(drow.as_mut_ptr().add(x).cast(), res) };
+        }
+        for i in end..width {
+            let sample = srow[i].to_i32();
+            let band = (sample >> 3) & 31;
+            drow[i] = P::from_i32_clamped(sample + offset_table[band as usize] as i32, 8);
         }
     }
 }
@@ -401,22 +565,18 @@ fn edge_offset_row<P: Pixel>(
     if P::BITS == 8
         && bit_depth == 8
         && out.len() >= 16
-        && std::arch::is_x86_feature_detected!("ssse3")
         && [o_m2, o_m1, o_p1, o_p2]
             .iter()
             .all(|&o| i8::try_from(o).is_ok())
     {
-        // Byte planes use u8 samples. The four equal-length rows cover every
-        // vector read and write, and the offsets fit in signed byte lanes.
-        start = unsafe {
-            edge_offset_u8_ssse3(
-                out,
-                cur,
-                a,
-                b,
-                [o_m2 as i8, o_m1 as i8, o_p1 as i8, o_p2 as i8],
-            )
-        };
+        let offs = [o_m2 as i8, o_m1 as i8, o_p1 as i8, o_p2 as i8];
+        if out.len() >= 32 && crate::cpu_features::have_avx2() {
+            // SAFETY: AVX2 checked above, P::BITS == 8, and slices have matching length out.len().
+            start = unsafe { edge_offset_u8_avx2(out, cur, a, b, offs) };
+        } else if crate::cpu_features::have_ssse3() {
+            // SAFETY: SSSE3 checked above, P::BITS == 8, and slices have matching length out.len().
+            start = unsafe { edge_offset_u8_ssse3(out, cur, a, b, offs) };
+        }
     }
     let max = ((1i32 << bit_depth) - 1) as i16;
     for (((o, &c), &a), &b) in out[start..]
@@ -436,6 +596,74 @@ fn edge_offset_row<P: Pixel>(
     }
 }
 
+/// AVX2 32-wide edge offset over byte samples (plus 16-byte SSSE3 tail).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn edge_offset_u8_avx2<P: Pixel>(
+    out: &mut [P],
+    cur: &[P],
+    a: &[P],
+    b: &[P],
+    [m2, m1, p1, p2]: [i8; 4],
+) -> usize {
+    use core::arch::x86_64::*;
+    let len = out.len();
+    let bias = _mm256_set1_epi8(i8::MIN);
+    let two = _mm256_set1_epi8(2);
+    let table128 = _mm_setr_epi8(m2, m1, 0, p1, p2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    let table = _mm256_broadcastsi128_si256(table128);
+    let mut x = 0;
+    while x + 32 <= len {
+        // SAFETY: x + 32 <= len and P::BITS == 8.
+        let c = unsafe { _mm256_loadu_si256(cur.as_ptr().add(x).cast()) };
+        let va = _mm256_xor_si256(
+            unsafe { _mm256_loadu_si256(a.as_ptr().add(x).cast()) },
+            bias,
+        );
+        let vb = _mm256_xor_si256(
+            unsafe { _mm256_loadu_si256(b.as_ptr().add(x).cast()) },
+            bias,
+        );
+        let biased_c = _mm256_xor_si256(c, bias);
+        let ca = _mm256_sub_epi8(
+            _mm256_cmpgt_epi8(va, biased_c),
+            _mm256_cmpgt_epi8(biased_c, va),
+        );
+        let cb = _mm256_sub_epi8(
+            _mm256_cmpgt_epi8(vb, biased_c),
+            _mm256_cmpgt_epi8(biased_c, vb),
+        );
+        let category = _mm256_add_epi8(_mm256_add_epi8(ca, cb), two);
+        let offset = _mm256_shuffle_epi8(table, category);
+        let filtered = _mm256_xor_si256(_mm256_adds_epi8(biased_c, offset), bias);
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(x).cast(), filtered) };
+        x += 32;
+    }
+    if x + 16 <= len {
+        let bias128 = _mm256_castsi256_si128(bias);
+        let two128 = _mm256_castsi256_si128(two);
+        // SAFETY: x + 16 <= len and P::BITS == 8.
+        let c = unsafe { _mm_loadu_si128(cur.as_ptr().add(x).cast()) };
+        let va = _mm_xor_si128(
+            unsafe { _mm_loadu_si128(a.as_ptr().add(x).cast()) },
+            bias128,
+        );
+        let vb = _mm_xor_si128(
+            unsafe { _mm_loadu_si128(b.as_ptr().add(x).cast()) },
+            bias128,
+        );
+        let biased_c = _mm_xor_si128(c, bias128);
+        let ca = _mm_sub_epi8(_mm_cmpgt_epi8(va, biased_c), _mm_cmpgt_epi8(biased_c, va));
+        let cb = _mm_sub_epi8(_mm_cmpgt_epi8(vb, biased_c), _mm_cmpgt_epi8(biased_c, vb));
+        let category = _mm_add_epi8(_mm_add_epi8(ca, cb), two128);
+        let offset = _mm_shuffle_epi8(table128, category);
+        let filtered = _mm_xor_si128(_mm_adds_epi8(biased_c, offset), bias128);
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().add(x).cast(), filtered) };
+        x += 16;
+    }
+    x
+}
+
 /// Applies the five HEVC edge categories to sixteen byte samples at a time.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
@@ -452,6 +680,7 @@ unsafe fn edge_offset_u8_ssse3<P: Pixel>(
     let two = _mm_set1_epi8(2);
     let table = _mm_setr_epi8(m2, m1, 0, p1, p2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     for x in (0..end).step_by(16) {
+        // SAFETY: x + 16 <= end <= out.len() and P::BITS == 8.
         let c = unsafe { _mm_loadu_si128(cur.as_ptr().add(x).cast()) };
         let a = _mm_xor_si128(unsafe { _mm_loadu_si128(a.as_ptr().add(x).cast()) }, bias);
         let b = _mm_xor_si128(unsafe { _mm_loadu_si128(b.as_ptr().add(x).cast()) }, bias);

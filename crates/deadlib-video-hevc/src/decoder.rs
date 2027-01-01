@@ -312,6 +312,7 @@ fn start_picture_thread(
 ) -> PictureThread {
     fn in_progress<P: Pixel>(
         st: &mut PictureState<P>,
+        pool: &mut PicturePool,
         poc: i32,
         sps: &Arc<Sps>,
         pps: &Arc<Pps>,
@@ -321,7 +322,7 @@ fn start_picture_thread(
         // dropped the state's views, and other pictures read it only once
         // it is complete (they wait on its progress first).
         let (planes, mvf, slice_addr) = unsafe { st.lend_shared() };
-        let picture = Arc::new(DecodedPicture::in_progress(
+        let picture = pool.alloc_picture_arc(DecodedPicture::in_progress(
             P::wrap_planes(planes),
             mvf,
             slice_addr,
@@ -340,7 +341,7 @@ fn start_picture_thread(
         st.row_filter = Some(Box::new(filter));
         picture
     }
-    let picture = with_picture_state!(&mut state, |st| in_progress(st, poc, sps, pps));
+    let picture = with_picture_state!(&mut state, |st| in_progress(st, pool, poc, sps, pps));
     picture.mark(PictureReferenceStatus::ShortTerm);
     picture.set_output();
     dpb.insert(Arc::clone(&picture));
@@ -375,7 +376,6 @@ struct SliceJob {
     recorded_slice_addr: i32,
     slice_start_ts: u32,
     slice_starts_tile: bool,
-    tile_col_start: Vec<u32>,
     /// The segment starts a QP prediction chain (spec 8.6.1).
     segment_starts_qp_chain: bool,
     /// RBSP byte offset of the slice data.
@@ -408,7 +408,7 @@ impl PictureDecode {
         let pic_width_in_ctbs_for_init = sps.pic_width_in_ctbs_y();
         let wpp_for_init = pps.entropy_coding_sync_enabled_flag;
         let slice_starts_tile = job.slice_starts_tile;
-        let tile_col_start = &job.tile_col_start;
+        let tile_col_start = &tile_tables.tile_col_start;
         let slice_start_ts = job.slice_start_ts;
         let cabac_byte_offset = job.cabac_byte_offset;
         let nal_slice_data_start = job.nal_slice_data_start;
@@ -654,6 +654,8 @@ struct TileScanTables {
     ctb_addr_rs_to_ts: Vec<u32>,
     ctb_addr_ts_to_rs: Vec<u32>,
     tile_id: Vec<u32>,
+    /// First CTB column of the tile holding each picture column.
+    tile_col_start: Vec<u32>,
 }
 
 impl TileScanTables {
@@ -739,10 +741,20 @@ impl TileScanTables {
             }
         }
 
+        let mut tile_col_start = vec![0u32; pic_w_ctbs];
+        for c in 1..pic_w_ctbs {
+            tile_col_start[c] = if tile_id[c] != tile_id[c - 1] {
+                c as u32
+            } else {
+                tile_col_start[c - 1]
+            };
+        }
+
         Self {
             ctb_addr_rs_to_ts: rs_to_ts,
             ctb_addr_ts_to_rs: ts_to_rs,
             tile_id,
+            tile_col_start,
         }
     }
 }
@@ -878,6 +890,12 @@ pub struct Decoder {
     /// instead of decoding with an older set of the same ID.
     sps_table: Vec<Option<Result<Sps, DecodeError>>>,
     pps_table: Vec<Option<Result<Pps, DecodeError>>>,
+    /// Raw RBSP bytes of the last accepted VPS and per-ID SPS/PPS entries so
+    /// repeated identical parameter sets (common at every IDR) skip re-parsing
+    /// and tile-table rebuilds without allocating.
+    vps_rbsp: Vec<u8>,
+    sps_rbsp: Vec<Option<Vec<u8>>>,
+    pps_rbsp: Vec<Option<Vec<u8>>>,
     /// IDs of the active SPS / PPS, and whether a parameter set arrived
     /// since they were activated.
     active_sps_id: Option<u32>,
@@ -967,6 +985,9 @@ fn zscan_table(cache: &mut Option<(ZscanKey, Arc<Vec<i32>>)>, sps: &Sps) -> Arc<
     }
 }
 
+/// Pooled planes, motion field, and CTB slice map recycled from a retired picture.
+type PooledPlanes<P> = ([Vec<P>; 3], Vec<MvField>, Vec<i32>);
+
 /// Buffers kept from earlier pictures so that a new picture does not
 /// allocate (and fault in, and zero) its planes and tables from scratch.
 #[derive(Default)]
@@ -976,9 +997,11 @@ struct PicturePool {
     /// State of the last finished picture, per sample type.
     state_u8: Option<PictureState<u8>>,
     state_u16: Option<PictureState<u16>>,
-    /// Planes and motion fields of pictures that left the DPB.
-    planes_u8: Vec<([Vec<u8>; 3], Vec<MvField>)>,
-    planes_u16: Vec<([Vec<u16>; 3], Vec<MvField>)>,
+    /// Planes, motion fields, and CTB slice maps of pictures that left the DPB.
+    planes_u8: Vec<PooledPlanes<u8>>,
+    planes_u16: Vec<PooledPlanes<u16>>,
+    /// Emptied unique `Arc<DecodedPicture>` allocations reused to avoid per-frame `Arc::new`.
+    arc_pool: Vec<Arc<DecodedPicture>>,
     /// Retired references that may still be in display order or held by a worker.
     retired: Vec<Arc<DecodedPicture>>,
 }
@@ -987,6 +1010,15 @@ struct PicturePool {
 const POOLED_PLANE_SETS: usize = 16;
 
 impl PicturePool {
+    fn alloc_picture_arc(&mut self, dp: DecodedPicture) -> Arc<DecodedPicture> {
+        if let Some(mut arc) = self.arc_pool.pop() {
+            *Arc::get_mut(&mut arc).expect("pooled DecodedPicture Arc is unique") = dp;
+            arc
+        } else {
+            Arc::new(dp)
+        }
+    }
+
     /// A picture state for `sps`, built from pooled buffers when available.
     fn new_state(&mut self, sps: &Sps, zscan: Arc<Vec<i32>>) -> PictureStateEnum {
         let mut i = 0;
@@ -999,25 +1031,27 @@ impl PicturePool {
             }
         }
         if sps.needs_u16_samples() {
-            let (planes, mvf) = self
+            let (planes, mvf, slice_addr) = self
                 .planes_u16
                 .pop()
-                .map_or((None, None), |(p, m)| (Some(p), Some(m)));
+                .map_or((None, None, None), |(p, m, s)| (Some(p), Some(m), Some(s)));
             let recycled = RecycledBuffers {
                 state: self.state_u16.take(),
                 planes,
                 mvf,
+                slice_addr,
             };
             PictureStateEnum::U16(PictureState::new_recycled(sps, zscan, recycled))
         } else {
-            let (planes, mvf) = self
+            let (planes, mvf, slice_addr) = self
                 .planes_u8
                 .pop()
-                .map_or((None, None), |(p, m)| (Some(p), Some(m)));
+                .map_or((None, None, None), |(p, m, s)| (Some(p), Some(m), Some(s)));
             let recycled = RecycledBuffers {
                 state: self.state_u8.take(),
                 planes,
                 mvf,
+                slice_addr,
             };
             PictureStateEnum::U8(PictureState::new_recycled(sps, zscan, recycled))
         }
@@ -1032,25 +1066,32 @@ impl PicturePool {
     }
 
     /// Take back the buffers of a retired reference when its readers finish.
-    fn recycle_picture(&mut self, pic: Arc<DecodedPicture>) {
-        let pic = match Arc::try_unwrap(pic) {
-            Ok(pic) => pic,
-            Err(pic) => {
-                if self.retired.len() < POOLED_PLANE_SETS {
-                    self.retired.push(pic);
-                }
-                return;
+    fn recycle_picture(&mut self, mut pic: Arc<DecodedPicture>) {
+        let Some(dp) = Arc::get_mut(&mut pic) else {
+            if self.retired.len() < POOLED_PLANE_SETS {
+                self.retired.push(pic);
             }
+            return;
         };
-        let mvf = pic.tab_mvf.into_vec();
-        match pic.planes {
+        let mvf = std::mem::take(&mut dp.tab_mvf).into_vec();
+        let slice_addr = std::mem::take(&mut dp.ctb_slice_addr).into_vec();
+        let planes = std::mem::replace(
+            &mut dp.planes,
+            crate::dpb::PicturePlanes::U8(Default::default()),
+        );
+        match planes {
             crate::dpb::PicturePlanes::U8(p) if self.planes_u8.len() < POOLED_PLANE_SETS => {
-                self.planes_u8.push((p.map(SharedTable::into_vec), mvf));
+                self.planes_u8
+                    .push((p.map(SharedTable::into_vec), mvf, slice_addr));
             }
             crate::dpb::PicturePlanes::U16(p) if self.planes_u16.len() < POOLED_PLANE_SETS => {
-                self.planes_u16.push((p.map(SharedTable::into_vec), mvf));
+                self.planes_u16
+                    .push((p.map(SharedTable::into_vec), mvf, slice_addr));
             }
             _ => {}
+        }
+        if self.arc_pool.len() < POOLED_PLANE_SETS {
+            self.arc_pool.push(pic);
         }
     }
 }
@@ -1341,10 +1382,22 @@ impl Decoder {
         }
         match nal.nal_unit_type {
             NalUnitType::Vps => {
+                if self.vps.is_some() && self.vps_rbsp.as_slice() == nal.rbsp.as_ref() {
+                    return Ok(None);
+                }
                 self.vps = Some(parse_vps(&nal.rbsp)?);
+                self.vps_rbsp.clear();
+                self.vps_rbsp.extend_from_slice(&nal.rbsp);
                 Ok(None)
             }
             NalUnitType::Sps => {
+                if self
+                    .sps_rbsp
+                    .iter()
+                    .any(|prev| prev.as_deref() == Some(nal.rbsp.as_ref()))
+                {
+                    return Ok(None);
+                }
                 let parsed = parse_sps(&nal.rbsp).and_then(|sps| {
                     self.validate_picture_limits(&sps)?;
                     Ok(sps)
@@ -1364,6 +1417,14 @@ impl Decoder {
                 };
                 if self.sps_table.len() <= id {
                     self.sps_table.resize(id + 1, None);
+                    self.sps_rbsp.resize(id + 1, None);
+                }
+                if parsed.is_ok() {
+                    let slot = self.sps_rbsp[id].get_or_insert_with(Vec::new);
+                    slot.clear();
+                    slot.extend_from_slice(&nal.rbsp);
+                } else {
+                    self.sps_rbsp[id] = None;
                 }
                 // A rejected SPS replaces any earlier one with its ID.
                 self.sps_table[id] = Some(parsed);
@@ -1371,6 +1432,13 @@ impl Decoder {
                 err.map_or(Ok(None), Err)
             }
             NalUnitType::Pps => {
+                if self
+                    .pps_rbsp
+                    .iter()
+                    .any(|prev| prev.as_deref() == Some(nal.rbsp.as_ref()))
+                {
+                    return Ok(None);
+                }
                 let parsed = parse_pps(&nal.rbsp);
                 let id = match &parsed {
                     Ok(pps) => Some(pps.pps_pic_parameter_set_id),
@@ -1387,6 +1455,14 @@ impl Decoder {
                 };
                 if self.pps_table.len() <= id {
                     self.pps_table.resize(id + 1, None);
+                    self.pps_rbsp.resize(id + 1, None);
+                }
+                if parsed.is_ok() {
+                    let slot = self.pps_rbsp[id].get_or_insert_with(Vec::new);
+                    slot.clear();
+                    slot.extend_from_slice(&nal.rbsp);
+                } else {
+                    self.pps_rbsp[id] = None;
                 }
                 // A rejected PPS replaces any earlier one with its ID.
                 self.pps_table[id] = Some(parsed);
@@ -1673,21 +1749,6 @@ impl Decoder {
         let slice_starts_tile = tiles_for_init
             && (slice_start_ts == 0
                 || tile_of_ts(slice_start_ts) != tile_of_ts(slice_start_ts - 1));
-        // First CTB column of the tile holding each picture column (0
-        // everywhere without tiles). With WPP, a CTB row of a tile is a
-        // substream and synchronises from the row above (spec 9.3.1).
-        let tile_col_start: Vec<u32> = {
-            let w = pic_width_in_ctbs_for_init as usize;
-            let mut starts = vec![0u32; w];
-            for c in 1..w {
-                starts[c] = if tile_tables.tile_id[c] != tile_tables.tile_id[c - 1] {
-                    c as u32
-                } else {
-                    starts[c - 1]
-                };
-            }
-            starts
-        };
         let cabac_byte_offset = sh.header_size_bits / 8;
         // Checked here, before a new picture starts, as the CTB decode
         // opens its own reader.
@@ -1747,10 +1808,12 @@ impl Decoder {
             // referenced. Lists are built per slice below.
             {
                 let sps_for_rps = self.sps.as_ref().expect("sps present");
-                let sps_st_rps = sps_for_rps.st_ref_pic_sets.clone();
                 let log2_max_poc_lsb = sps_for_rps.log2_max_pic_order_cnt_lsb;
-                let mut rps =
-                    Self::derive_rps_from_slice_header_parts(&sh, &sps_st_rps, log2_max_poc_lsb)?;
+                let mut rps = Self::derive_rps_from_slice_header_parts(
+                    &sh,
+                    &sps_for_rps.st_ref_pic_sets,
+                    log2_max_poc_lsb,
+                )?;
                 if nut.is_irap() {
                     // An IRAP picture predicts from nothing: its Curr sets
                     // are empty (8.3.2), so no reference is generated for
@@ -1779,7 +1842,7 @@ impl Decoder {
                         self.output_queue.start_new_sequence(no_output);
                     } else {
                         let limits = crate::output::OutputLimits::from_sps(sps_for_rps);
-                        let refs: Vec<i32> = self
+                        let refs: crate::small_list::SmallList<i32, 16> = self
                             .dpb
                             .pictures()
                             .iter()
@@ -2028,7 +2091,6 @@ impl Decoder {
             recorded_slice_addr,
             slice_start_ts,
             slice_starts_tile,
-            tile_col_start,
             segment_starts_qp_chain,
             cabac_byte_offset,
             nal_slice_data_start,
@@ -2256,7 +2318,7 @@ impl Decoder {
                 .slice_ref_pic_list_pocs
                 .set(std::mem::take(&mut pic.slice_ref_pocs));
             dp.ctb_slice_addr = std::mem::take(&mut state.tab_slice_addr_rs);
-            Arc::new(dp)
+            self.pool.alloc_picture_arc(dp)
         });
         self.pool
             .recycle_state(slot.take().expect("local picture is present").state);
@@ -2652,7 +2714,8 @@ impl Decoder {
         // that reference list construction (which looks pictures up by POC)
         // resolves it.
         let n_curr = rps.lt_curr.len();
-        let lt_all: Vec<i32> = rps.lt_curr.iter().chain(&rps.lt_foll).copied().collect();
+        let lt_all: crate::small_list::SmallList<i32, 16> =
+            rps.lt_curr.iter().chain(&rps.lt_foll).copied().collect();
         for (idx, &poc_or_lsb) in lt_all.iter().enumerate() {
             let use_msb = rps.lt_poc_msb_present.get(idx).copied().unwrap_or(false);
             for pic in dpb.pictures() {

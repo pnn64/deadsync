@@ -14,6 +14,8 @@ mod bitstream;
 mod cabac;
 #[allow(dead_code)]
 mod cabac_tables;
+#[cfg(target_arch = "x86_64")]
+mod cpu_features;
 #[allow(dead_code)]
 mod cu_tree;
 #[allow(dead_code)]

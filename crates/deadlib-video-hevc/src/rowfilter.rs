@@ -280,6 +280,15 @@ impl DecodedRows {
         }
     }
 
+    pub(crate) fn reset(&mut self, w_ctbs: usize, h_ctbs: usize) {
+        self.w_ctbs = w_ctbs;
+        self.decoded.clear();
+        self.decoded.resize(w_ctbs * h_ctbs, false);
+        self.row_done.clear();
+        self.row_done.resize(h_ctbs, 0);
+        self.rows = 0;
+    }
+
     /// CTB rows complete from the top of the picture.
     pub(crate) fn rows(&self) -> usize {
         self.rows

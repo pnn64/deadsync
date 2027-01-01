@@ -985,7 +985,7 @@ pub fn decode_residual_coding(
                 coeffs[y_c * trafo_size + x_c] = trans_coeff_level as i16;
             } else {
                 // Dequantize with scaling matrix lookup (HEVC spec 8.6.3).
-                let scale_m: u32 = match &scale_matrix {
+                let scale_m: u32 = match scale_matrix {
                     Some(sm) => {
                         // For 16×16 and 32×32 TUs, the DC position uses dc_scale.
                         if x_c != 0 || y_c != 0 || log2_trafo_size < 4 {
@@ -1095,19 +1095,19 @@ pub fn decode_residual_coding(
 /// 16 entries are meaningful.
 ///
 /// Matrix ID mapping matches FFmpeg: `matrix_id = 3 * is_inter + c_idx`.
-fn resolve_scaling_matrix(
-    sps: &Sps,
-    pps: &Pps,
+fn resolve_scaling_matrix<'a>(
+    sps: &'a Sps,
+    pps: &'a Pps,
     log2_trafo_size: u8,
     c_idx: usize,
     is_intra: bool,
-) -> (Option<[u8; 64]>, u8) {
+) -> (Option<&'a [u8; 64]>, u8) {
     if !sps.scaling_list_enabled_flag {
         return (None, 16);
     }
 
     // PPS scaling list takes priority over SPS scaling list.
-    let sl: &ScalingList = if pps.pps_scaling_list_data_present_flag {
+    let sl: &'a ScalingList = if pps.pps_scaling_list_data_present_flag {
         pps.scaling_list.as_ref().unwrap()
     } else {
         sps.scaling_list.as_ref().unwrap()
@@ -1123,7 +1123,7 @@ fn resolve_scaling_matrix(
         (log2_trafo_size - 2) as usize
     };
 
-    let matrix = sl.sl[size_id][matrix_id];
+    let matrix = &sl.sl[size_id][matrix_id];
     let dc_scale = if log2_trafo_size >= 4 {
         sl.sl_dc[size_id - 2][matrix_id]
     } else {

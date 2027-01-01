@@ -81,7 +81,8 @@ impl<'a> CabacReader<'a> {
 
     /// Refill the buffered region of `low` after a renormalization that
     /// emptied it (spec 9.3.4.3.1 — the `read_bits()` step).
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn refill2(&mut self) {
         let i = self.low.trailing_zeros().wrapping_sub(CABAC_BITS);
         let x = self.refill_value();
@@ -89,12 +90,13 @@ impl<'a> CabacReader<'a> {
     }
 
     /// Refill used by bypass / terminate paths (single renormalization step).
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn refill(&mut self) {
         self.low = self.low.wrapping_add(self.refill_value());
     }
 
-    #[inline]
+    #[inline(always)]
     fn refill_value(&mut self) -> u32 {
         let bytes = match self.data.get(self.pos..) {
             Some([hi, lo, ..]) => u16::from_be_bytes([*hi, *lo]),

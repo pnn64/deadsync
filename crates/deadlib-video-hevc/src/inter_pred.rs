@@ -277,6 +277,54 @@ fn interp_block<P: Pixel, const N: usize>(
     sink: &mut impl RowSink<P>,
 ) {
     let shift1 = (bit_depth as u32).saturating_sub(8);
+    #[cfg(target_arch = "x86_64")]
+    if P::BITS == 8 && shift1 == 0 && w >= 4 && h > 0 && w <= MAX_PB_SIZE && (hf.is_some() || vf.is_some()) {
+        let src_rows = if vf.is_some() { h + N - 1 } else { h };
+        let src_cols = if hf.is_some() { w + N - 1 } else { w };
+        let src_ok = org + (src_rows - 1) * src_stride + src_cols <= src.len();
+        let tmp_ok = !(hf.is_some() && vf.is_some()) || (h + N - 1) * MAX_PB_SIZE <= tmp.len();
+        if src_ok && tmp_ok {
+            if let Some((dst, dst_stride)) = sink.u8_pixel_dst() {
+                if w >= 16 && crate::cpu_features::have_avx2() {
+                    // SAFETY: AVX2 checked, P::BITS == 8, and source/tmp bounds verified above.
+                    unsafe {
+                        interp_u8_block_avx2::<P, N, true>(
+                            src, src_stride, org, w, h, hf, vf, tmp, dst, &mut [], dst_stride,
+                        );
+                    }
+                    return;
+                } else if crate::cpu_features::have_ssse3() {
+                    // SAFETY: SSSE3 checked, P::BITS == 8, and source/tmp bounds verified above.
+                    unsafe {
+                        interp_u8_block_ssse3::<P, N, true>(
+                            src, src_stride, org, w, h, hf, vf, tmp, dst, &mut [], dst_stride,
+                        );
+                    }
+                    return;
+                }
+            } else if let Some((dst, dst_stride)) = sink.i16_dst()
+                && (h - 1) * dst_stride + w <= dst.len()
+            {
+                if w >= 16 && crate::cpu_features::have_avx2() {
+                    // SAFETY: AVX2 checked, P::BITS == 8, and source/tmp/dst bounds verified above.
+                    unsafe {
+                        interp_u8_block_avx2::<P, N, false>(
+                            src, src_stride, org, w, h, hf, vf, tmp, &mut [], dst, dst_stride,
+                        );
+                    }
+                    return;
+                } else if crate::cpu_features::have_ssse3() {
+                    // SAFETY: SSSE3 checked, P::BITS == 8, and source/tmp/dst bounds verified above.
+                    unsafe {
+                        interp_u8_block_ssse3::<P, N, false>(
+                            src, src_stride, org, w, h, hf, vf, tmp, &mut [], dst, dst_stride,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
     match (hf, vf) {
         (None, None) => {
             let shift3 = crate::pixel::mc_shift(bit_depth) as u32;
@@ -323,6 +371,715 @@ fn interp_block<P: Pixel, const N: usize>(
 const MAX_FILTER_ABS_SUM: i32 = 112;
 const _: () = assert!(MAX_FILTER_ABS_SUM * 255 <= i16::MAX as i32);
 
+/// Block-level SSSE3 8-bit motion interpolation (1 call per block, zero `vzeroupper`,
+/// fused rounding+clipping into `dst_px` when `TO_PIXEL` is true).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn interp_u8_block_ssse3<P: Pixel, const N: usize, const TO_PIXEL: bool>(
+    src: &[P],
+    src_stride: usize,
+    org: usize,
+    w: usize,
+    h: usize,
+    hf: Option<&[i16; N]>,
+    vf: Option<&[i16; N]>,
+    tmp: &mut [i16],
+    dst_px: &mut [P],
+    dst_i16: &mut [i16],
+    dst_stride: usize,
+) {
+    use core::arch::x86_64::*;
+    let v32 = _mm_set1_epi16(32);
+    let src_ptr = src.as_ptr();
+    let complete = w & !3;
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn store_8<P: Pixel, const TO_PIXEL: bool>(
+        val: __m128i,
+        v32: __m128i,
+        px_ptr: *mut P,
+        i16_ptr: *mut i16,
+    ) {
+        if TO_PIXEL {
+            let rounded = _mm_srai_epi16::<6>(_mm_adds_epi16(val, v32));
+            let packed = _mm_packus_epi16(rounded, rounded);
+            // SAFETY: Caller verified row bounds and P::BITS == 8.
+            unsafe { _mm_storel_epi64(px_ptr.cast(), packed) };
+        } else {
+            // SAFETY: Caller verified row bounds.
+            unsafe { _mm_storeu_si128(i16_ptr.cast(), val) };
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn store_4<P: Pixel, const TO_PIXEL: bool>(
+        val: __m128i,
+        v32: __m128i,
+        px_ptr: *mut P,
+        i16_ptr: *mut i16,
+    ) {
+        if TO_PIXEL {
+            let rounded = _mm_srai_epi16::<6>(_mm_adds_epi16(val, v32));
+            let packed = _mm_packus_epi16(rounded, rounded);
+            // SAFETY: Caller verified row bounds and P::BITS == 8.
+            unsafe { px_ptr.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(packed)) };
+        } else {
+            // SAFETY: Caller verified row bounds.
+            unsafe { _mm_storel_epi64(i16_ptr.cast(), val) };
+        }
+    }
+
+    match (hf, vf) {
+        (Some(fh), None) => {
+            let coeffs: [__m128i; N] = core::array::from_fn(|i| {
+                let pair = [fh[i] as u8, fh.get(i + 1).copied().unwrap_or(0) as u8];
+                _mm_set1_epi16(i16::from_le_bytes(pair))
+            });
+            let m8_raw = const { horizontal_shuffle::<N>(8) };
+            let m4_raw = const { horizontal_shuffle::<N>(N) };
+            let masks8: [__m128i; N] =
+                core::array::from_fn(|i| unsafe { _mm_loadu_si128(m8_raw[i].as_ptr().cast()) });
+            let masks4: [__m128i; N] =
+                core::array::from_fn(|i| unsafe { _mm_loadu_si128(m4_raw[i].as_ptr().cast()) });
+            let wide = w & !7;
+            for j in 0..h {
+                let row_off = j * dst_stride;
+                if TO_PIXEL && row_off + w > dst_px.len() {
+                    break;
+                }
+                let srow = unsafe { src_ptr.add(org + j * src_stride) };
+                let dpx = unsafe { dst_px.as_mut_ptr().add(row_off) };
+                let di16 = unsafe { dst_i16.as_mut_ptr().add(row_off) };
+                for x in (0..wide).step_by(8) {
+                    let p = unsafe { srow.add(x) };
+                    let lo = unsafe { _mm_loadl_epi64(p.cast()) };
+                    let hi = unsafe { _mm_loadl_epi64(p.add(N - 1).cast()) };
+                    let window = _mm_unpacklo_epi64(lo, hi);
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, masks8[tap]);
+                        sum = _mm_add_epi16(sum, _mm_maddubs_epi16(samples, coeffs[tap]));
+                    }
+                    unsafe { store_8::<P, TO_PIXEL>(sum, v32, dpx.add(x), di16.add(x)) };
+                }
+                let mut x = wide;
+                if w - x >= 4 {
+                    let p = unsafe { srow.add(x) };
+                    let lo = if N == 8 {
+                        unsafe { _mm_loadl_epi64(p.cast()) }
+                    } else {
+                        _mm_cvtsi32_si128(unsafe { p.cast::<i32>().read_unaligned() })
+                    };
+                    let hi = _mm_cvtsi32_si128(unsafe { p.add(N - 1).cast::<i32>().read_unaligned() });
+                    let window = _mm_unpacklo_epi64(lo, hi);
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, masks4[tap]);
+                        sum = _mm_add_epi16(sum, _mm_maddubs_epi16(samples, coeffs[tap]));
+                    }
+                    unsafe { store_4::<P, TO_PIXEL>(sum, v32, dpx.add(x), di16.add(x)) };
+                    x += 4;
+                }
+                for i in x..w {
+                    let mut s = 0i16;
+                    for k in 0..N {
+                        s += fh[k] * src[org + j * src_stride + i + k].to_i32() as i16;
+                    }
+                    if TO_PIXEL {
+                        dst_px[row_off + i] = P::from_i32_clamped((s as i32 + 32) >> 6, 8);
+                    } else {
+                        dst_i16[row_off + i] = s;
+                    }
+                }
+            }
+        }
+        (None, Some(fv)) => {
+            let coeffs: [__m128i; N] = core::array::from_fn(|i| {
+                let pair = [fv[i] as u8, fv.get(i + 1).copied().unwrap_or(0) as u8];
+                _mm_set1_epi16(i16::from_le_bytes(pair))
+            });
+            for j in 0..h {
+                let row_off = j * dst_stride;
+                if TO_PIXEL && row_off + w > dst_px.len() {
+                    break;
+                }
+                let base = org + j * src_stride;
+                let dpx = unsafe { dst_px.as_mut_ptr().add(row_off) };
+                let di16 = unsafe { dst_i16.as_mut_ptr().add(row_off) };
+                let mut x = 0;
+                while x + 8 <= complete {
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let a = unsafe { _mm_loadl_epi64(src_ptr.add(base + tap * src_stride + x).cast()) };
+                        let b = unsafe { _mm_loadl_epi64(src_ptr.add(base + (tap + 1) * src_stride + x).cast()) };
+                        sum = _mm_add_epi16(sum, _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), coeffs[tap]));
+                    }
+                    unsafe { store_8::<P, TO_PIXEL>(sum, v32, dpx.add(x), di16.add(x)) };
+                    x += 8;
+                }
+                if x < complete {
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let a = _mm_cvtsi32_si128(unsafe {
+                            src_ptr.add(base + tap * src_stride + x).cast::<i32>().read_unaligned()
+                        });
+                        let b = _mm_cvtsi32_si128(unsafe {
+                            src_ptr
+                                .add(base + (tap + 1) * src_stride + x)
+                                .cast::<i32>()
+                                .read_unaligned()
+                        });
+                        sum = _mm_add_epi16(sum, _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), coeffs[tap]));
+                    }
+                    unsafe { store_4::<P, TO_PIXEL>(sum, v32, dpx.add(x), di16.add(x)) };
+                }
+                for i in complete..w {
+                    let mut s = 0i16;
+                    for k in 0..N {
+                        s += fv[k] * src[base + k * src_stride + i].to_i32() as i16;
+                    }
+                    if TO_PIXEL {
+                        dst_px[row_off + i] = P::from_i32_clamped((s as i32 + 32) >> 6, 8);
+                    } else {
+                        dst_i16[row_off + i] = s;
+                    }
+                }
+            }
+        }
+        (Some(fh), Some(fv)) => {
+            // Pass 1: horizontal filter of h + N - 1 rows into tmp.
+            let h_coeffs: [__m128i; N] = core::array::from_fn(|i| {
+                let pair = [fh[i] as u8, fh.get(i + 1).copied().unwrap_or(0) as u8];
+                _mm_set1_epi16(i16::from_le_bytes(pair))
+            });
+            let m8_raw = const { horizontal_shuffle::<N>(8) };
+            let m4_raw = const { horizontal_shuffle::<N>(N) };
+            let masks8: [__m128i; N] =
+                core::array::from_fn(|i| unsafe { _mm_loadu_si128(m8_raw[i].as_ptr().cast()) });
+            let masks4: [__m128i; N] =
+                core::array::from_fn(|i| unsafe { _mm_loadu_si128(m4_raw[i].as_ptr().cast()) });
+            let wide = w & !7;
+            let tmp_ptr = tmp.as_mut_ptr();
+            for r in 0..h + N - 1 {
+                let srow = unsafe { src_ptr.add(org + r * src_stride) };
+                let trow = unsafe { tmp_ptr.add(r * MAX_PB_SIZE) };
+                for x in (0..wide).step_by(8) {
+                    let p = unsafe { srow.add(x) };
+                    let lo = unsafe { _mm_loadl_epi64(p.cast()) };
+                    let hi = unsafe { _mm_loadl_epi64(p.add(N - 1).cast()) };
+                    let window = _mm_unpacklo_epi64(lo, hi);
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, masks8[tap]);
+                        sum = _mm_add_epi16(sum, _mm_maddubs_epi16(samples, h_coeffs[tap]));
+                    }
+                    unsafe { _mm_storeu_si128(trow.add(x).cast(), sum) };
+                }
+                let mut x = wide;
+                if w - x >= 4 {
+                    let p = unsafe { srow.add(x) };
+                    let lo = if N == 8 {
+                        unsafe { _mm_loadl_epi64(p.cast()) }
+                    } else {
+                        _mm_cvtsi32_si128(unsafe { p.cast::<i32>().read_unaligned() })
+                    };
+                    let hi = _mm_cvtsi32_si128(unsafe { p.add(N - 1).cast::<i32>().read_unaligned() });
+                    let window = _mm_unpacklo_epi64(lo, hi);
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, masks4[tap]);
+                        sum = _mm_add_epi16(sum, _mm_maddubs_epi16(samples, h_coeffs[tap]));
+                    }
+                    unsafe { _mm_storel_epi64(trow.add(x).cast(), sum) };
+                    x += 4;
+                }
+                for i in x..w {
+                    let mut s = 0i16;
+                    for k in 0..N {
+                        s += fh[k] * src[org + r * src_stride + i + k].to_i32() as i16;
+                    }
+                    tmp[r * MAX_PB_SIZE + i] = s;
+                }
+            }
+            // Pass 2: vertical filter over i16 intermediates (8-wide + 4-wide PMADDWD),
+            // fused with rounding/clipping when TO_PIXEL is true.
+            let v_weights: [__m128i; N] = core::array::from_fn(|i| {
+                let w1 = fv.get(i + 1).copied().unwrap_or(0);
+                _mm_set1_epi32((fv[i] as u16 as u32 | ((w1 as u32) << 16)) as i32)
+            });
+            let narrow = |v| _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(_mm_srai_epi32::<6>(v)));
+            for j in 0..h {
+                let row_off = j * dst_stride;
+                if TO_PIXEL && row_off + w > dst_px.len() {
+                    break;
+                }
+                let dpx = unsafe { dst_px.as_mut_ptr().add(row_off) };
+                let di16 = unsafe { dst_i16.as_mut_ptr().add(row_off) };
+                let mut x = 0;
+                while x + 8 <= complete {
+                    let mut lo = _mm_setzero_si128();
+                    let mut hi = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let a = unsafe {
+                            _mm_loadu_si128(tmp_ptr.add((j + tap) * MAX_PB_SIZE + x).cast())
+                        };
+                        let b = unsafe {
+                            _mm_loadu_si128(tmp_ptr.add((j + tap + 1) * MAX_PB_SIZE + x).cast())
+                        };
+                        lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), v_weights[tap]));
+                        hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), v_weights[tap]));
+                    }
+                    let res = _mm_packs_epi32(narrow(lo), narrow(hi));
+                    unsafe { store_8::<P, TO_PIXEL>(res, v32, dpx.add(x), di16.add(x)) };
+                    x += 8;
+                }
+                if x < complete {
+                    let mut lo = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let a = unsafe {
+                            _mm_loadl_epi64(tmp_ptr.add((j + tap) * MAX_PB_SIZE + x).cast())
+                        };
+                        let b = unsafe {
+                            _mm_loadl_epi64(tmp_ptr.add((j + tap + 1) * MAX_PB_SIZE + x).cast())
+                        };
+                        lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), v_weights[tap]));
+                    }
+                    let nlo = narrow(lo);
+                    let res = _mm_packs_epi32(nlo, nlo);
+                    unsafe { store_4::<P, TO_PIXEL>(res, v32, dpx.add(x), di16.add(x)) };
+                }
+                for i in complete..w {
+                    let mut a = 0i32;
+                    for k in 0..N {
+                        a += fv[k] as i32 * tmp[(j + k) * MAX_PB_SIZE + i] as i32;
+                    }
+                    let v = (a >> 6) as i16;
+                    if TO_PIXEL {
+                        dst_px[row_off + i] = P::from_i32_clamped((v as i32 + 32) >> 6, 8);
+                    } else {
+                        dst_i16[row_off + i] = v;
+                    }
+                }
+            }
+        }
+        (None, None) => unreachable!(),
+    }
+}
+
+/// Block-level AVX2 8-bit motion interpolation (1 call and 1 `vzeroupper` per block,
+/// 16-wide inner loops, fused rounding+clipping into `dst_px` when `TO_PIXEL` is true).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn interp_u8_block_avx2<P: Pixel, const N: usize, const TO_PIXEL: bool>(
+    src: &[P],
+    src_stride: usize,
+    org: usize,
+    w: usize,
+    h: usize,
+    hf: Option<&[i16; N]>,
+    vf: Option<&[i16; N]>,
+    tmp: &mut [i16],
+    dst_px: &mut [P],
+    dst_i16: &mut [i16],
+    dst_stride: usize,
+) {
+    use core::arch::x86_64::*;
+    let v32_256 = _mm256_set1_epi16(32);
+    let v32_128 = _mm256_castsi256_si128(v32_256);
+    let src_ptr = src.as_ptr();
+    let complete = w & !3;
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_16<P: Pixel, const TO_PIXEL: bool>(
+        val: __m256i,
+        v32: __m256i,
+        px_ptr: *mut P,
+        i16_ptr: *mut i16,
+    ) {
+        if TO_PIXEL {
+            let rounded = _mm256_srai_epi16::<6>(_mm256_adds_epi16(val, v32));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(rounded, rounded));
+            // SAFETY: Caller verified bounds and P::BITS == 8.
+            unsafe { _mm_storeu_si128(px_ptr.cast(), _mm256_castsi256_si128(packed)) };
+        } else {
+            // SAFETY: Caller verified bounds.
+            unsafe { _mm256_storeu_si256(i16_ptr.cast(), val) };
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_8<P: Pixel, const TO_PIXEL: bool>(
+        val: __m128i,
+        v32: __m128i,
+        px_ptr: *mut P,
+        i16_ptr: *mut i16,
+    ) {
+        if TO_PIXEL {
+            let rounded = _mm_srai_epi16::<6>(_mm_adds_epi16(val, v32));
+            let packed = _mm_packus_epi16(rounded, rounded);
+            unsafe { _mm_storel_epi64(px_ptr.cast(), packed) };
+        } else {
+            unsafe { _mm_storeu_si128(i16_ptr.cast(), val) };
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_4<P: Pixel, const TO_PIXEL: bool>(
+        val: __m128i,
+        v32: __m128i,
+        px_ptr: *mut P,
+        i16_ptr: *mut i16,
+    ) {
+        if TO_PIXEL {
+            let rounded = _mm_srai_epi16::<6>(_mm_adds_epi16(val, v32));
+            let packed = _mm_packus_epi16(rounded, rounded);
+            unsafe { px_ptr.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(packed)) };
+        } else {
+            unsafe { _mm_storel_epi64(i16_ptr.cast(), val) };
+        }
+    }
+
+    match (hf, vf) {
+        (Some(fh), None) => {
+            let coeffs: [__m256i; N] = core::array::from_fn(|i| {
+                let pair = [fh[i] as u8, fh.get(i + 1).copied().unwrap_or(0) as u8];
+                _mm256_set1_epi16(i16::from_le_bytes(pair))
+            });
+            let m8_raw = const { horizontal_shuffle::<N>(8) };
+            let m4_raw = const { horizontal_shuffle::<N>(N) };
+            let masks256: [__m256i; N] = core::array::from_fn(|i| {
+                _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(m8_raw[i].as_ptr().cast()) })
+            });
+            let masks4: [__m128i; N] =
+                core::array::from_fn(|i| unsafe { _mm_loadu_si128(m4_raw[i].as_ptr().cast()) });
+            for j in 0..h {
+                let row_off = j * dst_stride;
+                if TO_PIXEL && row_off + w > dst_px.len() {
+                    break;
+                }
+                let srow = unsafe { src_ptr.add(org + j * src_stride) };
+                let dpx = unsafe { dst_px.as_mut_ptr().add(row_off) };
+                let di16 = unsafe { dst_i16.as_mut_ptr().add(row_off) };
+                let mut x = 0;
+                while x + 16 <= complete {
+                    let p = unsafe { srow.add(x) };
+                    let w0 = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(p.cast()) },
+                        unsafe { _mm_loadl_epi64(p.add(N - 1).cast()) },
+                    );
+                    let w1 = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(p.add(8).cast()) },
+                        unsafe { _mm_loadl_epi64(p.add(8 + N - 1).cast()) },
+                    );
+                    let window = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(w0), w1);
+                    let mut sum = _mm256_setzero_si256();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm256_shuffle_epi8(window, masks256[tap]);
+                        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(samples, coeffs[tap]));
+                    }
+                    unsafe { store_16::<P, TO_PIXEL>(sum, v32_256, dpx.add(x), di16.add(x)) };
+                    x += 16;
+                }
+                if x + 8 <= complete {
+                    let p = unsafe { srow.add(x) };
+                    let window = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(p.cast()) },
+                        unsafe { _mm_loadl_epi64(p.add(N - 1).cast()) },
+                    );
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, _mm256_castsi256_si128(masks256[tap]));
+                        sum = _mm_add_epi16(
+                            sum,
+                            _mm_maddubs_epi16(samples, _mm256_castsi256_si128(coeffs[tap])),
+                        );
+                    }
+                    unsafe { store_8::<P, TO_PIXEL>(sum, v32_128, dpx.add(x), di16.add(x)) };
+                    x += 8;
+                }
+                if x < complete {
+                    let p = unsafe { srow.add(x) };
+                    let lo = if N == 8 {
+                        unsafe { _mm_loadl_epi64(p.cast()) }
+                    } else {
+                        _mm_cvtsi32_si128(unsafe { p.cast::<i32>().read_unaligned() })
+                    };
+                    let hi = _mm_cvtsi32_si128(unsafe { p.add(N - 1).cast::<i32>().read_unaligned() });
+                    let window = _mm_unpacklo_epi64(lo, hi);
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, masks4[tap]);
+                        sum = _mm_add_epi16(
+                            sum,
+                            _mm_maddubs_epi16(samples, _mm256_castsi256_si128(coeffs[tap])),
+                        );
+                    }
+                    unsafe { store_4::<P, TO_PIXEL>(sum, v32_128, dpx.add(x), di16.add(x)) };
+                }
+                for i in complete..w {
+                    let mut s = 0i16;
+                    for k in 0..N {
+                        s += fh[k] * src[org + j * src_stride + i + k].to_i32() as i16;
+                    }
+                    if TO_PIXEL {
+                        dst_px[row_off + i] = P::from_i32_clamped((s as i32 + 32) >> 6, 8);
+                    } else {
+                        dst_i16[row_off + i] = s;
+                    }
+                }
+            }
+        }
+        (None, Some(fv)) => {
+            let coeffs: [__m256i; N] = core::array::from_fn(|i| {
+                let pair = [fv[i] as u8, fv.get(i + 1).copied().unwrap_or(0) as u8];
+                _mm256_set1_epi16(i16::from_le_bytes(pair))
+            });
+            for j in 0..h {
+                let row_off = j * dst_stride;
+                if TO_PIXEL && row_off + w > dst_px.len() {
+                    break;
+                }
+                let base = org + j * src_stride;
+                let dpx = unsafe { dst_px.as_mut_ptr().add(row_off) };
+                let di16 = unsafe { dst_i16.as_mut_ptr().add(row_off) };
+                let mut x = 0;
+                while x + 16 <= complete {
+                    let mut acc = _mm256_setzero_si256();
+                    for tap in (0..N).step_by(2) {
+                        let a = unsafe { _mm_loadu_si128(src_ptr.add(base + tap * src_stride + x).cast()) };
+                        let b = unsafe { _mm_loadu_si128(src_ptr.add(base + (tap + 1) * src_stride + x).cast()) };
+                        let lo = _mm_unpacklo_epi8(a, b);
+                        let hi = _mm_unpackhi_epi8(a, b);
+                        let samples = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+                        acc = _mm256_add_epi16(acc, _mm256_maddubs_epi16(samples, coeffs[tap]));
+                    }
+                    unsafe { store_16::<P, TO_PIXEL>(acc, v32_256, dpx.add(x), di16.add(x)) };
+                    x += 16;
+                }
+                if x + 8 <= complete {
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let a = unsafe { _mm_loadl_epi64(src_ptr.add(base + tap * src_stride + x).cast()) };
+                        let b = unsafe { _mm_loadl_epi64(src_ptr.add(base + (tap + 1) * src_stride + x).cast()) };
+                        sum = _mm_add_epi16(
+                            sum,
+                            _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), _mm256_castsi256_si128(coeffs[tap])),
+                        );
+                    }
+                    unsafe { store_8::<P, TO_PIXEL>(sum, v32_128, dpx.add(x), di16.add(x)) };
+                    x += 8;
+                }
+                if x < complete {
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let a = _mm_cvtsi32_si128(unsafe {
+                            src_ptr.add(base + tap * src_stride + x).cast::<i32>().read_unaligned()
+                        });
+                        let b = _mm_cvtsi32_si128(unsafe {
+                            src_ptr
+                                .add(base + (tap + 1) * src_stride + x)
+                                .cast::<i32>()
+                                .read_unaligned()
+                        });
+                        sum = _mm_add_epi16(
+                            sum,
+                            _mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), _mm256_castsi256_si128(coeffs[tap])),
+                        );
+                    }
+                    unsafe { store_4::<P, TO_PIXEL>(sum, v32_128, dpx.add(x), di16.add(x)) };
+                }
+                for i in complete..w {
+                    let mut s = 0i16;
+                    for k in 0..N {
+                        s += fv[k] * src[base + k * src_stride + i].to_i32() as i16;
+                    }
+                    if TO_PIXEL {
+                        dst_px[row_off + i] = P::from_i32_clamped((s as i32 + 32) >> 6, 8);
+                    } else {
+                        dst_i16[row_off + i] = s;
+                    }
+                }
+            }
+        }
+        (Some(fh), Some(fv)) => {
+            // Pass 1: horizontal 16-wide AVX2 over h + N - 1 rows into tmp.
+            let h_coeffs: [__m256i; N] = core::array::from_fn(|i| {
+                let pair = [fh[i] as u8, fh.get(i + 1).copied().unwrap_or(0) as u8];
+                _mm256_set1_epi16(i16::from_le_bytes(pair))
+            });
+            let m8_raw = const { horizontal_shuffle::<N>(8) };
+            let m4_raw = const { horizontal_shuffle::<N>(N) };
+            let masks256: [__m256i; N] = core::array::from_fn(|i| {
+                _mm256_broadcastsi128_si256(unsafe { _mm_loadu_si128(m8_raw[i].as_ptr().cast()) })
+            });
+            let masks4: [__m128i; N] =
+                core::array::from_fn(|i| unsafe { _mm_loadu_si128(m4_raw[i].as_ptr().cast()) });
+            let tmp_ptr = tmp.as_mut_ptr();
+            for r in 0..h + N - 1 {
+                let srow = unsafe { src_ptr.add(org + r * src_stride) };
+                let trow = unsafe { tmp_ptr.add(r * MAX_PB_SIZE) };
+                let mut x = 0;
+                while x + 16 <= complete {
+                    let p = unsafe { srow.add(x) };
+                    let w0 = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(p.cast()) },
+                        unsafe { _mm_loadl_epi64(p.add(N - 1).cast()) },
+                    );
+                    let w1 = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(p.add(8).cast()) },
+                        unsafe { _mm_loadl_epi64(p.add(8 + N - 1).cast()) },
+                    );
+                    let window = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(w0), w1);
+                    let mut sum = _mm256_setzero_si256();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm256_shuffle_epi8(window, masks256[tap]);
+                        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(samples, h_coeffs[tap]));
+                    }
+                    unsafe { _mm256_storeu_si256(trow.add(x).cast(), sum) };
+                    x += 16;
+                }
+                if x + 8 <= complete {
+                    let p = unsafe { srow.add(x) };
+                    let window = _mm_unpacklo_epi64(
+                        unsafe { _mm_loadl_epi64(p.cast()) },
+                        unsafe { _mm_loadl_epi64(p.add(N - 1).cast()) },
+                    );
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, _mm256_castsi256_si128(masks256[tap]));
+                        sum = _mm_add_epi16(
+                            sum,
+                            _mm_maddubs_epi16(samples, _mm256_castsi256_si128(h_coeffs[tap])),
+                        );
+                    }
+                    unsafe { _mm_storeu_si128(trow.add(x).cast(), sum) };
+                    x += 8;
+                }
+                if x < complete {
+                    let p = unsafe { srow.add(x) };
+                    let lo = if N == 8 {
+                        unsafe { _mm_loadl_epi64(p.cast()) }
+                    } else {
+                        _mm_cvtsi32_si128(unsafe { p.cast::<i32>().read_unaligned() })
+                    };
+                    let hi = _mm_cvtsi32_si128(unsafe { p.add(N - 1).cast::<i32>().read_unaligned() });
+                    let window = _mm_unpacklo_epi64(lo, hi);
+                    let mut sum = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let samples = _mm_shuffle_epi8(window, masks4[tap]);
+                        sum = _mm_add_epi16(
+                            sum,
+                            _mm_maddubs_epi16(samples, _mm256_castsi256_si128(h_coeffs[tap])),
+                        );
+                    }
+                    unsafe { _mm_storel_epi64(trow.add(x).cast(), sum) };
+                }
+                for i in complete..w {
+                    let mut s = 0i16;
+                    for k in 0..N {
+                        s += fh[k] * src[org + r * src_stride + i + k].to_i32() as i16;
+                    }
+                    tmp[r * MAX_PB_SIZE + i] = s;
+                }
+            }
+            // Pass 2: vertical 16-wide AVX2 PMADDWD, fused with round+packus when TO_PIXEL.
+            let v_weights: [__m256i; N] = core::array::from_fn(|i| {
+                let w1 = fv.get(i + 1).copied().unwrap_or(0);
+                _mm256_set1_epi32((fv[i] as u16 as u32 | ((w1 as u32) << 16)) as i32)
+            });
+            let narrow256 =
+                |v| _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(_mm256_srai_epi32::<6>(v)));
+            let narrow128 = |v| _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(_mm_srai_epi32::<6>(v)));
+            for j in 0..h {
+                let row_off = j * dst_stride;
+                if TO_PIXEL && row_off + w > dst_px.len() {
+                    break;
+                }
+                let dpx = unsafe { dst_px.as_mut_ptr().add(row_off) };
+                let di16 = unsafe { dst_i16.as_mut_ptr().add(row_off) };
+                let mut x = 0;
+                while x + 16 <= complete {
+                    let mut lo = _mm256_setzero_si256();
+                    let mut hi = _mm256_setzero_si256();
+                    for tap in (0..N).step_by(2) {
+                        let a = unsafe {
+                            _mm256_loadu_si256(tmp_ptr.add((j + tap) * MAX_PB_SIZE + x).cast())
+                        };
+                        let b = unsafe {
+                            _mm256_loadu_si256(tmp_ptr.add((j + tap + 1) * MAX_PB_SIZE + x).cast())
+                        };
+                        lo = _mm256_add_epi32(
+                            lo,
+                            _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), v_weights[tap]),
+                        );
+                        hi = _mm256_add_epi32(
+                            hi,
+                            _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), v_weights[tap]),
+                        );
+                    }
+                    let res = _mm256_packs_epi32(narrow256(lo), narrow256(hi));
+                    unsafe { store_16::<P, TO_PIXEL>(res, v32_256, dpx.add(x), di16.add(x)) };
+                    x += 16;
+                }
+                if x + 8 <= complete {
+                    let mut lo = _mm_setzero_si128();
+                    let mut hi = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let w128 = _mm256_castsi256_si128(v_weights[tap]);
+                        let a = unsafe {
+                            _mm_loadu_si128(tmp_ptr.add((j + tap) * MAX_PB_SIZE + x).cast())
+                        };
+                        let b = unsafe {
+                            _mm_loadu_si128(tmp_ptr.add((j + tap + 1) * MAX_PB_SIZE + x).cast())
+                        };
+                        lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), w128));
+                        hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), w128));
+                    }
+                    let res = _mm_packs_epi32(narrow128(lo), narrow128(hi));
+                    unsafe { store_8::<P, TO_PIXEL>(res, v32_128, dpx.add(x), di16.add(x)) };
+                    x += 8;
+                }
+                if x < complete {
+                    let mut lo = _mm_setzero_si128();
+                    for tap in (0..N).step_by(2) {
+                        let w128 = _mm256_castsi256_si128(v_weights[tap]);
+                        let a = unsafe {
+                            _mm_loadl_epi64(tmp_ptr.add((j + tap) * MAX_PB_SIZE + x).cast())
+                        };
+                        let b = unsafe {
+                            _mm_loadl_epi64(tmp_ptr.add((j + tap + 1) * MAX_PB_SIZE + x).cast())
+                        };
+                        lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), w128));
+                    }
+                    let nlo = narrow128(lo);
+                    let res = _mm_packs_epi32(nlo, nlo);
+                    unsafe { store_4::<P, TO_PIXEL>(res, v32_128, dpx.add(x), di16.add(x)) };
+                }
+                for i in complete..w {
+                    let mut a = 0i32;
+                    for k in 0..N {
+                        a += fv[k] as i32 * tmp[(j + k) * MAX_PB_SIZE + i] as i32;
+                    }
+                    let v = (a >> 6) as i16;
+                    if TO_PIXEL {
+                        dst_px[row_off + i] = P::from_i32_clamped((v as i32 + 32) >> 6, 8);
+                    } else {
+                        dst_i16[row_off + i] = v;
+                    }
+                }
+            }
+        }
+        (None, None) => unreachable!(),
+    }
+}
+
 /// N-tap filter of one row of pixels: `out[i] = (Σ f[k] * src(k)[i]) >> shift`,
 /// where `src(k)` is the `w`-sample row slice for tap `k`. 8-bit samples
 /// accumulate in i16 (exact, see `MAX_FILTER_ABS_SUM`), which doubles the
@@ -336,20 +1093,6 @@ fn filter_px<'a, P: Pixel, const N: usize>(
 ) {
     let w = out.len();
     let rows: [&[P]; N] = std::array::from_fn(|k| &src(k)[..w]);
-    #[cfg(target_arch = "x86_64")]
-    if P::BITS == 8 && w >= 4 && std::arch::is_x86_feature_detected!("ssse3") {
-        // The decoder instantiates byte planes as u8 and word planes as u16.
-        // Each checked row covers w samples, and the SIMD path writes full chunks.
-        let processed = unsafe { filter_byte_rows_ssse3(out, rows, f, shift) };
-        for i in processed..w {
-            let mut sum = 0i16;
-            for k in 0..N {
-                sum += f[k] * rows[k][i].to_i32() as i16;
-            }
-            out[i] = sum >> shift;
-        }
-        return;
-    }
     // Tap-major over fixed 8-lane chunks: the accumulators stay in
     // registers (no per-row array to initialise) and each tap is one
     // multiply-add across the chunk; the tail handles narrow chroma
@@ -403,67 +1146,10 @@ fn filter_px<'a, P: Pixel, const N: usize>(
     }
 }
 
-/// Combines pairs of byte taps into eight or four signed 16-bit results.
-/// Each pair and the full sum fit without saturation by MAX_FILTER_ABS_SUM.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn filter_byte_rows_ssse3<P: Pixel, const N: usize>(
-    out: &mut [i16],
-    rows: [&[P]; N],
-    taps: &[i16; N],
-    shift: u32,
-) -> usize {
-    use core::arch::x86_64::*;
-    let coeffs: [__m128i; N] = core::array::from_fn(|i| {
-        let low = taps[i] as u8;
-        let high = taps.get(i + 1).copied().unwrap_or(0) as u8;
-        _mm_set1_epi16(i16::from_le_bytes([low, high]))
-    });
-    let complete = out.len() / 4 * 4;
-    let shift = _mm_cvtsi32_si128(shift as i32);
-    let mut x = 0;
-    while x < complete {
-        let wide = x + 8 <= complete;
-        let load = |row: &[P]| {
-            let ptr = unsafe { row.as_ptr().add(x) };
-            if wide {
-                unsafe { _mm_loadl_epi64(ptr.cast()) }
-            } else {
-                _mm_cvtsi32_si128(unsafe { ptr.cast::<i32>().read_unaligned() })
-            }
-        };
-        let mut value = _mm_setzero_si128();
-        for tap in (0..N).step_by(2) {
-            let samples = _mm_unpacklo_epi8(load(rows[tap]), load(rows[tap + 1]));
-            value = _mm_add_epi16(value, _mm_maddubs_epi16(samples, coeffs[tap]));
-        }
-        value = _mm_sra_epi16(value, shift);
-        let dst = unsafe { out.as_mut_ptr().add(x) };
-        if wide {
-            unsafe { _mm_storeu_si128(dst.cast(), value) };
-            x += 8;
-        } else {
-            unsafe { _mm_storel_epi64(dst.cast(), value) };
-            x += 4;
-        }
-    }
-    complete
-}
-
 /// Horizontal N-tap filter of one row: `out[i] = (Σ f[k] * src[i + k]) >> shift`.
 #[inline(always)]
 fn filter_h<P: Pixel, const N: usize>(out: &mut [i16], src: &[P], f: &[i16; N], shift: u32) {
     let w = out.len();
-    #[cfg(target_arch = "x86_64")]
-    if P::BITS == 8 && shift == 0 && w >= 4 && std::arch::is_x86_feature_detected!("ssse3") {
-        let src = &src[..w + N - 1];
-        // The byte plane contains the full filter window for every output.
-        let processed = unsafe { filter_horizontal_bytes_ssse3(out, src, f) };
-        for i in processed..w {
-            out[i] = (0..N).map(|k| f[k] * src[i + k].to_i32() as i16).sum();
-        }
-        return;
-    }
     filter_px(out, f, shift, |k| &src[k..k + w]);
 }
 
@@ -486,51 +1172,6 @@ const fn horizontal_shuffle<const N: usize>(first_len: usize) -> [[u8; 16]; N] {
         tap += 2;
     }
     masks
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "ssse3")]
-unsafe fn filter_horizontal_bytes_ssse3<P: Pixel, const N: usize>(
-    out: &mut [i16],
-    src: &[P],
-    taps: &[i16; N],
-) -> usize {
-    use core::arch::x86_64::*;
-    let coeffs: [__m128i; N] = core::array::from_fn(|i| {
-        let pair = [taps[i] as u8, taps.get(i + 1).copied().unwrap_or(0) as u8];
-        _mm_set1_epi16(i16::from_le_bytes(pair))
-    });
-    let filter = |lo, hi, masks: &[[u8; 16]; N]| {
-        let window = _mm_unpacklo_epi64(lo, hi);
-        let mut sum = _mm_setzero_si128();
-        for tap in (0..N).step_by(2) {
-            let mask = unsafe { _mm_loadu_si128(masks[tap].as_ptr().cast()) };
-            let samples = _mm_shuffle_epi8(window, mask);
-            sum = _mm_add_epi16(sum, _mm_maddubs_epi16(samples, coeffs[tap]));
-        }
-        sum
-    };
-    let wide = out.len() / 8 * 8;
-    for x in (0..wide).step_by(8) {
-        let ptr = unsafe { src.as_ptr().add(x) };
-        let lo = unsafe { _mm_loadl_epi64(ptr.cast()) };
-        let hi = unsafe { _mm_loadl_epi64(ptr.add(N - 1).cast()) };
-        let value = filter(lo, hi, &const { horizontal_shuffle::<N>(8) });
-        unsafe { _mm_storeu_si128(out.as_mut_ptr().add(x).cast(), value) };
-    }
-    if out.len() - wide >= 4 {
-        let ptr = unsafe { src.as_ptr().add(wide) };
-        let lo = if N == 8 {
-            unsafe { _mm_loadl_epi64(ptr.cast()) }
-        } else {
-            _mm_cvtsi32_si128(unsafe { ptr.cast::<i32>().read_unaligned() })
-        };
-        let hi = _mm_cvtsi32_si128(unsafe { ptr.add(N - 1).cast::<i32>().read_unaligned() });
-        let value = filter(lo, hi, &const { horizontal_shuffle::<N>(N) });
-        unsafe { _mm_storel_epi64(out.as_mut_ptr().add(wide).cast(), value) };
-        return wide + 4;
-    }
-    wide
 }
 
 /// Vertical N-tap filter over pixel rows starting at `src[base]`:
@@ -563,7 +1204,9 @@ fn filter_v_i16<const N: usize>(
     let w = out.len();
     let rows: [&[i16]; N] = std::array::from_fn(|k| &src[base + k * stride..][..w]);
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    let first_chunk = {
+    let first_chunk = if w >= 16 && crate::cpu_features::have_avx2() {
+        unsafe { filter_word_rows_avx2(out, rows, f, shift) }
+    } else {
         // All N source rows and the output cover each complete eight-sample chunk.
         unsafe { filter_word_rows_sse2(out, rows, f, shift) }
     };
@@ -595,6 +1238,53 @@ fn filter_v_i16<const N: usize>(
         }
         out[i] = (a >> shift) as i16;
     }
+}
+
+/// AVX2 16-wide paired word-tap filter (in-lane unpack + packs preserves exact linear order).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn filter_word_rows_avx2<const N: usize>(
+    out: &mut [i16],
+    rows: [&[i16]; N],
+    taps: &[i16; N],
+    shift: u32,
+) -> usize {
+    use core::arch::x86_64::*;
+    let chunks = out.len() / 8;
+    let shift128 = _mm_cvtsi32_si128(shift as i32);
+    let mut x = 0;
+    while x + 16 <= chunks * 8 {
+        let mut lo = _mm256_setzero_si256();
+        let mut hi = _mm256_setzero_si256();
+        for i in (0..N).step_by(2) {
+            let weights =
+                _mm256_set1_epi32((taps[i] as u16 as u32 | ((taps[i + 1] as u32) << 16)) as i32);
+            let a = unsafe { _mm256_loadu_si256(rows[i].as_ptr().add(x).cast()) };
+            let b = unsafe { _mm256_loadu_si256(rows[i + 1].as_ptr().add(x).cast()) };
+            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), weights));
+            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), weights));
+        }
+        let narrow = |v| _mm256_srai_epi32::<16>(_mm256_slli_epi32::<16>(_mm256_sra_epi32(v, shift128)));
+        let result = _mm256_packs_epi32(narrow(lo), narrow(hi));
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().add(x).cast(), result) };
+        x += 16;
+    }
+    if x + 8 <= chunks * 8 {
+        let mut lo = _mm_setzero_si128();
+        let mut hi = _mm_setzero_si128();
+        for i in (0..N).step_by(2) {
+            let weights =
+                _mm_set1_epi32((taps[i] as u16 as u32 | ((taps[i + 1] as u32) << 16)) as i32);
+            let a = unsafe { _mm_loadu_si128(rows[i].as_ptr().add(x).cast()) };
+            let b = unsafe { _mm_loadu_si128(rows[i + 1].as_ptr().add(x).cast()) };
+            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), weights));
+            hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), weights));
+        }
+        let narrow = |v| _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(_mm_sra_epi32(v, shift128)));
+        let result = _mm_packs_epi32(narrow(lo), narrow(hi));
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().add(x).cast(), result) };
+    }
+    chunks
 }
 
 /// Paired word taps use PMADDWD to accumulate the second filter pass.
@@ -635,6 +1325,18 @@ trait RowSink<P: Pixel> {
     fn row(&mut self, j: usize, w: usize) -> &mut [i16];
     fn done(&mut self, j: usize);
 
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn u8_pixel_dst(&mut self) -> Option<(&mut [P], usize)> {
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn i16_dst(&mut self) -> Option<(&mut [i16], usize)> {
+        None
+    }
+
     #[inline(always)]
     fn integer_row(&mut self, j: usize, src: &[P], shift: u32) {
         for (out, &pixel) in self.row(j, src.len()).iter_mut().zip(src) {
@@ -658,6 +1360,11 @@ impl<P: Pixel> RowSink<P> for I16Sink<'_> {
     }
     #[inline(always)]
     fn done(&mut self, _j: usize) {}
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn i16_dst(&mut self) -> Option<(&mut [i16], usize)> {
+        Some((self.dst, self.stride))
+    }
 }
 
 /// Rounds each row of 14-bit intermediates to pixels:
@@ -690,6 +1397,15 @@ impl<'a, P: Pixel> PixelSink<'a, P> {
 }
 
 impl<P: Pixel> RowSink<P> for PixelSink<'_, P> {
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn u8_pixel_dst(&mut self) -> Option<(&mut [P], usize)> {
+        if P::BITS == 8 && self.offset == 32 && self.shift == 6 {
+            Some((self.dst, self.stride))
+        } else {
+            None
+        }
+    }
     #[inline(always)]
     fn row(&mut self, _j: usize, w: usize) -> &mut [i16] {
         self.w = w;
@@ -703,7 +1419,11 @@ impl<P: Pixel> RowSink<P> for PixelSink<'_, P> {
             #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             let processed = if P::BITS == 8 && offset == 32 && shift == 6 {
                 // The row has self.w byte pixels and as many intermediate samples.
-                unsafe { finish_byte_prediction_sse2::<P, 6>(d, &self.buf, None) }
+                if self.w >= 16 && crate::cpu_features::have_avx2() {
+                    unsafe { finish_byte_prediction_avx2::<P, 6>(d, &self.buf, None) }
+                } else {
+                    unsafe { finish_byte_prediction_sse2::<P, 6>(d, &self.buf, None) }
+                }
             } else {
                 0
             };
@@ -743,7 +1463,11 @@ fn bi_average_row<P: Pixel>(
     let processed = if P::BITS == 8 && offset == 64 && shift == 7 {
         let n = dst.len().min(a.len()).min(b.len());
         // All three slices cover n samples, with u8 output pixels.
-        unsafe { finish_byte_prediction_sse2::<P, 7>(&mut dst[..n], a, Some(b)) }
+        if n >= 16 && crate::cpu_features::have_avx2() {
+            unsafe { finish_byte_prediction_avx2::<P, 7>(&mut dst[..n], a, Some(b)) }
+        } else {
+            unsafe { finish_byte_prediction_sse2::<P, 7>(&mut dst[..n], a, Some(b)) }
+        }
     } else {
         0
     };
@@ -757,6 +1481,64 @@ fn bi_average_row<P: Pixel>(
         let v = x.saturating_add(y).saturating_add(offset) >> shift;
         *o = P::from_i32_clamped(v as i32, bit_depth);
     }
+}
+
+/// AVX2 16-wide rounding and clipping of 14-bit intermediates to byte pixels.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn finish_byte_prediction_avx2<P: Pixel, const SHIFT: i32>(
+    dst: &mut [P],
+    a: &[i16],
+    b: Option<&[i16]>,
+) -> usize {
+    use core::arch::x86_64::*;
+    let offset = _mm256_set1_epi16(1 << (SHIFT - 1));
+    let end = dst.len() & !3;
+    let mut x = 0;
+    while x + 16 <= end {
+        let mut samples = unsafe { _mm256_loadu_si256(a.as_ptr().add(x).cast()) };
+        if let Some(b) = b {
+            samples = _mm256_adds_epi16(samples, unsafe {
+                _mm256_loadu_si256(b.as_ptr().add(x).cast())
+            });
+        }
+        let rounded = _mm256_srai_epi16::<SHIFT>(_mm256_adds_epi16(samples, offset));
+        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(rounded, rounded));
+        unsafe {
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(x).cast(),
+                _mm256_castsi256_si128(packed),
+            );
+        }
+        x += 16;
+    }
+    let offset128 = _mm256_castsi256_si128(offset);
+    while x < end {
+        let wide = x + 8 <= end;
+        let load = |src: &[i16]| {
+            let ptr = unsafe { src.as_ptr().add(x).cast() };
+            if wide {
+                unsafe { _mm_loadu_si128(ptr) }
+            } else {
+                unsafe { _mm_loadl_epi64(ptr) }
+            }
+        };
+        let mut samples = load(a);
+        if let Some(b) = b {
+            samples = _mm_adds_epi16(samples, load(b));
+        }
+        let rounded = _mm_srai_epi16::<SHIFT>(_mm_adds_epi16(samples, offset128));
+        let packed = _mm_packus_epi16(rounded, rounded);
+        let ptr = unsafe { dst.as_mut_ptr().add(x) };
+        if wide {
+            unsafe { _mm_storel_epi64(ptr.cast(), packed) };
+            x += 8;
+        } else {
+            unsafe { ptr.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(packed)) };
+            x += 4;
+        }
+    }
+    end
 }
 
 /// Round 14-bit intermediates to byte pixels and clip with PACKUSWB.
@@ -932,6 +1714,7 @@ fn extend_ref_window<P: Pixel>(
 ///
 /// Generic over `P: Pixel` for multi-bit-depth support.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn mc_luma<P: Pixel>(
     dst: &mut [P],
     dst_stride: usize,
@@ -983,6 +1766,7 @@ pub fn mc_luma<P: Pixel>(
 /// before its shift. Half the memory traffic of i32 and twice the SIMD
 /// lanes in the combine loops.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn mc_luma_i16<P: Pixel>(
     dst: &mut [i16],
     dst_stride: usize,
@@ -1026,6 +1810,7 @@ pub fn mc_luma_i16<P: Pixel>(
 /// Chroma MC producing 14-bit i16 intermediates for bi-prediction /
 /// weighted prediction (see `mc_luma_i16`).
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn mc_chroma_i16<P: Pixel>(
     dst: &mut [i16],
     dst_stride: usize,
@@ -1075,6 +1860,7 @@ pub fn mc_chroma_i16<P: Pixel>(
 ///
 /// Generic over `P: Pixel` for multi-bit-depth support.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn mc_chroma<P: Pixel>(
     dst: &mut [P],
     dst_stride: usize,

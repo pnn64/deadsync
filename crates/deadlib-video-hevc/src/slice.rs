@@ -869,17 +869,18 @@ fn parse_pred_weight_table(
     let chroma_denom = 1i16 << wt.chroma_log2_weight_denom;
 
     // L0 weights.
-    let mut luma_weight_l0_flag: Vec<bool> = Vec::with_capacity(nb_ref_l0 as usize);
-    for _ in 0..nb_ref_l0 {
-        luma_weight_l0_flag.push(r.read_bit()? == 1);
+    let nb_l0 = nb_ref_l0 as usize;
+    let mut luma_weight_l0_flag = [false; MAX_REFS];
+    for flag in luma_weight_l0_flag.iter_mut().take(nb_l0) {
+        *flag = r.read_bit()? == 1;
     }
-    let mut chroma_weight_l0_flag: Vec<bool> = Vec::with_capacity(nb_ref_l0 as usize);
+    let mut chroma_weight_l0_flag = [false; MAX_REFS];
     if chroma_format_idc != 0 {
-        for _ in 0..nb_ref_l0 {
-            chroma_weight_l0_flag.push(r.read_bit()? == 1);
+        for flag in chroma_weight_l0_flag.iter_mut().take(nb_l0) {
+            *flag = r.read_bit()? == 1;
         }
     }
-    for i in 0..nb_ref_l0 as usize {
+    for i in 0..nb_l0 {
         if luma_weight_l0_flag[i] {
             let delta = check(r.read_se()?, 128)? as i16;
             wt.luma_weight_l0[i] = luma_denom.saturating_add(delta);
@@ -888,7 +889,7 @@ fn parse_pred_weight_table(
             wt.luma_weight_l0[i] = luma_denom;
             wt.luma_offset_l0[i] = 0;
         }
-        if chroma_format_idc != 0 && i < chroma_weight_l0_flag.len() && chroma_weight_l0_flag[i] {
+        if chroma_format_idc != 0 && chroma_weight_l0_flag[i] {
             for j in 0..2 {
                 let delta_w = check(r.read_se()?, 128)? as i16;
                 let delta_o = check(r.read_se()?, 4 * half_c)?;
@@ -908,17 +909,18 @@ fn parse_pred_weight_table(
     }
     // L1 weights (B-slice only).
     if slice_type == SliceType::B {
-        let mut luma_weight_l1_flag: Vec<bool> = Vec::with_capacity(nb_ref_l1 as usize);
-        for _ in 0..nb_ref_l1 {
-            luma_weight_l1_flag.push(r.read_bit()? == 1);
+        let nb_l1 = nb_ref_l1 as usize;
+        let mut luma_weight_l1_flag = [false; MAX_REFS];
+        for flag in luma_weight_l1_flag.iter_mut().take(nb_l1) {
+            *flag = r.read_bit()? == 1;
         }
-        let mut chroma_weight_l1_flag: Vec<bool> = Vec::with_capacity(nb_ref_l1 as usize);
+        let mut chroma_weight_l1_flag = [false; MAX_REFS];
         if chroma_format_idc != 0 {
-            for _ in 0..nb_ref_l1 {
-                chroma_weight_l1_flag.push(r.read_bit()? == 1);
+            for flag in chroma_weight_l1_flag.iter_mut().take(nb_l1) {
+                *flag = r.read_bit()? == 1;
             }
         }
-        for i in 0..nb_ref_l1 as usize {
+        for i in 0..nb_l1 {
             if luma_weight_l1_flag[i] {
                 let delta = check(r.read_se()?, 128)? as i16;
                 wt.luma_weight_l1[i] = luma_denom.saturating_add(delta);
@@ -927,8 +929,7 @@ fn parse_pred_weight_table(
                 wt.luma_weight_l1[i] = luma_denom;
                 wt.luma_offset_l1[i] = 0;
             }
-            if chroma_format_idc != 0 && i < chroma_weight_l1_flag.len() && chroma_weight_l1_flag[i]
-            {
+            if chroma_format_idc != 0 && chroma_weight_l1_flag[i] {
                 for j in 0..2 {
                     let delta_w = check(r.read_se()?, 128)? as i16;
                     let delta_o = check(r.read_se()?, 4 * half_c)?;
