@@ -36,7 +36,7 @@ pub fn collapse_song_asset_path(path: &str) -> String {
     collapse_song_asset_path_with(path, false)
 }
 
-fn collapse_song_asset_path_like_itg(path: &str) -> Cow<'_, str> {
+pub(crate) fn collapse_song_asset_path_like_itg(path: &str) -> Cow<'_, str> {
     // Most asset tags already name a normalized file. Keep their bytes borrowed;
     // only the compatibility normalizer needs an owned scratch string.
     let normalized = path.is_empty()
@@ -160,7 +160,50 @@ pub fn resolve_song_path_like_itg(song_dir: &Path, asset_tag: &str) -> Option<Pa
 
 #[must_use]
 pub fn resolve_song_asset_path_like_itg(song_dir: &Path, asset_tag: &str) -> Option<PathBuf> {
-    resolve_song_path_like_itg(song_dir, asset_tag).filter(|path| path.is_file())
+    let asset_tag = asset_tag.trim();
+    if asset_tag.is_empty() {
+        return None;
+    }
+
+    let collapsed = collapse_song_asset_path_like_itg(asset_tag);
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.starts_with('/') {
+        let path = PathBuf::from(collapsed.as_ref());
+        return path.is_file().then_some(path);
+    }
+
+    let direct = song_dir.join(collapsed.as_ref());
+    if let Ok(meta) = fs::metadata(&direct) {
+        return meta.is_file().then_some(direct);
+    }
+
+    let mut path = song_dir.to_path_buf();
+    let mut parts = collapsed
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .peekable();
+    while let Some(part) = parts.next() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            if !path.pop() {
+                return None;
+            }
+            continue;
+        }
+        let next = resolve_song_dir_entry_ci(&path, part).or_else(|| {
+            let next = path.join(part);
+            next.exists().then_some(next)
+        })?;
+        if parts.peek().is_some() && !next.is_dir() {
+            return None;
+        }
+        path = next;
+    }
+    path.is_file().then_some(path)
 }
 
 #[must_use]
@@ -219,7 +262,7 @@ pub fn path_uses_lua_like_itg(path: &Path) -> bool {
     path.is_dir() && (resolve_dir_default_lua_like_itg(path).is_some() || resolve_dir_default_xml(path).is_some())
 }
 
-fn resolve_dir_default_xml(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_dir_default_xml(dir: &Path) -> Option<PathBuf> {
     resolve_song_path_like_itg(dir, "default.xml").filter(|path| path.is_file())
 }
 
@@ -302,6 +345,12 @@ pub fn foreground_media_ext_rank(path: &Path) -> Option<u8> {
             .position(|candidate| ext.eq_ignore_ascii_case(candidate))
             .map(|index| index as u8 + 1)
     }
+}
+
+#[inline]
+pub(crate) fn is_bgchange_movie_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && extension_matches(ext, &BGCHANGE_MOVIE_EXTENSIONS))
 }
 
 #[must_use]
@@ -460,6 +509,12 @@ fn ini_section_keys(text: &str, section: &str) -> HashSet<String> {
         }
     }
     keys
+}
+
+#[inline]
+pub(crate) fn is_song_art_image_name(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && extension_matches(ext, &SONG_ART_EXTENSIONS))
 }
 
 #[must_use]

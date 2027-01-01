@@ -7,12 +7,14 @@ use crate::cache::{
     SerializableSongBackgroundLuaActivation, SerializableSongBackgroundLuaChange, SerializableSongForegroundChange,
     SerializableSongForegroundLuaChange,
 };
+use crate::folder::DirSnapshot;
 use crate::media::{
-    foreground_media_ext_rank, is_bgchange_movie_path, is_mac_resource_fork,
+    foreground_media_ext_rank, is_bgchange_movie_name, is_bgchange_movie_path,
     list_song_dir_rel_entries, path_uses_lua_like_itg, resolve_foreground_media_dir,
     resolve_song_path_like_itg, song_asset_entry_is_file, song_lua_entry_path_like_itg,
 };
-use crate::tags::named_tag_values;
+use crate::tags::{named_tag_values, parse_tag_val, starts_with_ci};
+use deadlib_os::listing::{EntryKind, Listing};
 use deadsync_chart::{SongBackgroundChange, SongBackgroundChangeTarget};
 use rssp::parse::{bgchanges_values, decode_bytes, unescape_tag};
 use std::borrow::Cow;
@@ -49,6 +51,90 @@ fn strip_msd_comments(data: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
+const MEDIA_CHANGE_TAGS: [&[u8]; 5] = [
+    b"#BGCHANGES:",
+    b"#BGCHANGES1:",
+    b"#ANIMATIONS:",
+    b"#BGCHANGES2:",
+    b"#FGCHANGES:",
+];
+
+#[inline]
+fn line_prefix_has_comment(line: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(offset) = deadlib_text::bytes::find2(b'/', b'\\', &line[index..]) {
+        index += offset;
+        if line[index] == b'\\' {
+            index = (index + 2).min(line.len());
+        } else if line.get(index + 1) == Some(&b'/') {
+            return true;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
+#[inline]
+fn has_double_slash(bytes: &[u8]) -> bool {
+    deadlib_text::bytes::find_short(bytes, b"//").is_some()
+}
+
+/// Scans `data` for `tags` without copying the file to strip MSD comments.
+/// Returns `None` if a matching tag's value (or unterminated tail) contains
+/// `//`, letting the caller fall back to `strip_msd_comments`.
+fn scan_comment_aware_tags<'a>(data: &'a [u8], tags: &[&[u8]]) -> Option<Vec<(usize, &'a [u8])>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let Some(rel) = deadlib_text::bytes::find(b'#', &data[pos..]) else {
+            break;
+        };
+        pos += rel;
+        if pos > 0 && data[pos - 1] != b'\n' {
+            let line_start =
+                deadlib_text::bytes::rfind(b'\n', &data[..pos]).map_or(0, |nl| nl + 1);
+            if line_prefix_has_comment(&data[line_start..pos]) {
+                pos = deadlib_text::bytes::find(b'\n', &data[pos..])
+                    .map_or(data.len(), |nl| pos + nl + 1);
+                continue;
+            }
+        }
+        let slice = &data[pos..];
+        let Some(tag_index) = tags.iter().position(|tag| starts_with_ci(slice, tag)) else {
+            pos += 1;
+            continue;
+        };
+        let tag_len = tags[tag_index].len();
+        if let Some((value, advance)) = parse_tag_val(slice, tag_len, true) {
+            if has_double_slash(value) {
+                return None;
+            }
+            out.push((tag_index, value));
+            pos += advance;
+        } else {
+            if has_double_slash(&slice[tag_len..]) {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    Some(out)
+}
+
+#[inline]
+fn raw_bgchange_value_has_content(raw: &[u8]) -> bool {
+    let mut i = 0;
+    while i < raw.len() {
+        match raw.get(i..) {
+            Some([b'\r', b'\n', ..]) => i += 2,
+            Some([b'\n', ..]) => i += 1,
+            _ => return true,
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct MediaChangeValues<'a> {
     background: [Vec<&'a [u8]>; 2],
@@ -56,11 +142,21 @@ struct MediaChangeValues<'a> {
 }
 
 impl<'a> MediaChangeValues<'a> {
+    fn from_pairs(pairs: Vec<(usize, &'a [u8])>) -> Self {
+        let mut values = Self::default();
+        for (tag, value) in pairs {
+            match tag {
+                0..=2 => values.background[0].push(value),
+                3 => values.background[1].push(value),
+                _ => values.foreground.push(value),
+            }
+        }
+        values
+    }
+
     fn read(data: &'a [u8]) -> Self {
         let mut values = Self::default();
-        let mut tags = named_tag_values(data, &[
-            b"#BGCHANGES:", b"#BGCHANGES1:", b"#ANIMATIONS:", b"#BGCHANGES2:", b"#FGCHANGES:",
-        ]);
+        let mut tags = named_tag_values(data, &MEDIA_CHANGE_TAGS);
         while let Some((tag, value)) = tags.next_with_tag() {
             match tag {
                 0..=2 => values.background[0].push(value),
@@ -70,6 +166,21 @@ impl<'a> MediaChangeValues<'a> {
         }
         values
     }
+
+    fn has_any_content(&self) -> bool {
+        self.background[0]
+            .iter()
+            .chain(&self.background[1])
+            .chain(&self.foreground)
+            .any(|raw| raw_bgchange_value_has_content(raw))
+    }
+
+    fn has_background_content(&self) -> bool {
+        self.background[0]
+            .iter()
+            .chain(&self.background[1])
+            .any(|raw| raw_bgchange_value_has_content(raw))
+    }
 }
 
 pub(crate) struct SongChanges {
@@ -78,24 +189,41 @@ pub(crate) struct SongChanges {
     pub foreground: ForegroundChangeSets,
 }
 
-pub(crate) fn resolve_song_changes(
+pub(crate) fn resolve_song_changes_in(
     song_dir: &Path,
+    dir_snapshot: Option<DirSnapshot<'_>>,
     simfile_data: &[u8],
     background_tag: &str,
     options: &crate::song::ParseSongOptions,
 ) -> SongChanges {
-    let clean = strip_msd_comments(simfile_data);
-    let values = MediaChangeValues::read(&clean);
-    let entries = list_song_dir_rel_entries(song_dir);
+    let mut stripped_storage = None;
+    let values = match scan_comment_aware_tags(simfile_data, &MEDIA_CHANGE_TAGS) {
+        Some(pairs) => MediaChangeValues::from_pairs(pairs),
+        None => {
+            let clean: &[u8] = stripped_storage.insert(strip_msd_comments(simfile_data));
+            MediaChangeValues::read(clean)
+        }
+    };
+    let entries = if values.has_any_content() {
+        match dir_snapshot {
+            Some(snap) => snap.list_song_dir_rel_entries(),
+            None => list_song_dir_rel_entries(song_dir),
+        }
+    } else {
+        Vec::new()
+    };
     let background_lua = background_lua_from_values(
-        song_dir, background_tag, &entries, &values.background,
+        song_dir,
+        dir_snapshot,
+        background_tag,
+        &entries,
+        &values.background,
     );
-    let foreground = foreground_from_values(
-        song_dir, values.foreground.into_iter(), &entries, true, true,
-    );
+    let foreground = foreground_from_values(song_dir, values.foreground, &entries, true, true);
     let background = std::array::from_fn(|layer| {
         resolve_background_changes_from_values(
             song_dir,
+            dir_snapshot,
             values.background[layer].iter().copied(),
             &entries,
             &options.song_movie_roots,
@@ -104,7 +232,11 @@ pub(crate) fn resolve_song_changes(
             layer == 1,
         )
     });
-    SongChanges { background, background_lua, foreground }
+    SongChanges {
+        background,
+        background_lua,
+        foreground,
+    }
 }
 
 #[must_use]
@@ -114,20 +246,21 @@ pub fn simfile_uses_lua(song_dir: &Path, simfile_data: &[u8], background_tag: &s
     {
         return true;
     }
-    let clean = strip_msd_comments(simfile_data);
-    let simfile_data = clean.as_ref();
+    let mut stripped_storage = None;
+    let values = match scan_comment_aware_tags(simfile_data, &MEDIA_CHANGE_TAGS) {
+        Some(pairs) => MediaChangeValues::from_pairs(pairs),
+        None => {
+            let clean: &[u8] = stripped_storage.insert(strip_msd_comments(simfile_data));
+            MediaChangeValues::read(clean)
+        }
+    };
+    if !values.has_any_content() {
+        return false;
+    }
     let entries = list_song_dir_rel_entries(song_dir);
-    bgchange_values_use_lua(song_dir, bgchanges_values(simfile_data), &entries)
-        || bgchange_values_use_lua(
-            song_dir,
-            named_tag_values(simfile_data, &[b"#BGCHANGES2:"]),
-            &entries,
-        )
-        || bgchange_values_use_lua(
-            song_dir,
-            named_tag_values(simfile_data, &[b"#FGCHANGES:"]),
-            &entries,
-        )
+    bgchange_values_use_lua(song_dir, values.background[0].iter().copied(), &entries)
+        || bgchange_values_use_lua(song_dir, values.background[1].iter().copied(), &entries)
+        || bgchange_values_use_lua(song_dir, values.foreground.iter().copied(), &entries)
 }
 
 #[must_use]
@@ -159,13 +292,26 @@ fn extract_foreground_change_sets_with(
     include_media: bool,
     include_lua: bool,
 ) -> ForegroundChangeSets {
-    let clean = strip_msd_comments(simfile_data);
-    let simfile_data = clean.as_ref();
+    let mut stripped_storage = None;
+    let raw_values: Vec<&[u8]> = match scan_comment_aware_tags(simfile_data, &[b"#FGCHANGES:"]) {
+        Some(pairs) => pairs.into_iter().map(|(_, value)| value).collect(),
+        None => {
+            let clean: &[u8] = stripped_storage.insert(strip_msd_comments(simfile_data));
+            named_tag_values(clean, &[b"#FGCHANGES:"]).collect()
+        }
+    };
+    if !raw_values
+        .iter()
+        .any(|raw| raw_bgchange_value_has_content(raw))
+    {
+        return ForegroundChangeSets {
+            media: Vec::new(),
+            lua: Vec::new(),
+            uses_lua: false,
+        };
+    }
     let entries = list_song_dir_rel_entries(song_dir);
-    foreground_from_values(
-        song_dir, named_tag_values(simfile_data, &[b"#FGCHANGES:"]), &entries,
-        include_media, include_lua,
-    )
+    foreground_from_values(song_dir, raw_values, &entries, include_media, include_lua)
 }
 
 fn foreground_from_values<'a>(
@@ -256,23 +402,34 @@ pub fn extract_background_lua_change_set(
     simfile_data: &[u8],
     background_tag: &str,
 ) -> BackgroundLuaChangeSet {
-    let clean = strip_msd_comments(simfile_data);
-    let values = MediaChangeValues::read(&clean);
-    let entries = list_song_dir_rel_entries(song_dir);
-    background_lua_from_values(song_dir, background_tag, &entries, &values.background)
+    let mut stripped_storage = None;
+    let values = match scan_comment_aware_tags(simfile_data, &MEDIA_CHANGE_TAGS) {
+        Some(pairs) => MediaChangeValues::from_pairs(pairs),
+        None => {
+            let clean: &[u8] = stripped_storage.insert(strip_msd_comments(simfile_data));
+            MediaChangeValues::read(clean)
+        }
+    };
+    let entries = if values.has_background_content() {
+        list_song_dir_rel_entries(song_dir)
+    } else {
+        Vec::new()
+    };
+    background_lua_from_values(song_dir, None, background_tag, &entries, &values.background)
 }
 
 fn background_lua_from_values(
     song_dir: &Path,
+    dir_snapshot: Option<DirSnapshot<'_>>,
     background_tag: &str,
     entries: &[String],
     layers: &[Vec<&[u8]>; 2],
 ) -> BackgroundLuaChangeSet {
     let mut layer_1 = Vec::new();
     let mut uses_lua = false;
-    let mut push_change = |start_beat: f32, path: PathBuf| {
+    let mut push_change = |start_beat: f32, path: PathBuf, is_dir: bool| {
         let resolved = song_lua_entry_path_like_itg(path.clone());
-        let source = actor_entry_source(&path, resolved.as_path(), path.is_dir());
+        let source = actor_entry_source(&path, resolved.as_path(), is_dir);
         let path = resolved;
         layer_1.push(([String::new(), "-songbackground-".to_owned(), String::new(), String::new(), String::new()], SerializableSongBackgroundLuaChange {
             start_beat,
@@ -285,11 +442,18 @@ fn background_lua_from_values(
         }));
     };
 
-    if let Some(path) = resolve_song_path_like_itg(song_dir, background_tag)
-        .filter(|path| path_uses_lua_like_itg(path))
-    {
+    let background_lua = match dir_snapshot {
+        Some(snap) => snap.resolve_background_lua_tag(background_tag),
+        None => resolve_song_path_like_itg(song_dir, background_tag)
+            .filter(|path| path_uses_lua_like_itg(path))
+            .map(|path| {
+                let is_dir = path.is_dir();
+                (path, is_dir)
+            }),
+    };
+    if let Some((path, is_dir)) = background_lua {
         uses_lua = true;
-        push_change(0.0, path);
+        push_change(0.0, path, is_dir);
     }
 
     uses_lua |= append_background_lua_changes(
@@ -433,11 +597,28 @@ pub fn resolve_background_changes_from_roots(
     song_movie_roots: &[PathBuf],
     random_movie_roots: &[PathBuf],
 ) -> Vec<SongBackgroundChange> {
-    let clean = strip_msd_comments(simfile_data);
+    const LAYER1_TAGS: [&[u8]; 3] = [b"#BGCHANGES:", b"#BGCHANGES1:", b"#ANIMATIONS:"];
+    let mut stripped_storage = None;
+    let raw_values: Vec<&[u8]> = match scan_comment_aware_tags(simfile_data, &LAYER1_TAGS) {
+        Some(pairs) => pairs.into_iter().map(|(_, value)| value).collect(),
+        None => {
+            let clean: &[u8] = stripped_storage.insert(strip_msd_comments(simfile_data));
+            bgchanges_values(clean).collect()
+        }
+    };
+    let entries = if raw_values
+        .iter()
+        .any(|raw| raw_bgchange_value_has_content(raw))
+    {
+        list_song_dir_rel_entries(song_dir)
+    } else {
+        Vec::new()
+    };
     resolve_background_changes_from_values(
         song_dir,
-        bgchanges_values(clean.as_ref()),
-        &list_song_dir_rel_entries(song_dir),
+        None,
+        raw_values,
+        &entries,
         song_movie_roots,
         random_movie_roots,
         &[],
@@ -453,10 +634,24 @@ pub fn resolve_background_layer2_changes_from_roots(
     random_movie_roots: &[PathBuf],
     bg_animation_roots: &[PathBuf],
 ) -> Vec<SongBackgroundChange> {
-    let clean = strip_msd_comments(simfile_data);
+    let mut stripped_storage = None;
+    let raw_values: Vec<&[u8]> = match scan_comment_aware_tags(simfile_data, &[b"#BGCHANGES2:"]) {
+        Some(pairs) => pairs.into_iter().map(|(_, value)| value).collect(),
+        None => {
+            let clean: &[u8] = stripped_storage.insert(strip_msd_comments(simfile_data));
+            named_tag_values(clean, &[b"#BGCHANGES2:"]).collect()
+        }
+    };
+    if !raw_values
+        .iter()
+        .any(|raw| raw_bgchange_value_has_content(raw))
+    {
+        return Vec::new();
+    }
     resolve_background_changes_from_values(
         song_dir,
-        named_tag_values(clean.as_ref(), &[b"#BGCHANGES2:"]),
+        None,
+        raw_values,
         &list_song_dir_rel_entries(song_dir),
         song_movie_roots,
         random_movie_roots,
@@ -465,8 +660,10 @@ pub fn resolve_background_layer2_changes_from_roots(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_background_changes_from_values<'a>(
     song_dir: &Path,
+    dir_snapshot: Option<DirSnapshot<'_>>,
     values: impl IntoIterator<Item = &'a [u8]>,
     entries: &[String],
     song_movie_roots: &[PathBuf],
@@ -510,19 +707,25 @@ fn resolve_background_changes_from_values<'a>(
         blocks_beat_zero,
         has_any_file,
     } = summarize_bgchange_fallbacks(&out);
-    let mut movies = list_bgchange_song_movies(song_dir);
-    if movies.len() == 1 && !has_explicit_movie {
-        let movie = movies.pop().unwrap();
+    let needs_fallback_movie = !has_explicit_movie
+        && if saw_no_song_bg {
+            beat_zero_still_ix.is_some() || !blocks_beat_zero
+        } else {
+            !has_any_file && !blocks_beat_zero
+        };
+    if needs_fallback_movie
+        && let Some(movie) = single_bgchange_song_movie(song_dir, dir_snapshot)
+    {
         if saw_no_song_bg {
             if let Some(ix) = beat_zero_still_ix {
                 out[ix].target = SongBackgroundChangeTarget::File(movie);
-            } else if !blocks_beat_zero {
+            } else {
                 out.push(SongBackgroundChange::new(
                     0.0,
                     SongBackgroundChangeTarget::File(movie),
                 ));
             }
-        } else if !has_any_file && !blocks_beat_zero {
+        } else {
             out.push(SongBackgroundChange::new(
                 0.0,
                 SongBackgroundChangeTarget::File(movie),
@@ -710,26 +913,99 @@ fn song_group_name(song_dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn list_bgchange_song_movies(song_dir: &Path) -> Vec<PathBuf> {
+fn single_bgchange_song_movie(
+    song_dir: &Path,
+    dir_snapshot: Option<DirSnapshot<'_>>,
+) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    if let Some(snap) = dir_snapshot {
+        for (name, kind) in snap.iter() {
+            if name.starts_with("._") || !is_bgchange_movie_name(name) {
+                continue;
+            }
+            let path = match kind {
+                EntryKind::File => song_dir.join(name),
+                EntryKind::Folder => continue,
+                EntryKind::Other => {
+                    let path = song_dir.join(name);
+                    if !path.is_file() {
+                        continue;
+                    }
+                    path
+                }
+            };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(path);
+        }
+        return found;
+    }
+
+    if let Ok(mut listing) = Listing::open(song_dir) {
+        let mut name = String::new();
+        while let Some(entry) = listing.next_entry() {
+            let Ok(entry) = entry else { continue };
+            name.clear();
+            let is_movie_file = if entry.push_name(&mut name) {
+                !name.starts_with("._") && is_bgchange_movie_name(&name)
+            } else {
+                let os_name = entry.file_name();
+                !os_name.as_encoded_bytes().starts_with(b"._")
+                    && is_bgchange_movie_path(Path::new(&os_name))
+            };
+            if !is_movie_file {
+                continue;
+            }
+            let path = match entry.kind() {
+                EntryKind::File => {
+                    if !name.is_empty() {
+                        song_dir.join(&name)
+                    } else {
+                        song_dir.join(entry.file_name())
+                    }
+                }
+                EntryKind::Folder => continue,
+                EntryKind::Other => {
+                    let path = if !name.is_empty() {
+                        song_dir.join(&name)
+                    } else {
+                        song_dir.join(entry.file_name())
+                    };
+                    if !path.is_file() {
+                        continue;
+                    }
+                    path
+                }
+            };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(path);
+        }
+        return found;
+    }
+
     let Ok(read_dir) = std::fs::read_dir(song_dir) else {
-        return Vec::new();
+        return None;
     };
-    let mut files = read_dir
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            (!is_mac_resource_fork(&path)
-                && is_bgchange_movie_path(&path)
-                && song_asset_entry_is_file(&entry, &path))
-            .then_some(path)
-        })
-        .collect::<Vec<_>>();
-    files.sort_by_cached_key(|path| {
-        path.file_name()
-            .map(|name| name.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default()
-    });
-    files
+    for entry in read_dir.flatten() {
+        let file_name = entry.file_name();
+        if file_name.as_encoded_bytes().starts_with(b"._")
+            || !is_bgchange_movie_path(Path::new(&file_name))
+        {
+            continue;
+        }
+        let path = entry.path();
+        if !song_asset_entry_is_file(&entry, &path) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(path);
+    }
+    found
 }
 
 fn upsert_background_change(
@@ -1260,6 +1536,49 @@ mod tests {
             &changes[0].target,
             SongBackgroundChangeTarget::Animation(name) if name == "white flash"
         ));
+    }
+
+    #[test]
+    fn comment_aware_tag_scan_matches_strip_msd_comments() {
+        let cases: &[&[u8]] = &[
+            b"#TITLE:Plain;\n#BGCHANGES:;\n#NOTES:\n// measure 0\n1000\n,\n// measure 1\n0100\n;",
+            b"// #BGCHANGES:0=ignored.png=1;\n#BGCHANGES:4=real.png=1;\n// tail",
+            b"#TITLE:a\\/\\/b;#BGCHANGES:0=ok.png=1; // #FGCHANGES:0=nope.lua=1;\n#FGCHANGES:2=yes.lua=1;",
+            b"#BGCHANGES:0=a.png=1 // ; commented semi\n,4=b.png=1;",
+            b"#BGCHANGES:0=a.png=1\n// comment between\n#FGCHANGES:1=f.lua=1;",
+            b"#TITLE:backslash_eol\\\n// #BGCHANGES:0=ignored2.png=1;\n#BGCHANGES2:8=l2.png=1;",
+            b"#BGCHANGES:0=sub/dir/pic.png=1;",
+            b"#ANIMATIONS:0=anim.png=1;#BGCHANGES1:4=bg1.png=1;",
+        ];
+        for &case in cases {
+            let expected: Vec<(usize, Vec<u8>)> = {
+                let clean = strip_msd_comments(case);
+                let mut tags = named_tag_values(clean.as_ref(), &MEDIA_CHANGE_TAGS);
+                let mut out = Vec::new();
+                while let Some((idx, val)) = tags.next_with_tag() {
+                    out.push((idx, val.to_vec()));
+                }
+                out
+            };
+            let actual: Vec<(usize, Vec<u8>)> = match scan_comment_aware_tags(case, &MEDIA_CHANGE_TAGS) {
+                Some(pairs) => pairs.into_iter().map(|(i, v)| (i, v.to_vec())).collect(),
+                None => {
+                    let clean = strip_msd_comments(case);
+                    let mut tags = named_tag_values(clean.as_ref(), &MEDIA_CHANGE_TAGS);
+                    let mut out = Vec::new();
+                    while let Some((idx, val)) = tags.next_with_tag() {
+                        out.push((idx, val.to_vec()));
+                    }
+                    out
+                }
+            };
+            assert_eq!(actual, expected, "mismatch for {:?}", String::from_utf8_lossy(case));
+        }
+        // Confirm plain simfile with measure comments takes the zero-copy fast path.
+        assert!(scan_comment_aware_tags(cases[0], &MEDIA_CHANGE_TAGS).is_some());
+        assert!(scan_comment_aware_tags(cases[1], &MEDIA_CHANGE_TAGS).is_some());
+        assert!(scan_comment_aware_tags(cases[2], &MEDIA_CHANGE_TAGS).is_some());
+        assert!(scan_comment_aware_tags(cases[6], &MEDIA_CHANGE_TAGS).is_some());
     }
 
     fn test_dir(name: &str) -> PathBuf {

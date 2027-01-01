@@ -23,7 +23,8 @@ use std::time::Instant;
 
 use crate::folder::{FolderEntries, SongFolder};
 use crate::song::{
-    ParseSongOptions, SongAnalyzer, SongParseScratch, parse_song_data_file, parse_song_data_file_in,
+    ParseSongOptions, SongAnalyzer, SongParseScratch, parse_song_data_file,
+    parse_song_file_in_with_dir,
 };
 
 // Rebuild cached measure times and song bounds with the corrected clock origin.
@@ -631,6 +632,18 @@ impl From<&TimingSegments> for CachedTimingSegments {
 }
 
 impl CachedTimingSegments {
+    fn elapsed_segments_eq(&self, other: &Self) -> bool {
+        self.beat0_offset_adjust.to_bits() == other.beat0_offset_adjust.to_bits()
+            && pairs_bits_eq(&self.bpms, &other.bpms)
+            && pairs_bits_eq(&self.stops, &other.stops)
+            && pairs_bits_eq(&self.delays, &other.delays)
+            && pairs_bits_eq(&self.warps, &other.warps)
+    }
+
+    fn meta_segments_eq(&self, other: &Self) -> bool {
+        self.elapsed_segments_eq(other) && pairs_bits_eq(&self.fakes, &other.fakes)
+    }
+
     // Song bounds query elapsed time only. Leave unrelated tables empty instead
     // of cloning them and building visual runtime caches that are discarded.
     #[inline(never)]
@@ -1018,6 +1031,14 @@ bincode::wire_struct! {
     }
 }
 
+fn pairs_bits_eq(left: &[(f32, f32)], right: &[(f32, f32)]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(&(a0, a1), &(b0, b1))| a0.to_bits() == b0.to_bits() && a1.to_bits() == b1.to_bits())
+}
+
 /// Cache note endpoints before catalog preferences; fallback zero is not a note.
 pub fn update_precise_song_bounds(song: &mut SerializableSongData) {
     let has_non_edit = song
@@ -1029,7 +1050,8 @@ pub fn update_precise_song_bounds(song: &mut SerializableSongData) {
     // then extends it for later notes. It is an absolute music second, not a beat.
     let mut last = song.last_second_hint;
     let mut note_last = f32::NEG_INFINITY;
-    for chart in &song.charts {
+    let mut cached_timing: Option<(usize, TimingData)> = None;
+    for (chart_index, chart) in song.charts.iter().enumerate() {
         if !song_length_chart_candidate(chart, has_non_edit) {
             continue;
         }
@@ -1058,10 +1080,19 @@ pub fn update_precise_song_bounds(song: &mut SerializableSongData) {
         let Some(beat) = chart.row_to_beat.get(row).copied() else {
             continue;
         };
-        let timing_segments = chart.timing_segments.elapsed_time_segments();
-        // Only the two resolved beats are queried; this temporary timing does
-        // not need its own copy of the chart's full row table.
-        let timing = TimingData::from_segments(-chart.offset, 0.0, &timing_segments, &[]);
+        let reuse = cached_timing.as_ref().is_some_and(|(prev_ix, _)| {
+            let prev = &song.charts[*prev_ix];
+            prev.offset.to_bits() == chart.offset.to_bits()
+                && prev.timing_segments.elapsed_segments_eq(&chart.timing_segments)
+        });
+        if !reuse {
+            let timing_segments = chart.timing_segments.elapsed_time_segments();
+            // Only the two resolved beats are queried; this temporary timing does
+            // not need its own copy of the chart's full row table.
+            let timing = TimingData::from_segments(-chart.offset, 0.0, &timing_segments, &[]);
+            cached_timing = Some((chart_index, timing));
+        }
+        let timing = &cached_timing.as_ref().unwrap().1;
         let first_sec = timing.get_time_for_beat(first_beat);
         if first_sec.is_finite() {
             first = first.min(first_sec);
@@ -1215,7 +1246,7 @@ bincode::wire_struct! {
         simple_breakdown: &'a str,
         total_measures: usize,
         measure_nps_vec: &'a [f64],
-        measure_seconds_vec: Vec<f32>,
+        measure_seconds_vec: &'a [f32],
         first_second: f32,
         has_note_data: bool,
         has_chart_attacks: bool,
@@ -1229,9 +1260,15 @@ bincode::wire_struct! {
     }
 }
 
-struct BorrowedCachedCharts<'a> {
-    charts: &'a [SerializableChartData],
-    global_offset_seconds: f32,
+enum BorrowedCachedCharts<'a> {
+    Compute {
+        charts: &'a [SerializableChartData],
+        global_offset_seconds: f32,
+    },
+    Precomputed {
+        charts: &'a [SerializableChartData],
+        computed: &'a [ComputedCachedChartMeta],
+    },
 }
 
 impl Encode for BorrowedCachedCharts<'_> {
@@ -1240,9 +1277,31 @@ impl Encode for BorrowedCachedCharts<'_> {
         encoder: &mut E,
     ) -> Result<(), bincode::error::EncodeError> {
         // Match Vec's length prefix and order without retaining computed metadata.
-        (self.charts.len() as u64).encode(encoder)?;
-        for chart in self.charts {
-            BorrowedCachedChartMeta::new(chart, self.global_offset_seconds).encode(encoder)?;
+        match self {
+            Self::Compute {
+                charts,
+                global_offset_seconds,
+            } => {
+                (charts.len() as u64).encode(encoder)?;
+                let mut cached_timing: Option<(usize, TimingData)> = None;
+                for (index, chart) in charts.iter().enumerate() {
+                    let timing = reuse_or_build_meta_timing(
+                        charts,
+                        index,
+                        *global_offset_seconds,
+                        &mut cached_timing,
+                    );
+                    let computed = compute_cached_chart_meta_with_timing(chart, timing);
+                    BorrowedCachedChartMeta::from_computed(chart, &computed).encode(encoder)?;
+                }
+            }
+            Self::Precomputed { charts, computed } => {
+                debug_assert_eq!(charts.len(), computed.len());
+                (charts.len() as u64).encode(encoder)?;
+                for (chart, meta) in charts.iter().zip(*computed) {
+                    BorrowedCachedChartMeta::from_computed(chart, meta).encode(encoder)?;
+                }
+            }
         }
         Ok(())
     }
@@ -1550,25 +1609,14 @@ pub fn build_chart_radar_numerators(notes: &[CachedParsedNote], row_to_beat: &[f
 }
 
 pub fn build_chart_meta(chart: SerializableChartData, global_offset_seconds: f32) -> ChartData {
-    let radar_numerators = build_chart_radar_numerators(&chart.parsed_notes, &chart.row_to_beat);
-    // Metadata never queries visual modifiers; discard them before conversion.
-    let timing_segments: TimingSegments = CachedTimingSegments {
-        speeds: Vec::new(),
-        scrolls: Vec::new(),
-        ..chart.timing_segments
-    }
-    .into();
-    // Totals borrow the source row table below; the temporary timing only
-    // answers beat-based queries and need not copy that potentially large table.
-    let timing =
-        TimingData::from_segments(-chart.offset, global_offset_seconds, &timing_segments, &[]);
-    let (possible_grade_points, holds_total, rolls_total, mines_total) =
-        build_chart_totals_with_rows(&chart.parsed_notes, &timing, |row| {
-            chart.row_to_beat.get(row).copied()
-        });
-    let first_second = 0.0_f32.min(timing.get_time_for_beat(0.0));
-    let measure_seconds_vec = build_measure_seconds(&timing, chart.measure_nps_vec.len());
-    let has_chart_attacks = chart_has_attacks(chart.chart_attacks.as_deref());
+    let computed = compute_cached_chart_meta(&chart, global_offset_seconds);
+    build_chart_meta_with_computed(chart, computed)
+}
+
+fn build_chart_meta_with_computed(
+    chart: SerializableChartData,
+    computed: ComputedCachedChartMeta,
+) -> ChartData {
     ChartData {
         chart_type: chart.chart_type,
         difficulty: chart.difficulty,
@@ -1580,7 +1628,7 @@ pub fn build_chart_meta(chart: SerializableChartData, global_offset_seconds: f32
         music_path: chart.music_path.map(PathBuf::from),
         short_hash: chart.short_hash,
         stats: chart.stats.into(),
-        radar_numerators,
+        radar_numerators: computed.radar_numerators,
         tech_counts: chart.tech_counts.into(),
         mines_nonfake: chart.mines_nonfake,
         stamina_counts: chart.stamina_counts.into(),
@@ -1596,14 +1644,14 @@ pub fn build_chart_meta(chart: SerializableChartData, global_offset_seconds: f32
         simple_breakdown: chart.simple_breakdown,
         total_measures: chart.total_measures,
         measure_nps_vec: chart.measure_nps_vec,
-        measure_seconds_vec,
-        first_second,
-        has_note_data: !chart.notes.is_empty(),
-        has_chart_attacks,
-        possible_grade_points,
-        holds_total,
-        rolls_total,
-        mines_total,
+        measure_seconds_vec: computed.measure_seconds_vec,
+        first_second: computed.first_second,
+        has_note_data: computed.has_note_data,
+        has_chart_attacks: computed.has_chart_attacks,
+        possible_grade_points: computed.possible_grade_points,
+        holds_total: computed.holds_total,
+        rolls_total: computed.rolls_total,
+        mines_total: computed.mines_total,
         display_bpm: chart.display_bpm.map(Into::into),
         min_bpm: chart.min_bpm,
         max_bpm: chart.max_bpm,
@@ -1627,7 +1675,7 @@ pub fn build_cached_chart_meta(
         music_path: chart.music_path.clone(),
         short_hash: chart.short_hash.clone(),
         stats: chart.stats.clone(),
-        radar_numerators: build_chart_radar_numerators(&chart.parsed_notes, &chart.row_to_beat),
+        radar_numerators: computed.radar_numerators,
         tech_counts: chart.tech_counts,
         mines_nonfake: chart.mines_nonfake,
         stamina_counts: chart.stamina_counts,
@@ -1658,6 +1706,7 @@ pub fn build_cached_chart_meta(
 }
 
 struct ComputedCachedChartMeta {
+    radar_numerators: [f32; 5],
     measure_seconds_vec: Vec<f32>,
     first_second: f32,
     has_note_data: bool,
@@ -1668,10 +1717,7 @@ struct ComputedCachedChartMeta {
     mines_total: u32,
 }
 
-fn compute_cached_chart_meta(
-    chart: &SerializableChartData,
-    global_offset_seconds: f32,
-) -> ComputedCachedChartMeta {
+fn build_meta_timing(chart: &SerializableChartData, global_offset_seconds: f32) -> TimingData {
     // Metadata needs elapsed time and judgability, not visual speed/scroll
     // caches or signature/tick/combo tables. Retain fakes for chart totals.
     let mut timing_segments = chart.timing_segments.elapsed_time_segments();
@@ -1682,15 +1728,48 @@ fn compute_cached_chart_meta(
         .map(|&(beat, length)| FakeSegment { beat, length })
         .collect();
     // Keep the row table borrowed for totals instead of cloning it into timing.
-    let timing =
-        TimingData::from_segments(-chart.offset, global_offset_seconds, &timing_segments, &[]);
+    TimingData::from_segments(-chart.offset, global_offset_seconds, &timing_segments, &[])
+}
+
+fn reuse_or_build_meta_timing<'a>(
+    charts: &[SerializableChartData],
+    index: usize,
+    global_offset_seconds: f32,
+    cached: &'a mut Option<(usize, TimingData)>,
+) -> &'a TimingData {
+    let chart = &charts[index];
+    let reuse = cached.as_ref().is_some_and(|(prev_ix, _)| {
+        let prev = &charts[*prev_ix];
+        prev.offset.to_bits() == chart.offset.to_bits()
+            && prev.timing_segments.meta_segments_eq(&chart.timing_segments)
+    });
+    if !reuse {
+        *cached = Some((index, build_meta_timing(chart, global_offset_seconds)));
+    }
+    &cached.as_ref().unwrap().1
+}
+
+fn compute_cached_chart_meta(
+    chart: &SerializableChartData,
+    global_offset_seconds: f32,
+) -> ComputedCachedChartMeta {
+    let timing = build_meta_timing(chart, global_offset_seconds);
+    compute_cached_chart_meta_with_timing(chart, &timing)
+}
+
+fn compute_cached_chart_meta_with_timing(
+    chart: &SerializableChartData,
+    timing: &TimingData,
+) -> ComputedCachedChartMeta {
+    let radar_numerators = build_chart_radar_numerators(&chart.parsed_notes, &chart.row_to_beat);
     let (possible_grade_points, holds_total, rolls_total, mines_total) =
-        build_chart_totals_with_rows(&chart.parsed_notes, &timing, |row| {
+        build_chart_totals_with_rows(&chart.parsed_notes, timing, |row| {
             chart.row_to_beat.get(row).copied()
         });
     let first_second = 0.0_f32.min(timing.get_time_for_beat(0.0));
-    let measure_seconds_vec = build_measure_seconds(&timing, chart.measure_nps_vec.len());
+    let measure_seconds_vec = build_measure_seconds(timing, chart.measure_nps_vec.len());
     ComputedCachedChartMeta {
+        radar_numerators,
         measure_seconds_vec,
         first_second,
         has_note_data: !chart.notes.is_empty(),
@@ -1702,9 +1781,22 @@ fn compute_cached_chart_meta(
     }
 }
 
+fn compute_all_chart_metas(
+    charts: &[SerializableChartData],
+    global_offset_seconds: f32,
+) -> Vec<ComputedCachedChartMeta> {
+    let mut cached_timing: Option<(usize, TimingData)> = None;
+    let mut out = Vec::with_capacity(charts.len());
+    for index in 0..charts.len() {
+        let timing =
+            reuse_or_build_meta_timing(charts, index, global_offset_seconds, &mut cached_timing);
+        out.push(compute_cached_chart_meta_with_timing(&charts[index], timing));
+    }
+    out
+}
+
 impl<'a> BorrowedCachedChartMeta<'a> {
-    fn new(chart: &'a SerializableChartData, global_offset_seconds: f32) -> Self {
-        let computed = compute_cached_chart_meta(chart, global_offset_seconds);
+    fn from_computed(chart: &'a SerializableChartData, computed: &'a ComputedCachedChartMeta) -> Self {
         Self {
             chart_type: &chart.chart_type,
             difficulty: &chart.difficulty,
@@ -1716,7 +1808,7 @@ impl<'a> BorrowedCachedChartMeta<'a> {
             music_path: chart.music_path.as_deref(),
             short_hash: &chart.short_hash,
             stats: &chart.stats,
-            radar_numerators: build_chart_radar_numerators(&chart.parsed_notes, &chart.row_to_beat),
+            radar_numerators: computed.radar_numerators,
             tech_counts: chart.tech_counts,
             mines_nonfake: chart.mines_nonfake,
             stamina_counts: chart.stamina_counts,
@@ -1732,7 +1824,7 @@ impl<'a> BorrowedCachedChartMeta<'a> {
             simple_breakdown: &chart.simple_breakdown,
             total_measures: chart.total_measures,
             measure_nps_vec: &chart.measure_nps_vec,
-            measure_seconds_vec: computed.measure_seconds_vec,
+            measure_seconds_vec: &computed.measure_seconds_vec,
             first_second: computed.first_second,
             has_note_data: computed.has_note_data,
             has_chart_attacks: computed.has_chart_attacks,
@@ -1865,6 +1957,14 @@ fn take_requested_gameplay_charts(
 }
 
 pub fn build_song_meta(song: SerializableSongData, global_offset_seconds: f32) -> SongData {
+    let computed = compute_all_chart_metas(&song.charts, global_offset_seconds);
+    build_song_meta_with_computed(song, computed)
+}
+
+fn build_song_meta_with_computed(
+    song: SerializableSongData,
+    computed: Vec<ComputedCachedChartMeta>,
+) -> SongData {
     SongData {
         simfile_path: PathBuf::from(song.simfile_path),
         title: song.title,
@@ -1924,7 +2024,8 @@ pub fn build_song_meta(song: SerializableSongData, global_offset_seconds: f32) -
         charts: song
             .charts
             .into_iter()
-            .map(|chart| build_chart_meta(chart, global_offset_seconds))
+            .zip(computed)
+            .map(|(chart, meta)| build_chart_meta_with_computed(chart, meta))
             .collect(),
     }
 }
@@ -1978,7 +2079,7 @@ pub fn build_cached_song_meta(
 }
 
 impl<'a> BorrowedCachedSongMeta<'a> {
-    fn new(song: &'a SerializableSongData, global_offset_seconds: f32) -> Self {
+    fn new(song: &'a SerializableSongData, charts: BorrowedCachedCharts<'a>) -> Self {
         Self {
             simfile_path: &song.simfile_path,
             title: &song.title,
@@ -2014,10 +2115,7 @@ impl<'a> BorrowedCachedSongMeta<'a> {
             precise_note_last_second_seconds: song.precise_note_last_second_seconds,
             last_second_hint: song.last_second_hint,
             native_steps: &song.native_steps,
-            charts: BorrowedCachedCharts {
-                charts: &song.charts,
-                global_offset_seconds,
-            },
+            charts,
         }
     }
 }
@@ -2130,22 +2228,42 @@ fn load_song_cache_file_in(
     Some(build_song_meta_from_cache(cached_song.data))
 }
 
-fn encode_chart_payloads_reused<'a>(
+struct VecAppendWriter<'a>(&'a mut Vec<u8>);
+
+impl bincode::enc::write::Writer for VecAppendWriter<'_> {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), bincode::error::EncodeError> {
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+fn encode_chart_payloads_reused(
     data: &SerializableSongData,
-    payloads: &'a mut Vec<Vec<u8>>,
-) -> Result<&'a [Vec<u8>], bincode::error::EncodeError> {
-    if payloads.len() < data.charts.len() {
-        payloads.resize_with(data.charts.len(), Vec::new);
+    payload_bytes: &mut Vec<u8>,
+    chart_payloads: &mut Vec<CachedChartPayloadIndex>,
+) -> Result<(), bincode::error::EncodeError> {
+    payload_bytes.clear();
+    if payload_bytes.capacity() == 0 && !data.charts.is_empty() {
+        let est: usize = data
+            .charts
+            .iter()
+            .map(|c| c.notes.len() + c.parsed_notes.len() * 8 + c.row_to_beat.len() * 4 + 64)
+            .sum();
+        payload_bytes.reserve(est);
     }
-    for (chart, encoded) in data.charts.iter().zip(payloads.iter_mut()) {
+    chart_payloads.clear();
+    chart_payloads.reserve(data.charts.len());
+    let config = bincode::config::standard();
+    for chart in &data.charts {
+        let offset = payload_bytes.len() as u64;
         let payload = BorrowedCachedChartPayload::from(chart);
-        if encoded.capacity() == 0 {
-            *encoded = bincode::encode_to_vec(payload, bincode::config::standard())?;
-        } else {
-            bincode::encode_into_vec(payload, encoded, bincode::config::standard())?;
-        }
+        let mut encoder = bincode::enc::EncoderImpl::new(VecAppendWriter(payload_bytes), config);
+        payload.encode(&mut encoder)?;
+        let len = payload_bytes.len() as u64 - offset;
+        chart_payloads.push(CachedChartPayloadIndex { offset, len });
     }
-    Ok(&payloads[..data.charts.len()])
+    Ok(())
 }
 
 pub fn write_song_cache_file(
@@ -2159,7 +2277,11 @@ pub fn write_song_cache_file(
     write_song_cache_file_in(
         cache_path,
         data,
-        global_offset_seconds,
+        BorrowedCachedCharts::Compute {
+            charts: &data.charts,
+            global_offset_seconds,
+        },
+        None,
         &mut encoded_header,
         &mut payload_scratch,
         &mut chart_payloads,
@@ -2169,19 +2291,22 @@ pub fn write_song_cache_file(
 fn write_song_cache_file_in(
     cache_path: &Path,
     data: &SerializableSongData,
-    global_offset_seconds: f32,
+    charts: BorrowedCachedCharts<'_>,
+    precomputed_dir_hash: Option<u64>,
     encoded_header: &mut Vec<u8>,
-    payload_scratch: &mut Vec<Vec<u8>>,
+    payload_scratch: &mut Vec<u8>,
     chart_payloads: &mut Vec<CachedChartPayloadIndex>,
 ) -> Result<(), SongCacheWriteError> {
-    let directory_hash = get_song_directory_hash(Path::new(&data.simfile_path))
-        .map_err(SongCacheWriteError::DirectoryHash)?;
-    let encoded_payloads = encode_chart_payloads_reused(data, payload_scratch)
+    let directory_hash = match precomputed_dir_hash {
+        Some(hash) => hash,
+        None => get_song_directory_hash(Path::new(&data.simfile_path))
+            .map_err(SongCacheWriteError::DirectoryHash)?,
+    };
+    encode_chart_payloads_reused(data, payload_scratch, chart_payloads)
         .map_err(|_| SongCacheWriteError::EncodePayload)?;
-    rebuild_chart_payload_indices(encoded_payloads, chart_payloads);
-    encode_song_cache_header(
+    encode_song_cache_header_with_prefix(
         data,
-        global_offset_seconds,
+        charts,
         directory_hash,
         chart_payloads,
         encoded_header,
@@ -2194,61 +2319,44 @@ fn write_song_cache_file_in(
         })?;
     }
     let mut file = fs::File::create(cache_path).map_err(SongCacheWriteError::CreateFile)?;
-    file.write_all(&SONG_CACHE_MAGIC)
-        .map_err(SongCacheWriteError::Write)?;
-    file.write_all(&(encoded_header.len() as u64).to_le_bytes())
-        .map_err(SongCacheWriteError::Write)?;
     file.write_all(encoded_header)
         .map_err(SongCacheWriteError::Write)?;
-    for payload in encoded_payloads {
-        file.write_all(payload)
+    if !payload_scratch.is_empty() {
+        file.write_all(payload_scratch)
             .map_err(SongCacheWriteError::Write)?;
     }
     Ok(())
 }
 
-fn encode_song_cache_header(
+fn encode_song_cache_header_with_prefix(
     data: &SerializableSongData,
-    global_offset_seconds: f32,
+    charts: BorrowedCachedCharts<'_>,
     directory_hash: u64,
     chart_payloads: &[CachedChartPayloadIndex],
     encoded_header: &mut Vec<u8>,
 ) -> Result<(), bincode::error::EncodeError> {
+    encoded_header.clear();
+    if encoded_header.capacity() == 0 {
+        encoded_header.reserve(SONG_CACHE_PREFIX_BYTES + 1024 + data.charts.len() * 512);
+    }
+    encoded_header.extend_from_slice(&SONG_CACHE_MAGIC);
+    encoded_header.extend_from_slice(&[0u8; 8]);
     let cached_song = BorrowedCachedSong {
         cache_version: SONG_CACHE_VERSION,
         rssp_version: rssp::RSSP_VERSION,
         mono_threshold: SONG_ANALYSIS_MONO_THRESHOLD,
         directory_hash,
-        data: BorrowedCachedSongMeta::new(data, global_offset_seconds),
+        data: BorrowedCachedSongMeta::new(data, charts),
         chart_payloads,
     };
-    bincode::encode_into_vec(&cached_song, encoded_header, bincode::config::standard())
-}
-
-fn rebuild_chart_payload_indices(
-    encoded_payloads: &[Vec<u8>],
-    chart_payloads: &mut Vec<CachedChartPayloadIndex>,
-) {
-    chart_payloads.clear();
-    chart_payloads.reserve_exact(encoded_payloads.len());
-    append_chart_payload_indices(
-        encoded_payloads.iter().map(|encoded| encoded.len() as u64),
-        chart_payloads,
+    let mut encoder = bincode::enc::EncoderImpl::new(
+        VecAppendWriter(encoded_header),
+        bincode::config::standard(),
     );
-}
-
-fn append_chart_payload_indices(
-    payload_lengths: impl IntoIterator<Item = u64>,
-    chart_payloads: &mut Vec<CachedChartPayloadIndex>,
-) {
-    let mut payload_offset = 0u64;
-    for len in payload_lengths {
-        chart_payloads.push(CachedChartPayloadIndex {
-            offset: payload_offset,
-            len,
-        });
-        payload_offset = payload_offset.saturating_add(len);
-    }
+    cached_song.encode(&mut encoder)?;
+    let header_len = (encoded_header.len() - SONG_CACHE_PREFIX_BYTES) as u64;
+    encoded_header[8..16].copy_from_slice(&header_len.to_le_bytes());
+    Ok(())
 }
 
 #[must_use]
@@ -2471,27 +2579,43 @@ where
             log_entries,
         });
     }
-    // Do not hold the song's folder open while its simfile is parsed.
+    // Finish listing once so the folder handle is closed before parsing while
+    // reusing its entries and freshness hash for media resolution and caching.
+    if options.cachesongs && cache_path.is_some() && !folder.was_opened() {
+        folder.enable_freshness();
+    }
+    folder.finish_listing();
+    let precomputed_dir_hash = if options.cachesongs && cache_path.is_some() {
+        folder.directory_hash()
+    } else {
+        None
+    };
+    let has_folder_snapshot = folder.has_complete_snapshot();
     drop(folder);
 
     if options.capture_debug_logs {
         log_entries.push(runtime_song_parse_log_entry(simfile_path, options.fastload));
     }
-    let song_data = parse_song_data_file_in(
+    let song_data = parse_song_file_in_with_dir(
         simfile_path,
         options.parse_options,
         analyzer,
         scratch,
-        options.global_offset_seconds,
+        has_folder_snapshot,
         music_len,
     )?;
+    let computed_charts = compute_all_chart_metas(&song_data.charts, options.global_offset_seconds);
     if options.cachesongs
         && let Some(cache_path) = cache_path.as_deref()
         && let (cache_header, cache_payloads, cache_payload_indices) = scratch.cache_write_buffers()
         && let Err(error) = write_song_cache_file_in(
             cache_path,
             &song_data,
-            options.global_offset_seconds,
+            BorrowedCachedCharts::Precomputed {
+                charts: &song_data.charts,
+                computed: &computed_charts,
+            },
+            precomputed_dir_hash,
             cache_header,
             cache_payloads,
             cache_payload_indices,
@@ -2506,7 +2630,7 @@ where
     }
 
     Ok(RuntimeSongLoadResult {
-        song: build_song_meta(song_data, options.global_offset_seconds),
+        song: build_song_meta_with_computed(song_data, computed_charts),
         cache_hit: false,
         log_entries,
     })
@@ -2873,7 +2997,7 @@ where
     ))
 }
 
-fn path_hash(path: &Path) -> u64 {
+pub(crate) fn path_hash(path: &Path) -> u64 {
     xxh64(0, path.to_string_lossy().as_bytes())
 }
 
@@ -3900,35 +4024,93 @@ mod tests {
         };
         let expected = bincode::encode_to_vec(&owned, bincode::config::standard()).unwrap();
         let mut encoded = Vec::new();
-        encode_song_cache_header(&data, 0.125, directory_hash, &chart_payloads, &mut encoded)
-            .unwrap();
+        encode_song_cache_header_with_prefix(
+            &data,
+            BorrowedCachedCharts::Compute {
+                charts: &data.charts,
+                global_offset_seconds: 0.125,
+            },
+            directory_hash,
+            &chart_payloads,
+            &mut encoded,
+        )
+        .unwrap();
 
-        assert_eq!(encoded, expected);
+        assert_eq!(&encoded[..8], &SONG_CACHE_MAGIC);
+        assert_eq!(
+            u64::from_le_bytes(encoded[8..16].try_into().unwrap()) as usize,
+            expected.len()
+        );
+        assert_eq!(&encoded[16..], expected.as_slice());
         let retained_ptr = encoded.as_ptr();
         let retained_capacity = encoded.capacity();
-        encode_song_cache_header(&data, 0.125, directory_hash, &chart_payloads, &mut encoded)
-            .unwrap();
-        assert_eq!(encoded, expected);
+        let computed = compute_all_chart_metas(&data.charts, 0.125);
+        encode_song_cache_header_with_prefix(
+            &data,
+            BorrowedCachedCharts::Precomputed {
+                charts: &data.charts,
+                computed: &computed,
+            },
+            directory_hash,
+            &chart_payloads,
+            &mut encoded,
+        )
+        .unwrap();
+        assert_eq!(&encoded[16..], expected.as_slice());
         assert_eq!(encoded.as_ptr(), retained_ptr);
         assert_eq!(encoded.capacity(), retained_capacity);
     }
 
     #[test]
     fn chart_payload_indices_preserve_offsets_and_retain_capacity() {
+        let mut data = cached_song(Path::new("song.ssc"));
+        data.charts = vec![
+            test_serializable_chart("dance-single", "Easy", 3, None),
+            test_serializable_chart("dance-single", "Medium", 6, None),
+            test_serializable_chart("dance-single", "Hard", 9, None),
+        ];
+        data.charts[0].notes = b"1000\n".to_vec();
+        data.charts[1].notes = b"1000\n0100\n".to_vec();
+        data.charts[2].notes = b"1000\n0100\n0010\n".to_vec();
+        let mut payload_bytes = Vec::new();
         let mut indices = Vec::new();
-        rebuild_chart_payload_indices(&[vec![0; 3], vec![0; 5], vec![0; 2]], &mut indices);
+        encode_chart_payloads_reused(&data, &mut payload_bytes, &mut indices).unwrap();
         assert_eq!(indices.len(), 3);
-        assert_eq!((indices[0].offset, indices[0].len), (0, 3));
-        assert_eq!((indices[1].offset, indices[1].len), (3, 5));
-        assert_eq!((indices[2].offset, indices[2].len), (8, 2));
+        let expected_lens: Vec<u64> = data
+            .charts
+            .iter()
+            .map(|c| {
+                bincode::encode_to_vec(
+                    BorrowedCachedChartPayload::from(c),
+                    bincode::config::standard(),
+                )
+                .unwrap()
+                .len() as u64
+            })
+            .collect();
+        assert_eq!((indices[0].offset, indices[0].len), (0, expected_lens[0]));
+        assert_eq!(
+            (indices[1].offset, indices[1].len),
+            (expected_lens[0], expected_lens[1])
+        );
+        assert_eq!(
+            (indices[2].offset, indices[2].len),
+            (expected_lens[0] + expected_lens[1], expected_lens[2])
+        );
+        assert_eq!(payload_bytes.len() as u64, expected_lens.iter().sum::<u64>());
         let retained_ptr = indices.as_ptr();
         let retained_capacity = indices.capacity();
+        let retained_bytes_ptr = payload_bytes.as_ptr();
+        let retained_bytes_cap = payload_bytes.capacity();
 
-        rebuild_chart_payload_indices(&[vec![0; 7]], &mut indices);
+        data.charts.truncate(1);
+        encode_chart_payloads_reused(&data, &mut payload_bytes, &mut indices).unwrap();
         assert_eq!(indices.len(), 1);
-        assert_eq!((indices[0].offset, indices[0].len), (0, 7));
+        assert_eq!((indices[0].offset, indices[0].len), (0, expected_lens[0]));
         assert_eq!(indices.as_ptr(), retained_ptr);
         assert_eq!(indices.capacity(), retained_capacity);
+        assert_eq!(payload_bytes.as_ptr(), retained_bytes_ptr);
+        assert_eq!(payload_bytes.capacity(), retained_bytes_cap);
     }
 
     #[test]

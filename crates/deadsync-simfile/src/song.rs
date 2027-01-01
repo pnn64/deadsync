@@ -1,12 +1,12 @@
-use crate::artwork::{ResolvedSongArtwork, resolve_song_artwork_like_itg};
+use crate::artwork::{ResolvedSongArtwork, resolve_song_artwork_like_itg_in};
 use crate::cache::{
     CachedChartPayloadIndex, CachedParsedNote, CachedTimingSegments, SerializableChartData,
     SerializableSongBackgroundChange, SerializableSongBackgroundLuaChange, SerializableSongData,
     SerializableSongForegroundChange, SerializableSongForegroundLuaChange, build_song_meta,
     cache_background_changes, parse_chart_display_bpm, update_precise_song_bounds,
 };
-use crate::changes::resolve_song_changes;
-use crate::folder::{FolderEntries, PackFolders};
+use crate::changes::resolve_song_changes_in;
+use crate::folder::{DirSnapshot, FolderEntries, PackFolders};
 use crate::media::resolve_song_asset_path_like_itg;
 use crate::stats::build_stamina_counts;
 use crate::timing::{parse_cached_combos, parse_cached_tickcounts, parse_cached_time_signatures};
@@ -102,7 +102,7 @@ pub struct SongParseScratch {
     parsed_notes: Vec<Vec<CachedParsedNote>>,
     folder_entries: FolderEntries,
     cache_header: Vec<u8>,
-    cache_payloads: Vec<Vec<u8>>,
+    cache_payloads: Vec<u8>,
     cache_payload_indices: Vec<CachedChartPayloadIndex>,
 }
 
@@ -115,7 +115,7 @@ impl SongParseScratch {
         &mut self,
     ) -> (
         &mut Vec<u8>,
-        &mut Vec<Vec<u8>>,
+        &mut Vec<u8>,
         &mut Vec<CachedChartPayloadIndex>,
     ) {
         (
@@ -149,6 +149,7 @@ struct SongBuildInput<'a> {
     /// The folder media tags are resolved against, or `None` for a simfile
     /// that has no folder on this machine -- see `parse_song_bytes`.
     media_dir: Option<&'a Path>,
+    dir_snapshot: Option<DirSnapshot<'a>>,
     simfile_data: &'a [u8],
     song_music_path: Option<PathBuf>,
     music_length_seconds: f32,
@@ -185,6 +186,17 @@ pub fn parse_song_file_in(
     scratch: &mut SongParseScratch,
     music_len: impl FnOnce(Option<&Path>) -> f32,
 ) -> Result<SerializableSongData, String> {
+    parse_song_file_in_with_dir(path, options, analyzer, scratch, false, music_len)
+}
+
+pub(crate) fn parse_song_file_in_with_dir(
+    path: &Path,
+    options: &ParseSongOptions,
+    analyzer: &SongAnalyzer,
+    scratch: &mut SongParseScratch,
+    has_folder_snapshot: bool,
+    music_len: impl FnOnce(Option<&Path>) -> f32,
+) -> Result<SerializableSongData, String> {
     if analyzer.prepared.options().mono_threshold != options.mono_threshold {
         return Err("Song analyzer does not match parse options".to_string());
     }
@@ -192,6 +204,7 @@ pub fn parse_song_file_in(
         input,
         analysis,
         parsed_notes,
+        folder_entries,
         ..
     } = scratch;
     input.clear();
@@ -199,6 +212,10 @@ pub fn parse_song_file_in(
     file.read_to_end(input)
         .map_err(|e| format!("Could not read file: {e}"))?;
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    let dir_snapshot = path.parent().and_then(|dir| {
+        let ready = has_folder_snapshot || folder_entries.read_complete(dir);
+        ready.then(|| DirSnapshot::new(dir, folder_entries))
+    });
     parse_song_source(
         SimfileSource {
             data: input,
@@ -206,6 +223,7 @@ pub fn parse_song_file_in(
             path,
             on_disk: true,
         },
+        dir_snapshot,
         options,
         analyzer,
         analysis,
@@ -249,6 +267,7 @@ pub fn parse_song_bytes(
             path: virtual_path,
             on_disk: false,
         },
+        None,
         options,
         &analyzer,
         &mut analysis,
@@ -260,6 +279,7 @@ pub fn parse_song_bytes(
 /// The parse both entry points share once the bytes are in hand.
 fn parse_song_source(
     source: SimfileSource<'_>,
+    dir_snapshot: Option<DirSnapshot<'_>>,
     options: &ParseSongOptions,
     analyzer: &SongAnalyzer,
     analysis: &mut AnalysisScratch,
@@ -276,6 +296,11 @@ fn parse_song_source(
         parsed_notes,
         cached_note_from_rssp,
     )?;
+    let is_sm = source.extension.eq_ignore_ascii_case("sm");
+    let is_ssc_with_description = !is_sm
+        && source.extension.eq_ignore_ascii_case("ssc")
+        && !(rssp::parse::parse_version(parsed.version, rssp::timing::TimingFormat::Ssc)
+            < rssp::parse::SSC_VERSION_CHART_NAME_TAG);
     for (chart, entry) in summary
         .charts
         .iter_mut()
@@ -301,40 +326,26 @@ fn parse_song_source(
             (chart.short_hash, chart.bpm_neutral_hash) =
                 rssp::hash::compute_chart_hash_pair(&hash_notes, bpms);
         }
-    }
-    // RSSP rounds its report offset to milliseconds. Runtime song timing
-    // uses the authored float, as NotesLoaderSM::SMSetOffset does.
-    summary.offset = rssp::parse::parse_offset_seconds(parsed.offset);
-    if source.extension.eq_ignore_ascii_case("sm") {
-        // RSSP trims Unicode whitespace for analysis. SMLoader::LoadFromTokens
-        // trims only RageUtil's CR, LF, tab and space, then uses the same
-        // authored text for the description, credit and chart name.
-        let entries = parsed.notes_list.iter().filter(|entry| {
-            entry.field_count >= 5
-                && rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some()
-        });
-        for (chart, entry) in summary.charts.iter_mut().zip(entries) {
+        if is_sm {
+            // RSSP trims Unicode whitespace for analysis. SMLoader::LoadFromTokens
+            // trims only RageUtil's CR, LF, tab and space, then uses the same
+            // authored text for the description, credit and chart name.
             let description = rssp::parse::decode_unescape(entry.fields[1]);
             let description = description.trim_matches(['\r', '\n', '\t', ' ']);
             chart.description_str = description.to_owned();
             chart.step_artist_str = description.to_owned();
             chart.chart_name_str = description.to_owned();
-        }
-    } else if source.extension.eq_ignore_ascii_case("ssc") {
-        let version = rssp::parse::parse_version(parsed.version, rssp::timing::TimingFormat::Ssc);
-        // SSC SetDescription uses the same ASCII-only Trim. Before 0.74 the
-        // tag names the chart instead, so leave that existing normalization.
-        if !(version < rssp::parse::SSC_VERSION_CHART_NAME_TAG) {
-            let entries = parsed.notes_list.iter().filter(|entry| {
-                entry.field_count >= 5
-                    && rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some()
-            });
-            for (chart, entry) in summary.charts.iter_mut().zip(entries) {
-                chart.description_str = rssp::parse::decode_unescape(entry.fields[1])
-                    .trim_matches(['\r', '\n', '\t', ' ']).to_owned();
-            }
+        } else if is_ssc_with_description {
+            // SSC SetDescription uses the same ASCII-only Trim. Before 0.74 the
+            // tag names the chart instead, so leave that existing normalization.
+            chart.description_str = rssp::parse::decode_unescape(entry.fields[1])
+                .trim_matches(['\r', '\n', '\t', ' '])
+                .to_owned();
         }
     }
+    // RSSP rounds its report offset to milliseconds. Runtime song timing
+    // uses the authored float, as NotesLoaderSM::SMSetOffset does.
+    summary.offset = rssp::parse::parse_offset_seconds(parsed.offset);
     let media_dir = if source.on_disk {
         Some(
             source
@@ -345,15 +356,17 @@ fn parse_song_source(
     } else {
         None
     };
-    let song_music_path = media_dir.and_then(|dir| resolve_music_path(dir, &summary.music_path));
+    let song_music_path =
+        media_dir.and_then(|dir| resolve_music_path(dir, dir_snapshot, &summary.music_path));
     let music_length_seconds = final_music_len(&summary, music_len(song_music_path.as_deref()));
-    let additional_bounds = unplayed_chart_note_bounds(&parsed, &source.extension);
+    let additional_bounds = unplayed_chart_note_bounds(&parsed, source.extension);
     let native_steps = native_step_catalog(&parsed, source.extension, summary.charts.len())?;
     let mut song = build_song_data(
         summary,
         SongBuildInput {
             path: source.path,
             media_dir,
+            dir_snapshot,
             simfile_data: source.data,
             song_music_path,
             music_length_seconds,
@@ -501,6 +514,8 @@ fn unplayed_chart_note_bounds(parsed: &rssp::parse::ParsedSimfileData<'_>, exten
     let version = rssp::parse::parse_version(parsed.version, format);
     let own_timing_allowed = steps_timing_allowed(version, format);
     let mut bounds: Option<[f32; 2]> = None;
+    let mut global_timing: Option<deadsync_rules::timing::TimingData> = None;
+    let mut rows_scratch: Vec<&[u8]> = Vec::new();
     for entry in &parsed.notes_list {
         if rssp::supported_stepstype_lanes_bytes(entry.fields[0]).is_some() { continue; }
         let Ok(kind) = std::str::from_utf8(entry.fields[0]) else { continue; };
@@ -508,27 +523,47 @@ fn unplayed_chart_note_bounds(parsed: &rssp::parse::ParsedSimfileData<'_>, exten
         // GameManager.cpp's native StepsTypeInfo table. Lights never contribute.
         let Some(lanes) = native_unplayed_step_lanes(&kind) else { continue; };
         if parsed.notes_list.len() > 1 && entry.fields[2].eq_ignore_ascii_case(b"Edit") { continue; }
-        let Some([first, last]) = native_note_row_bounds(entry.note_data, lanes) else { continue; };
+        let Some([first, last]) = native_note_row_bounds_with_scratch(entry.note_data, lanes, &mut rows_scratch) else { continue; };
         if last == 0 { continue; }
         let own = own_timing_allowed && [entry.chart_bpms.as_deref(), entry.chart_stops.as_deref(),
             entry.chart_delays.as_deref(), entry.chart_warps.as_deref(), entry.chart_speeds.as_deref(),
             entry.chart_scrolls.as_deref(), entry.chart_fakes.as_deref(), entry.chart_offset.as_deref(),
             entry.chart_time_signatures.as_deref(), entry.chart_labels.as_deref(),
             entry.chart_tickcounts.as_deref(), entry.chart_combos.as_deref()].iter().any(Option::is_some);
-        let tags = [(entry.chart_bpms.as_deref(), parsed.bpms), (entry.chart_stops.as_deref(), parsed.stops),
-            (entry.chart_delays.as_deref(), parsed.delays), (entry.chart_warps.as_deref(), parsed.warps)];
-        let tags = tags.map(|(chart, global)| (
-            (if own_timing_allowed { chart } else { None }).map(String::from_utf8_lossy),
-            String::from_utf8_lossy(if own { b"" } else { global.unwrap_or_default() }),
-        ));
-        let segments = compute_timing_segments(tags[0].0.as_deref(), &tags[0].1,
-            tags[1].0.as_deref(), &tags[1].1, tags[2].0.as_deref(), &tags[2].1,
-            tags[3].0.as_deref(), &tags[3].1, None, "", None, "", None, "", format, false);
-        let offset = rssp::parse::parse_offset_seconds(if own_timing_allowed {
-            entry.chart_offset.as_deref().or(parsed.offset)
-        } else { parsed.offset }) as f32;
-        let timing = deadsync_rules::timing::TimingData::from_segments(-offset, 0.0,
-            &crate::timing::timing_segments_from_rssp(&segments), &[]);
+        let uses_global = !own && (!own_timing_allowed || entry.chart_offset.is_none());
+        let chart_timing_storage;
+        let timing = if uses_global {
+            global_timing.get_or_insert_with(|| {
+                let global_tags = [parsed.bpms, parsed.stops, parsed.delays, parsed.warps]
+                    .map(|tag| String::from_utf8_lossy(tag.unwrap_or_default()));
+                let segments = compute_timing_segments(
+                    None, &global_tags[0], None, &global_tags[1],
+                    None, &global_tags[2], None, &global_tags[3],
+                    None, "", None, "", None, "", format, false,
+                );
+                let offset = rssp::parse::parse_offset_seconds(parsed.offset) as f32;
+                deadsync_rules::timing::TimingData::from_segments(
+                    -offset, 0.0, &crate::timing::timing_segments_from_rssp(&segments), &[],
+                )
+            })
+        } else {
+            let tags = [(entry.chart_bpms.as_deref(), parsed.bpms), (entry.chart_stops.as_deref(), parsed.stops),
+                (entry.chart_delays.as_deref(), parsed.delays), (entry.chart_warps.as_deref(), parsed.warps)];
+            let tags = tags.map(|(chart, global)| (
+                (if own_timing_allowed { chart } else { None }).map(String::from_utf8_lossy),
+                String::from_utf8_lossy(if own { b"" } else { global.unwrap_or_default() }),
+            ));
+            let segments = compute_timing_segments(tags[0].0.as_deref(), &tags[0].1,
+                tags[1].0.as_deref(), &tags[1].1, tags[2].0.as_deref(), &tags[2].1,
+                tags[3].0.as_deref(), &tags[3].1, None, "", None, "", None, "", format, false);
+            let offset = rssp::parse::parse_offset_seconds(if own_timing_allowed {
+                entry.chart_offset.as_deref().or(parsed.offset)
+            } else { parsed.offset }) as f32;
+            chart_timing_storage = deadsync_rules::timing::TimingData::from_segments(
+                -offset, 0.0, &crate::timing::timing_segments_from_rssp(&segments), &[],
+            );
+            &chart_timing_storage
+        };
         let first = timing.get_time_for_beat(first as f32 / 48.0);
         let last = timing.get_time_for_beat(last as f32 / 48.0);
         if first.is_finite() && last.is_finite() {
@@ -538,18 +573,109 @@ fn unplayed_chart_note_bounds(parsed: &rssp::parse::ParsedSimfileData<'_>, exten
     bounds
 }
 
+#[inline]
+fn trim_note_comment_line(line: &[u8]) -> &[u8] {
+    let end = deadlib_text::bytes::find_short(line, b"//").unwrap_or(line.len());
+    line[..end].trim_ascii()
+}
+
+#[cfg(test)]
 fn native_note_row_bounds(data: &[u8], lanes: usize) -> Option<[i32; 2]> {
+    let mut rows = Vec::new();
+    native_note_row_bounds_with_scratch(data, lanes, &mut rows)
+}
+
+fn native_note_row_bounds_with_scratch<'a>(
+    data: &'a [u8],
+    lanes: usize,
+    rows: &mut Vec<&'a [u8]>,
+) -> Option<[i32; 2]> {
+    // Fast path for single-player blocks with strictly increasing quantized
+    // rows: tracks open holds in LIFO order on the stack with zero BTreeMap
+    // allocations, falling back to BTreeMap only on `&` Routine blocks or
+    // dense measures where two lines quantize to the same row.
+    if lanes <= 16 && deadlib_text::bytes::find(b'&', data).is_none()
+        && let Some(bounds) = native_note_row_bounds_monotonic(data, lanes, rows)
+    {
+        return bounds;
+    }
+    native_note_row_bounds_btree(data, lanes, rows)
+}
+
+fn native_note_row_bounds_monotonic<'a>(
+    data: &'a [u8],
+    lanes: usize,
+    rows: &mut Vec<&'a [u8]>,
+) -> Option<Option<[i32; 2]>> {
+    let mut open_top = [None::<i32>; 16];
+    let mut overflow_holds: Vec<(usize, i32)> = Vec::new();
+    let mut min_row = i32::MAX;
+    let mut max_row = i32::MIN;
+    let mut prev_row: Option<i32> = None;
+
+    for (measure, measure_data) in data.split(|byte| *byte == b',').enumerate() {
+        rows.clear();
+        for line in measure_data.split(|byte| *byte == b'\n') {
+            let line = trim_note_comment_line(line);
+            if !line.is_empty() {
+                rows.push(line);
+            }
+        }
+        let row_count = rows.len() as f32;
+        for (index, &line) in rows.iter().enumerate() {
+            let beat = (measure as f32 + index as f32 / row_count) * 4.0;
+            let row = (beat * 48.0).round() as i32;
+            if prev_row.is_some_and(|prev| row <= prev) {
+                return None;
+            }
+            prev_row = Some(row);
+            for (lane, (cell, _)) in rssp::parse::note_cells(line).enumerate().take(lanes) {
+                match cell {
+                    b'2' | b'4' => {
+                        if let Some(prev_open) = open_top[lane].replace(row) {
+                            overflow_holds.push((lane, prev_open));
+                        }
+                    }
+                    b'3' => {
+                        if let Some(head) = open_top[lane].take() {
+                            if let Some(pos) = overflow_holds.iter().rposition(|&(l, _)| l == lane)
+                            {
+                                open_top[lane] = Some(overflow_holds.remove(pos).1);
+                            }
+                            min_row = min_row.min(head);
+                            max_row = max_row.max(row);
+                        }
+                    }
+                    b'1' | b'M' | b'L' | b'F' | b'K' => {
+                        min_row = min_row.min(row);
+                        max_row = max_row.max(row);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some((min_row <= max_row).then_some([min_row, max_row]))
+}
+
+fn native_note_row_bounds_btree<'a>(
+    data: &'a [u8],
+    lanes: usize,
+    rows: &mut Vec<&'a [u8]>,
+) -> Option<[i32; 2]> {
     // NoteDataUtil::LoadFromSMNoteDataStringWithPlayer keeps keysounds and fake
     // notes, resolves hold tails, and discards unterminated holds. Routine
     // player blocks share one native note grid.
     let mut tracks = vec![std::collections::BTreeMap::<i32, Option<i32>>::new(); lanes];
     for player in data.split(|byte| *byte == b'&') {
-        for (measure, data) in player.split(|byte| *byte == b',').enumerate() {
-            let rows: Vec<_> = data.split(|byte| *byte == b'\n').filter_map(|line| {
-                let end = line.windows(2).position(|value| value == b"//").unwrap_or(line.len());
-                let line = line[..end].trim_ascii();
-                (!line.is_empty()).then_some(line)
-            }).collect();
+        for (measure, measure_data) in player.split(|byte| *byte == b',').enumerate() {
+            rows.clear();
+            for line in measure_data.split(|byte| *byte == b'\n') {
+                let line = trim_note_comment_line(line);
+                if !line.is_empty() {
+                    rows.push(line);
+                }
+            }
             for (index, line) in rows.iter().enumerate() {
                 let beat = (measure as f32 + index as f32 / rows.len() as f32) * 4.0;
                 let row = (beat * 48.0).round() as i32;
@@ -623,19 +749,27 @@ struct SongFolderMedia {
 impl SongFolderMedia {
     fn resolve(
         simfile_dir: &Path,
+        dir_snapshot: Option<DirSnapshot<'_>>,
         simfile_data: &[u8],
         summary: &SimfileSummary,
         options: &ParseSongOptions,
     ) -> Self {
-        let artwork = resolve_song_artwork_like_itg(
+        let artwork = resolve_song_artwork_like_itg_in(
             simfile_dir,
+            dir_snapshot,
             simfile_data,
             &summary.banner_path,
             &summary.background_path,
             &summary.cdtitle_path,
             &summary.jacket_path,
         );
-        let changes = resolve_song_changes(simfile_dir, simfile_data, &summary.background_path, options);
+        let changes = resolve_song_changes_in(
+            simfile_dir,
+            dir_snapshot,
+            simfile_data,
+            &summary.background_path,
+            options,
+        );
         let [background, background_layer2] = changes.background;
         let foreground_changes = changes.foreground;
         let background_lua_changes = changes.background_lua;
@@ -656,6 +790,7 @@ fn build_song_data(mut summary: SimfileSummary, input: SongBuildInput<'_>) -> Se
     let SongBuildInput {
         path,
         media_dir,
+        dir_snapshot,
         simfile_data,
         song_music_path,
         music_length_seconds,
@@ -666,6 +801,7 @@ fn build_song_data(mut summary: SimfileSummary, input: SongBuildInput<'_>) -> Se
     let charts = build_charts(
         &mut summary,
         media_dir,
+        dir_snapshot,
         song_music_path.as_deref(),
         parsed_notes,
     );
@@ -678,7 +814,7 @@ fn build_song_data(mut summary: SimfileSummary, input: SongBuildInput<'_>) -> Se
         foreground_lua_changes,
         has_lua,
     } = media_dir.map_or_else(SongFolderMedia::default, |dir| {
-        SongFolderMedia::resolve(dir, simfile_data, &summary, options)
+        SongFolderMedia::resolve(dir, dir_snapshot, simfile_data, &summary, options)
     });
 
     let last_second_hint = summary
@@ -741,6 +877,7 @@ fn build_song_data(mut summary: SimfileSummary, input: SongBuildInput<'_>) -> Se
 fn build_charts(
     summary: &mut SimfileSummary,
     media_dir: Option<&Path>,
+    dir_snapshot: Option<DirSnapshot<'_>>,
     song_music_path: Option<&Path>,
     parsed_notes: &mut Vec<Vec<CachedParsedNote>>,
 ) -> Vec<SerializableChartData> {
@@ -797,8 +934,9 @@ fn build_charts(
             };
             let stamina_counts = build_stamina_counts(&chart);
             let meter = chart.rating_str.parse().unwrap_or(0);
-            let music_path =
-                media_dir.and_then(|dir| chart_music_path(dir, song_music_path, &chart.music_path));
+            let music_path = media_dir.and_then(|dir| {
+                chart_music_path(dir, dir_snapshot, song_music_path, &chart.music_path)
+            });
             let (min_bpm, max_bpm) = chart_bpm_bounds(&chart.timing_segments.bpms);
             let timing_segments = CachedTimingSegments::from_rssp_owned(
                 chart.timing_segments,
@@ -976,18 +1114,27 @@ fn lowercase_cmp(left: &str, right: &str) -> Ordering {
 
 fn chart_music_path(
     simfile_dir: &Path,
+    dir_snapshot: Option<DirSnapshot<'_>>,
     song_music_path: Option<&Path>,
     chart_music_tag: &str,
 ) -> Option<String> {
     if chart_music_tag.trim().is_empty() {
         return song_music_path.map(|path| path.to_string_lossy().into_owned());
     }
-    resolve_music_path(simfile_dir, chart_music_tag).map(|path| path.to_string_lossy().into_owned())
+    resolve_music_path(simfile_dir, dir_snapshot, chart_music_tag)
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
-fn resolve_music_path(simfile_dir: &Path, music_tag: &str) -> Option<PathBuf> {
-    resolve_song_asset_path_like_itg(simfile_dir, music_tag)
-        .or_else(|| rssp::assets::resolve_music_path_like_itg(simfile_dir, music_tag))
+fn resolve_music_path(
+    simfile_dir: &Path,
+    dir_snapshot: Option<DirSnapshot<'_>>,
+    music_tag: &str,
+) -> Option<PathBuf> {
+    let resolved = match dir_snapshot {
+        Some(snap) => snap.resolve_asset_path_like_itg(music_tag),
+        None => resolve_song_asset_path_like_itg(simfile_dir, music_tag),
+    };
+    resolved.or_else(|| rssp::assets::resolve_music_path_like_itg(simfile_dir, music_tag))
 }
 
 fn final_music_len(summary: &SimfileSummary, decoded_len: f32) -> f32 {

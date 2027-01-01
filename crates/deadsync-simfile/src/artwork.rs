@@ -1,9 +1,12 @@
+use crate::folder::{DirSnapshot, FolderEntries};
 use crate::media::{
-    is_mac_resource_fork, is_song_art_image, resolve_song_asset_path_like_itg,
+    is_song_art_image, is_song_art_image_name, resolve_song_asset_path_like_itg,
     song_asset_entry_is_file,
 };
 use crate::tags::latest_simfile_tag_values;
+use deadlib_collection::SmallVec;
 use deadlib_image_io::dimensions as image_dimensions;
+use deadlib_os::listing::EntryKind;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,10 +36,39 @@ pub fn resolve_song_artwork_like_itg(
     cdtitle_tag: &str,
     jacket_tag: &str,
 ) -> ResolvedSongArtwork {
-    let banner = resolve_song_asset_path_like_itg(song_dir, banner_tag);
-    let background = resolve_song_asset_path_like_itg(song_dir, background_tag);
-    let cdtitle = resolve_song_asset_path_like_itg(song_dir, cdtitle_tag);
-    let jacket = resolve_song_asset_path_like_itg(song_dir, jacket_tag);
+    let mut local_entries = FolderEntries::default();
+    let dir_snapshot = local_entries
+        .read_complete(song_dir)
+        .then(|| DirSnapshot::new(song_dir, &local_entries));
+    resolve_song_artwork_like_itg_in(
+        song_dir,
+        dir_snapshot,
+        simfile_data,
+        banner_tag,
+        background_tag,
+        cdtitle_tag,
+        jacket_tag,
+    )
+}
+
+#[must_use]
+pub(crate) fn resolve_song_artwork_like_itg_in(
+    song_dir: &Path,
+    dir_snapshot: Option<DirSnapshot<'_>>,
+    simfile_data: &[u8],
+    banner_tag: &str,
+    background_tag: &str,
+    cdtitle_tag: &str,
+    jacket_tag: &str,
+) -> ResolvedSongArtwork {
+    let resolve_asset = |tag: &str| match dir_snapshot {
+        Some(snap) => snap.resolve_asset_path_like_itg(tag),
+        None => resolve_song_asset_path_like_itg(song_dir, tag),
+    };
+    let banner = resolve_asset(banner_tag);
+    let background = resolve_asset(background_tag);
+    let cdtitle = resolve_asset(cdtitle_tag);
+    let jacket = resolve_asset(jacket_tag);
 
     if banner.is_some() && background.is_some() && cdtitle.is_some() {
         return ResolvedSongArtwork {
@@ -55,10 +87,13 @@ pub fn resolve_song_artwork_like_itg(
         background,
         cdtitle,
         jacket,
-        cdimage: resolve_song_asset_path_like_itg(song_dir, &cdimage_tag),
-        disc: resolve_song_asset_path_like_itg(song_dir, &discimage_tag),
+        cdimage: resolve_asset(&cdimage_tag),
+        disc: resolve_asset(&discimage_tag),
     };
-    let images = list_song_art_images(song_dir);
+    let images = match dir_snapshot {
+        Some(snap) => list_song_art_images_from_snapshot(snap),
+        None => list_song_art_images(song_dir),
+    };
     fill_song_art_hints(&images, &mut candidates);
 
     for image in images {
@@ -122,6 +157,32 @@ pub fn resolve_song_artwork_like_itg(
     }
 }
 
+fn list_song_art_images_from_snapshot(snap: DirSnapshot<'_>) -> Vec<PathBuf> {
+    let mut names: SmallVec<[&str; 8]> = SmallVec::new();
+    for (name, kind) in snap.iter() {
+        if name.starts_with("._") || !is_song_art_image_name(name) {
+            continue;
+        }
+        let is_file = match kind {
+            EntryKind::File => true,
+            EntryKind::Folder => false,
+            EntryKind::Other => snap.dir().join(name).is_file(),
+        };
+        if is_file {
+            names.push(name);
+        }
+    }
+    if names.len() >= 2 {
+        names.sort_by(|left, right| deadlib_text::cmp_ignore_ascii_case(left, right));
+    }
+    let dir = snap.dir();
+    let mut paths = Vec::with_capacity(names.len());
+    for name in names {
+        paths.push(dir.join(name));
+    }
+    paths
+}
+
 fn list_song_art_images(song_dir: &Path) -> Vec<PathBuf> {
     let Ok(read_dir) = fs::read_dir(song_dir) else {
         return Vec::new();
@@ -129,11 +190,15 @@ fn list_song_art_images(song_dir: &Path) -> Vec<PathBuf> {
     let mut paths = read_dir
         .flatten()
         .filter_map(|entry| {
+            let file_name = entry.file_name();
+            if file_name.as_encoded_bytes().starts_with(b"._") {
+                return None;
+            }
+            if !is_song_art_image(Path::new(&file_name)) {
+                return None;
+            }
             let path = entry.path();
-            (!is_mac_resource_fork(&path)
-                && is_song_art_image(&path)
-                && song_asset_entry_is_file(&entry, &path))
-            .then_some(path)
+            song_asset_entry_is_file(&entry, &path).then_some(path)
         })
         .collect::<Vec<_>>();
     sort_song_art_paths(&mut paths);
@@ -149,6 +214,20 @@ struct ArtworkSortKey {
 
 fn sort_song_art_paths(paths: &mut [PathBuf]) {
     if paths.len() < 2 {
+        return;
+    }
+    if paths.len() == 2 {
+        let left = paths[0]
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        let right = paths[1]
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        if deadlib_text::cmp_ignore_ascii_case(&left, &right).is_gt() {
+            paths.swap(0, 1);
+        }
         return;
     }
     let folded_capacity = paths

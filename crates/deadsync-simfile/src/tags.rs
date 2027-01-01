@@ -110,7 +110,7 @@ impl<'data> NamedTagValues<'data, '_> {
 }
 
 #[inline(always)]
-fn starts_with_ci(slice: &[u8], tag: &[u8]) -> bool {
+pub(crate) fn starts_with_ci(slice: &[u8], tag: &[u8]) -> bool {
     let Some(head) = slice.get(..tag.len()) else {
         return false;
     };
@@ -215,7 +215,7 @@ fn scan_tag_end(slice: &[u8], allow_nl: bool) -> Option<(usize, usize)> {
 }
 
 #[inline(always)]
-fn parse_tag_val(data: &[u8], tag_len: usize, allow_nl: bool) -> Option<(&[u8], usize)> {
+pub(crate) fn parse_tag_val(data: &[u8], tag_len: usize, allow_nl: bool) -> Option<(&[u8], usize)> {
     let slice = data.get(tag_len..)?;
     let (end, next) = scan_tag_end(slice, allow_nl)?;
     Some((&slice[..end], tag_len + next))

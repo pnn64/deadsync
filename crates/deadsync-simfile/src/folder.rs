@@ -12,7 +12,11 @@ use std::ops::Range;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf, is_separator};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use crate::cache::directory_entry_hash;
+use crate::cache::{directory_entry_hash, path_hash};
+use crate::media::{
+    collapse_song_asset_path_like_itg, resolve_dir_default_lua_like_itg, resolve_dir_default_xml,
+    resolve_song_asset_path_like_itg, resolve_song_path_like_itg,
+};
 
 /// In a larger folder the names being looked up may be far apart. Past this
 /// many entries each question goes to the file system instead.
@@ -28,6 +32,7 @@ pub(crate) struct FolderEntries {
     names: String,
     /// Where each name ends.
     entries: Vec<(usize, EntryKind)>,
+    has_non_unicode: bool,
 }
 
 impl FolderEntries {
@@ -36,13 +41,16 @@ impl FolderEntries {
         let start = self.names.len();
         let kind = match entry.push_name(&mut self.names) {
             true => entry.kind(),
-            false => EntryKind::Other,
+            false => {
+                self.has_non_unicode = true;
+                EntryKind::Other
+            }
         };
         self.entries.push((self.names.len(), kind));
         (&self.names[start..], kind)
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&str, EntryKind)> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, EntryKind)> {
         let mut start = 0;
         self.entries.iter().map(move |&(end, kind)| {
             let name = &self.names[start..end];
@@ -51,15 +59,218 @@ impl FolderEntries {
         })
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.names.clear();
         self.entries.clear();
+        self.has_non_unicode = false;
     }
 
     /// Makes room for the entries of most song folders.
     fn reserve(&mut self) {
         self.names.reserve(512);
         self.entries.reserve(16);
+    }
+
+    /// Lists `dir` once into `self`, returning `true` when every entry was
+    /// enumerated cleanly with valid Unicode names.
+    pub(crate) fn read_complete(&mut self, dir: &Path) -> bool {
+        self.clear();
+        let Ok(mut listing) = Listing::open(dir) else {
+            return false;
+        };
+        self.reserve();
+        while let Some(entry) = listing.next_entry() {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            self.push(&entry);
+        }
+        !self.has_non_unicode
+    }
+}
+
+/// Complete, ordered top-level snapshot of a song folder from a single listing.
+#[derive(Clone, Copy)]
+pub(crate) struct DirSnapshot<'a> {
+    dir: &'a Path,
+    entries: &'a FolderEntries,
+}
+
+impl<'a> DirSnapshot<'a> {
+    pub(crate) const fn new(dir: &'a Path, entries: &'a FolderEntries) -> Self {
+        Self { dir, entries }
+    }
+
+    pub(crate) const fn dir(&self) -> &'a Path {
+        self.dir
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'a str, EntryKind)> {
+        self.entries.iter()
+    }
+
+    /// Answers `resolve_song_asset_path_like_itg(self.dir, asset_tag)` from the
+    /// snapshot whenever exact presence or guaranteed absence is conclusive.
+    pub(crate) fn resolve_asset_path_like_itg(&self, asset_tag: &str) -> Option<PathBuf> {
+        let asset_tag = asset_tag.trim();
+        if asset_tag.is_empty() {
+            return None;
+        }
+        let collapsed = collapse_song_asset_path_like_itg(asset_tag);
+        if collapsed.is_empty() {
+            return None;
+        }
+        if collapsed.starts_with('/') {
+            let path = PathBuf::from(collapsed.as_ref());
+            return path.is_file().then_some(path);
+        }
+        if let Some(name) = literal_name(collapsed.as_ref())
+            && name != "."
+            && name != ".."
+        {
+            let mut has_ci_match = false;
+            for (entry_name, kind) in self.entries.iter() {
+                if entry_name == name {
+                    return match kind {
+                        EntryKind::File => Some(self.dir.join(entry_name)),
+                        EntryKind::Folder => None,
+                        EntryKind::Other => {
+                            let path = self.dir.join(entry_name);
+                            path.is_file().then_some(path)
+                        }
+                    };
+                }
+                if entry_name.eq_ignore_ascii_case(name) {
+                    has_ci_match = true;
+                }
+            }
+            if !has_ci_match && name.is_ascii() {
+                return None;
+            }
+        } else if let Some(first) = collapsed.split('/').next()
+            && !first.is_empty()
+            && first != "."
+            && first != ".."
+            && first.is_ascii()
+            && !(cfg!(windows) && first.ends_with(['.', ' ']))
+            && !self
+                .entries
+                .iter()
+                .any(|(entry_name, _)| entry_name.eq_ignore_ascii_case(first))
+        {
+            return None;
+        }
+        resolve_song_asset_path_like_itg(self.dir, asset_tag)
+    }
+
+    /// Resolves `#BACKGROUND:` when checking whether it points to a Lua/XML
+    /// script or scripted directory, avoiding syscalls for regular image files.
+    pub(crate) fn resolve_background_lua_tag(&self, background_tag: &str) -> Option<(PathBuf, bool)> {
+        let tag = background_tag.trim();
+        if tag.is_empty() {
+            return None;
+        }
+        let collapsed = collapse_song_asset_path_like_itg(tag);
+        if let Some(name) = literal_name(collapsed.as_ref())
+            && !name.is_empty()
+            && name != "."
+            && name != ".."
+        {
+            let mut has_ci_match = false;
+            for (entry_name, kind) in self.entries.iter() {
+                if entry_name == name {
+                    return match kind {
+                        EntryKind::File => {
+                            let is_script = entry_name.rsplit_once('.').is_some_and(|(stem, ext)| {
+                                !stem.is_empty()
+                                    && (ext.eq_ignore_ascii_case("lua")
+                                        || ext.eq_ignore_ascii_case("xml"))
+                            });
+                            is_script.then(|| (self.dir.join(entry_name), false))
+                        }
+                        EntryKind::Folder => {
+                            let path = self.dir.join(entry_name);
+                            let has_entry = resolve_dir_default_lua_like_itg(&path).is_some()
+                                || resolve_dir_default_xml(&path).is_some();
+                            has_entry.then_some((path, true))
+                        }
+                        EntryKind::Other => {
+                            let path = self.dir.join(entry_name);
+                            (path.exists() && crate::media::path_uses_lua_like_itg(&path))
+                                .then(|| {
+                                    let is_dir = path.is_dir();
+                                    (path, is_dir)
+                                })
+                        }
+                    };
+                }
+                if entry_name.eq_ignore_ascii_case(name) {
+                    has_ci_match = true;
+                }
+            }
+            if !has_ci_match && name.is_ascii() {
+                return None;
+            }
+        }
+        let path = resolve_song_path_like_itg(self.dir, background_tag)?;
+        if !crate::media::path_uses_lua_like_itg(&path) {
+            return None;
+        }
+        let is_dir = path.is_dir();
+        Some((path, is_dir))
+    }
+
+    /// Lists relative paths of all files and directories under `self.dir`
+    /// (matching `list_song_dir_rel_entries`), skipping `read_dir` on `self.dir`
+    /// itself and only recursing when subdirectories or links are present.
+    pub(crate) fn list_song_dir_rel_entries(&self) -> Vec<String> {
+        let mut entries = Vec::with_capacity(self.entries.entries.len());
+        let mut dirs = Vec::new();
+        for (name, kind) in self.entries.iter() {
+            match kind {
+                EntryKind::File => entries.push(name.to_owned()),
+                EntryKind::Folder => {
+                    entries.push(name.to_owned());
+                    dirs.push(self.dir.join(name));
+                }
+                EntryKind::Other => {
+                    let path = self.dir.join(name);
+                    if let Ok(meta) = std::fs::metadata(&path) {
+                        let ft = meta.file_type();
+                        if ft.is_dir() || ft.is_file() {
+                            entries.push(name.to_owned());
+                            if ft.is_dir() {
+                                dirs.push(path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(mut path) = dirs.pop() {
+            let Ok(read_dir) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
+                path.push(entry.file_name());
+                let file_type = match entry.file_type() {
+                    Ok(kind) if !kind.is_symlink() => Some(kind),
+                    _ => std::fs::metadata(&path).ok().map(|meta| meta.file_type()),
+                };
+                if let Some(kind) = file_type
+                    && (kind.is_dir() || kind.is_file())
+                    && let Ok(rel) = path.strip_prefix(self.dir)
+                {
+                    entries.push(rel.to_string_lossy().replace('\\', "/"));
+                    if kind.is_dir() {
+                        dirs.push(path.clone());
+                    }
+                }
+                path.pop();
+            }
+        }
+        entries.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        entries
     }
 }
 
@@ -69,6 +280,7 @@ pub(crate) struct SongFolder<'a> {
     dir: Option<&'a Path>,
     rest: Option<Listing>,
     seen: &'a mut FolderEntries,
+    opened: bool,
     /// Whether an entry could not be read.
     failed: bool,
     /// Sum of the entries' hashes, or `None` once one of them failed.
@@ -92,12 +304,39 @@ impl<'a> SongFolder<'a> {
             dir: simfile.parent(),
             rest: None,
             seen,
+            opened: false,
             failed: false,
             freshness: None,
             wants_freshness,
             canonical_simfile: None,
             pack: None,
         }
+    }
+
+    pub(crate) const fn was_opened(&self) -> bool {
+        self.opened
+    }
+
+    pub(crate) fn enable_freshness(&mut self) {
+        debug_assert!(!self.opened);
+        self.wants_freshness = true;
+    }
+
+    pub(crate) fn finish_listing(&mut self) {
+        self.list_all();
+    }
+
+    pub(crate) const fn has_complete_snapshot(&self) -> bool {
+        self.opened && self.rest.is_none() && !self.failed && !self.seen.has_non_unicode
+    }
+
+    pub(crate) fn directory_hash(&mut self) -> Option<u64> {
+        if !self.wants_freshness {
+            return None;
+        }
+        let entries = self.freshness()?;
+        let dir = self.canonical_dir().ok()?;
+        Some(path_hash(&dir).wrapping_add(entries))
     }
 
     pub(crate) const fn simfile(&self) -> &'a Path {
@@ -142,11 +381,12 @@ impl<'a> SongFolder<'a> {
 
     fn open(&mut self) {
         if self.rest.is_none()
-            && self.seen.entries.is_empty()
+            && !self.opened
             && let Some(dir) = self.dir
             && let Ok(listing) = Listing::open(dir)
         {
             self.rest = Some(listing);
+            self.opened = true;
             self.freshness = Some(0);
             self.seen.reserve();
         }
