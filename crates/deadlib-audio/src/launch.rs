@@ -280,6 +280,33 @@ fn available_linux_backends_for(
 }
 
 #[cfg(target_os = "linux")]
+const LINUX_AUTO_SHARED_ORDER: [LinuxAudioBackend; 4] = [
+    LinuxAudioBackend::PipeWire,
+    LinuxAudioBackend::PulseAudio,
+    LinuxAudioBackend::Alsa,
+    LinuxAudioBackend::Jack,
+];
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+fn linux_auto_shared_order(
+    pipewire_available: bool,
+    pulse_available: bool,
+    jack_available: bool,
+) -> Vec<LinuxAudioBackend> {
+    LINUX_AUTO_SHARED_ORDER
+        .into_iter()
+        .filter(|backend| match backend {
+            LinuxAudioBackend::PipeWire => pipewire_available,
+            LinuxAudioBackend::PulseAudio => pulse_available,
+            LinuxAudioBackend::Alsa => true,
+            LinuxAudioBackend::Jack => jack_available,
+            LinuxAudioBackend::Auto => false,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
 fn effective_linux_backend(
     requested: LinuxAudioBackend,
     pipewire_available: bool,
@@ -946,6 +973,7 @@ fn start_output_backend(
     }
     #[cfg(target_os = "linux")]
     let start_auto = |alsa: Option<AlsaBackendHint>,
+                      pipewire: Option<PipeWireBackendHint>,
                       pulse: Option<PulseBackendHint>,
                       jack: Option<JackBackendHint>| {
         if matches!(requested_output_mode, AudioOutputMode::Exclusive) {
@@ -965,39 +993,78 @@ fn start_output_backend(
                 format!("failed to start native ALSA output for the selected Sound Device: {err}")
             });
         }
-        // Preserve the pre-PipeWire Auto policy. PipeWire remains available
-        // through the explicit backend selection arm below.
-        if linux_pulse::is_available()
-            && let Some(pulse) = pulse
-        {
-            match start_linux_pulse_backend(pulse, &controls) {
-                Ok(output) => return Ok(output),
-                Err(err) => {
-                    warn!(
-                        "Failed to start native PulseAudio output: {err}. Falling back to ALSA/JACK."
-                    );
-                }
-            }
-        }
-        if let Some(alsa) = alsa {
-            match start_linux_alsa_backend(alsa, &controls) {
-                Ok(output) => return Ok(output),
-                Err(err) => {
-                    if linux_jack::is_available()
-                        && let Some(jack) = jack
+        let mut alsa = alsa;
+        let mut pipewire = pipewire;
+        let mut pulse = pulse;
+        let mut jack = jack;
+        let mut alsa_err: Option<String> = None;
+        // Probe backends lazily in priority order so an early match (such as
+        // native PipeWire) never opens fallback client probes like JACK.
+        for candidate in LINUX_AUTO_SHARED_ORDER {
+            match candidate {
+                LinuxAudioBackend::PipeWire => {
+                    if pipewire.is_some()
+                        && linux_pipewire::is_available()
+                        && let Some(hint) = pipewire.take()
                     {
-                        match start_linux_jack_backend(jack, &controls) {
+                        match start_linux_pipewire_backend(hint, &controls) {
+                            Ok(output) => return Ok(output),
+                            Err(err) => {
+                                warn!(
+                                    "Failed to start native PipeWire output: {err}. Falling back to PulseAudio/ALSA/JACK."
+                                );
+                            }
+                        }
+                    }
+                }
+                LinuxAudioBackend::PulseAudio => {
+                    if pulse.is_some()
+                        && linux_pulse::is_available()
+                        && let Some(hint) = pulse.take()
+                    {
+                        match start_linux_pulse_backend(hint, &controls) {
+                            Ok(output) => return Ok(output),
+                            Err(err) => {
+                                warn!(
+                                    "Failed to start native PulseAudio output: {err}. Falling back to ALSA/JACK."
+                                );
+                            }
+                        }
+                    }
+                }
+                LinuxAudioBackend::Alsa => {
+                    if let Some(hint) = alsa.take() {
+                        match start_linux_alsa_backend(hint, &controls) {
+                            Ok(output) => return Ok(output),
+                            Err(err) => alsa_err = Some(err),
+                        }
+                    }
+                }
+                LinuxAudioBackend::Jack => {
+                    if jack.is_some()
+                        && linux_jack::is_available()
+                        && let Some(hint) = jack.take()
+                    {
+                        match start_linux_jack_backend(hint, &controls) {
                             Ok(output) => return Ok(output),
                             Err(jack_err) => {
+                                if let Some(err) = alsa_err {
+                                    return Err(format!(
+                                        "failed to start native ALSA output: {err}; JACK fallback also failed: {jack_err}"
+                                    ));
+                                }
                                 return Err(format!(
-                                    "failed to start native ALSA output: {err}; JACK fallback also failed: {jack_err}"
+                                    "failed to start native JACK output: {jack_err}"
                                 ));
                             }
                         }
                     }
-                    return Err(format!("failed to start native ALSA output: {err}"));
                 }
+                LinuxAudioBackend::Auto => {}
             }
+        }
+        if let Some(err) = alsa_err {
+            return Err(format!("failed to start native ALSA output: {err}"));
         }
         Err("no native Linux audio backend hint is available.".to_string())
     };
@@ -1032,7 +1099,7 @@ fn start_output_backend(
                     warn!(
                         "Failed to start requested PipeWire output: {err}. Falling back to Auto."
                     );
-                    start_auto(alsa, pulse, jack)
+                    start_auto(alsa, None, pulse, jack)
                 }
             }
         }
@@ -1051,7 +1118,7 @@ fn start_output_backend(
                 );
             }
         }
-        LinuxAudioBackend::Auto => start_auto(alsa, pulse, jack),
+        LinuxAudioBackend::Auto => start_auto(alsa, pipewire, pulse, jack),
     }
     #[cfg(target_os = "freebsd")]
     if let Some(pcm) = freebsd_pcm {
@@ -1130,7 +1197,35 @@ fn start_wasapi_backend(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{LinuxAudioBackend, available_linux_backends_for, effective_linux_backend};
+    use super::{
+        LinuxAudioBackend, available_linux_backends_for, effective_linux_backend,
+        linux_auto_shared_order,
+    };
+
+    #[test]
+    fn linux_auto_shared_prefers_pipewire_over_pulse_alsa_and_jack() {
+        assert_eq!(
+            linux_auto_shared_order(true, true, true),
+            [
+                LinuxAudioBackend::PipeWire,
+                LinuxAudioBackend::PulseAudio,
+                LinuxAudioBackend::Alsa,
+                LinuxAudioBackend::Jack,
+            ]
+        );
+        assert_eq!(
+            linux_auto_shared_order(false, true, true),
+            [
+                LinuxAudioBackend::PulseAudio,
+                LinuxAudioBackend::Alsa,
+                LinuxAudioBackend::Jack,
+            ]
+        );
+        assert_eq!(
+            linux_auto_shared_order(false, false, false),
+            [LinuxAudioBackend::Alsa]
+        );
+    }
 
     #[test]
     fn linux_backend_list_reflects_runtime_availability() {

@@ -417,19 +417,25 @@ fn playback_timing(
     sample_rate_hz: u32,
     clock_health: &mut PulseClockHealth,
 ) -> PulseTiming {
-    let now = now_nanos();
+    let host_before = now_nanos();
     let Ok(latency_ns) = stream.latency_nanos() else {
-        note_output_clock_fallback(now, log_enabled!(Level::Trace));
+        note_output_clock_fallback(host_before, log_enabled!(Level::Trace));
         if !clock_health.warned_fallback {
             warn!("PulseAudio latency query failed; falling back to host-time anchors.");
             clock_health.warned_fallback = true;
         }
         return PulseTiming {
-            playback_host_nanos: now,
+            playback_host_nanos: host_before,
             latency_frames: 0,
             latency_ns: 0,
             timing_quality: OutputTimingQuality::Fallback,
         };
+    };
+    let host_after = now_nanos();
+    let now = if host_before == 0 || host_after == 0 {
+        0
+    } else {
+        host_before.saturating_add(host_after.saturating_sub(host_before) / 2)
     };
     clock_health.warned_fallback = false;
     if now == 0 {

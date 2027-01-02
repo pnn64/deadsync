@@ -4,6 +4,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 pub const MUSIC_POS_MAP_BACKLOG_FRAMES: i64 = 80_000;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+// Bound inferred two-anchor slopes around the nominal sample rate (±2,000 ppm).
+// Real crystal drift is well within this band, while noisy latency-estimate
+// refreshes (such as PulseAudio timing updates) cannot amplify into large jumps.
+const MAX_ANCHOR_PAIR_RATE_DEVIATION: f64 = 0.002;
 
 #[inline(always)]
 #[must_use]
@@ -395,6 +399,7 @@ fn stream_position_frames_from_callback(
 
 #[inline(always)]
 fn stream_position_frames_from_anchor_pair(
+    sample_rate: u32,
     start_frame: u64,
     at_nanos: u64,
     earlier_nanos_plus_one: u64,
@@ -402,17 +407,32 @@ fn stream_position_frames_from_anchor_pair(
     later_nanos_plus_one: u64,
     later_base_frames: u64,
 ) -> Option<f64> {
-    if earlier_nanos_plus_one == 0 || later_nanos_plus_one == 0 {
+    if later_nanos_plus_one == 0 {
         return None;
     }
-    let earlier_nanos = earlier_nanos_plus_one - 1;
     let later_nanos = later_nanos_plus_one - 1;
-    if later_nanos <= earlier_nanos || later_base_frames <= earlier_base_frames {
-        return None;
-    }
-    // Ordered u64 anchors guarantee positive, finite spans and slope.
-    let nanos_span = (later_nanos - earlier_nanos) as f64;
-    let frames_per_ns = (later_base_frames - earlier_base_frames) as f64 / nanos_span;
+    let nominal = (sample_rate != 0).then(|| f64::from(sample_rate) * 1e-9);
+    let frames_per_ns = if earlier_nanos_plus_one != 0
+        && later_nanos > earlier_nanos_plus_one - 1
+        && later_base_frames > earlier_base_frames
+    {
+        let earlier_nanos = earlier_nanos_plus_one - 1;
+        // Ordered u64 anchors guarantee positive, finite spans and slope.
+        let nanos_span = (later_nanos - earlier_nanos) as f64;
+        let raw_frames_per_ns = (later_base_frames - earlier_base_frames) as f64 / nanos_span;
+        match nominal {
+            Some(nominal) => raw_frames_per_ns.clamp(
+                nominal * (1.0 - MAX_ANCHOR_PAIR_RATE_DEVIATION),
+                nominal * (1.0 + MAX_ANCHOR_PAIR_RATE_DEVIATION),
+            ),
+            None => raw_frames_per_ns,
+        }
+    } else {
+        // If only the newest future anchor is usable (first callback or a
+        // backward latency revision), project at nominal rate instead of
+        // dropping to undelayed total_frames.
+        nominal?
+    };
     let dt_ns = u64_diff_f64(at_nanos, later_nanos);
     let base_frames = u64_diff_f64(later_base_frames, start_frame);
     Some((base_frames + dt_ns * frames_per_ns).max(0.0))
@@ -469,6 +489,7 @@ pub fn stream_position_frames_from_window(
     })
     .or_else(|| {
         stream_position_frames_from_anchor_pair(
+            sample_rate,
             start_frame,
             at_nanos,
             window.prev_nanos,
@@ -905,6 +926,47 @@ mod tests {
         .unwrap();
 
         assert!((frames - 96.0).abs() <= 1e-6, "frames={frames}");
+    }
+
+    #[test]
+    fn anchor_pair_bounds_latency_update_slope_and_handles_reversals() {
+        // Reproduces a 5 ms PulseAudio buffer pair whose estimated anchors
+        // compressed from 5 ms to 3.042 ms (~23 ms ahead of `at_nanos`).
+        let at = 1_000_000_000u64;
+        let start = 1_000u64;
+        let compressed = CallbackClockWindow {
+            total_frames: 3_720,
+            last_nanos: at + 23_000_000 + 1,
+            last_base_frames: 3_480,
+            last_callback_frames: 240,
+            device_correlated: false,
+            prev_nanos: at + 19_958_000 + 1,
+            prev_base_frames: 3_240,
+            prev_callback_frames: 240,
+        };
+        let frames = stream_position_frames_from_window(48_000, start, at, compressed).unwrap();
+        let nominal_frames = (3_480 - start) as f64 - 23_000_000.0 * 48_000e-9;
+        // Clamped within ±0.2% over 23 ms (~2.2 frames = 0.046 ms), never ~600 frames.
+        assert!(
+            (frames - nominal_frames).abs() <= 2.5,
+            "frames={frames} nominal={nominal_frames}"
+        );
+
+        // If a latency revision moves the latest anchor earlier than the
+        // previous one (or on the first callback with no previous anchor),
+        // project from the latest anchor at nominal rate instead of returning None.
+        for (prev_nanos, prev_base_frames) in [(0, 0), (at + 25_000_000 + 1, 3_240)] {
+            let window = CallbackClockWindow {
+                prev_nanos,
+                prev_base_frames,
+                ..compressed
+            };
+            let frames = stream_position_frames_from_window(48_000, start, at, window).unwrap();
+            assert!(
+                (frames - nominal_frames).abs() <= 1e-6,
+                "frames={frames} nominal={nominal_frames}"
+            );
+        }
     }
 
     #[test]

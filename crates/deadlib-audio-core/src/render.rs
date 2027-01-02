@@ -698,7 +698,7 @@ mod tests {
             std::iter::empty::<QueuedSfx>(),
         );
         let before = crate::music_total_frames();
-        let start = before - 512;
+        let start = before - 1_024;
         render.render_with_device_clock(
             super::OutputBufferMut::I16(&mut output[..256]),
             callback(1_008_500_000),
@@ -715,7 +715,7 @@ mod tests {
             window,
         )
         .unwrap();
-        assert!((position - 104.0).abs() < 1e-6);
+        assert!((position - 616.0).abs() < 1e-6);
 
         render.render(
             super::OutputBufferMut::I16(&mut output[..256]),
@@ -726,14 +726,30 @@ mod tests {
             crate::position::load_callback_clock_snapshot_now(|| 1_000_000_000);
         assert!(!window.device_correlated);
         assert_eq!(window.total_frames, before + 256);
-        let position = crate::position::stream_position_frames_from_window(
+        // Between prev (1_008.5 ms) and last (1_020 ms), non-device-correlated
+        // mode advances forward from prev rather than projecting back from last.
+        let between = crate::position::stream_position_frames_from_window(
+            SAMPLE_RATE,
+            start,
+            1_009_000_000,
+            window,
+        )
+        .unwrap();
+        assert!((between - 1_048.0).abs() < 1e-6, "between={between}");
+        // Before both future anchors, two-anchor extrapolation stays bounded
+        // within ±0.2% of nominal sample rate instead of collapsing to 11.1 kHz.
+        let before_both = crate::position::stream_position_frames_from_window(
             SAMPLE_RATE,
             start,
             1_000_000_000,
             window,
         )
         .unwrap();
-        assert!((position - 417.391_304_347_826_06).abs() < 1e-6);
+        let expected_clamped = 1_152.0 - 20_000_000.0 * (48_000e-9 * 0.998);
+        assert!(
+            (before_both - expected_clamped).abs() < 1e-6,
+            "before_both={before_both} expected={expected_clamped}"
+        );
     }
 
     struct GlobalAudioGuard;

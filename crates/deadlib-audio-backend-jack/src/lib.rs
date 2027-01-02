@@ -404,11 +404,20 @@ impl JackCallbackState {
         if quality != OutputTimingQuality::Trusted {
             note_output_clock_fallback(now, log_enabled!(Level::Trace));
         }
-        let result = self.render.render(
-            OutputBufferMut::F32(&mut self.interleaved[..samples]),
-            CallbackInfo { anchor_nanos },
-            self.sfx_receiver.try_iter(),
-        );
+        let callback = CallbackInfo { anchor_nanos };
+        let result = if measured_anchor.is_some() {
+            self.render.render_with_device_clock(
+                OutputBufferMut::F32(&mut self.interleaved[..samples]),
+                callback,
+                self.sfx_receiver.try_iter(),
+            )
+        } else {
+            self.render.render(
+                OutputBufferMut::F32(&mut self.interleaved[..samples]),
+                callback,
+                self.sfx_receiver.try_iter(),
+            )
+        };
         report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         // SAFETY: JACK owns the port buffers for exactly this callback invocation,
         // and `port_buffer` returns slices over those frame-local buffers.

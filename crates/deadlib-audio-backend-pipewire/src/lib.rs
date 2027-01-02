@@ -11,7 +11,7 @@ use deadlib_audio_core::{
 };
 use deadlib_os::host_time::now_nanos;
 use std::cell::UnsafeCell;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::mem;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
@@ -168,11 +168,20 @@ impl CallbackState {
         if heard_at_nanos.is_none() {
             note_output_clock_fallback(now, log_enabled!(Level::Trace));
         }
-        let result = self.render.render(
-            OutputBufferMut::F32(output),
-            CallbackInfo { anchor_nanos },
-            self.sfx_receiver.try_iter(),
-        );
+        let callback = CallbackInfo { anchor_nanos };
+        let result = if heard_at_nanos.is_some() {
+            self.render.render_with_device_clock(
+                OutputBufferMut::F32(output),
+                callback,
+                self.sfx_receiver.try_iter(),
+            )
+        } else {
+            self.render.render(
+                OutputBufferMut::F32(output),
+                callback,
+                self.sfx_receiver.try_iter(),
+            )
+        };
         report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         let period_ns = frames_to_nanos(sample_rate_hz, frames as u32);
         publish_output_timing(
@@ -393,12 +402,9 @@ fn connect(output: &mut PipeWireOutputStream) -> Result<(), String> {
         return Err("failed to start PipeWire thread loop".to_string());
     }
     output.loop_running = true;
-    // SAFETY: a NUL-terminated property list.
-    let properties = unsafe {
-        (api.pw_properties_new_string)(
-            c"media.type=Audio media.category=Playback media.role=Music".as_ptr(),
-        )
-    };
+    let property_string = stream_properties_string(shared.sample_rate_hz);
+    // SAFETY: `property_string` is a NUL-terminated property list kept alive for the call.
+    let properties = unsafe { (api.pw_properties_new_string)(property_string.as_ptr()) };
     if properties.is_null() {
         return Err("failed to allocate PipeWire stream properties".to_string());
     }
@@ -447,6 +453,21 @@ fn connect(output: &mut PipeWireOutputStream) -> Result<(), String> {
         return Err(error.unwrap_or_else(|| "unknown PipeWire error".to_string()));
     }
     Ok(())
+}
+
+#[inline(always)]
+fn suggested_latency_frames(sample_rate_hz: u32) -> u32 {
+    let target = (sample_rate_hz.max(1) / 200).clamp(128, 1024);
+    target.next_power_of_two().min(1024)
+}
+
+fn stream_properties_string(sample_rate_hz: u32) -> CString {
+    let sample_rate_hz = sample_rate_hz.max(1);
+    let latency_frames = suggested_latency_frames(sample_rate_hz);
+    CString::new(format!(
+        "media.type=Audio media.category=Playback media.role=Music node.latency={latency_frames}/{sample_rate_hz}"
+    ))
+    .expect("PipeWire stream property string contains no NUL")
 }
 
 #[inline(always)]
@@ -542,6 +563,19 @@ mod tests {
         assert_eq!(
             callback_timing(Some(456), 123),
             (456, OutputTimingQuality::Trusted)
+        );
+    }
+
+    #[test]
+    fn latency_request_tracks_sample_rate_in_power_of_two_quantums() {
+        assert_eq!(suggested_latency_frames(44_100), 256);
+        assert_eq!(suggested_latency_frames(48_000), 256);
+        assert_eq!(suggested_latency_frames(96_000), 512);
+        assert_eq!(suggested_latency_frames(192_000), 1024);
+        assert_eq!(suggested_latency_frames(384_000), 1024);
+        assert_eq!(
+            stream_properties_string(48_000).to_str().unwrap(),
+            "media.type=Audio media.category=Playback media.role=Music node.latency=256/48000"
         );
     }
 }

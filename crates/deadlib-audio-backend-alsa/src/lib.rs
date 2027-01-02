@@ -444,13 +444,22 @@ fn render_thread_inner(
     let mut clock_health = AlsaClockHealth::new();
     while !stop_flag.load(Ordering::Relaxed) {
         let timing_before = playback_status_timing(&pcm, actual.sample_rate_hz, &mut clock_health);
-        let result = render.render(
-            OutputBufferMut::I16(&mut mix),
-            CallbackInfo {
-                anchor_nanos: timing_before.playback_host_nanos,
-            },
-            sfx_receiver.try_iter(),
-        );
+        let callback = CallbackInfo {
+            anchor_nanos: timing_before.playback_host_nanos,
+        };
+        let result = if timing_before.device_correlated {
+            render.render_with_device_clock(
+                OutputBufferMut::I16(&mut mix),
+                callback,
+                sfx_receiver.try_iter(),
+            )
+        } else {
+            render.render(
+                OutputBufferMut::I16(&mut mix),
+                callback,
+                sfx_receiver.try_iter(),
+            )
+        };
         report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         write_period(&pcm, &mix, actual.channels, stop_flag, &prep.device_name)?;
         let timing_after = playback_status_timing(&pcm, actual.sample_rate_hz, &mut clock_health);
@@ -683,6 +692,7 @@ struct PlaybackStatusTiming {
     delay_frames: u32,
     estimated_output_delay_ns: u64,
     timing_quality: OutputTimingQuality,
+    device_correlated: bool,
 }
 
 /// When the next written frame plays, from the status report's
@@ -694,9 +704,9 @@ fn playback_status_timing(
     sample_rate_hz: u32,
     clock_health: &mut AlsaClockHealth,
 ) -> PlaybackStatusTiming {
-    let delay_frames_fallback = current_delay_frames_fallback(pcm);
-    let delay_ns_fallback = frames_to_nanos(sample_rate_hz, delay_frames_fallback);
-    let Some(status) = pcm.status().ok() else {
+    let Ok(status) = pcm.status() else {
+        let delay_frames_fallback = current_delay_frames_fallback(pcm);
+        let delay_ns_fallback = frames_to_nanos(sample_rate_hz, delay_frames_fallback);
         return fallback_timing(
             now_nanos(),
             delay_frames_fallback,
@@ -740,6 +750,7 @@ fn playback_status_timing(
         delay_frames,
         estimated_output_delay_ns: delay_ns,
         timing_quality: clock_health.note_success(status_host_nanos, playback_host_nanos),
+        device_correlated: true,
     }
 }
 
@@ -761,6 +772,7 @@ fn fallback_timing(
         delay_frames,
         estimated_output_delay_ns: delay_ns,
         timing_quality: OutputTimingQuality::Fallback,
+        device_correlated: false,
     }
 }
 
