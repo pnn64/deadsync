@@ -1177,7 +1177,11 @@ fn note_scroll_clock_initializes_from_config_and_emits_typed_request() {
         config::audio::NoteScrollClock::FrameStable.choice_index()
     );
 
-    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    #[cfg(any(
+        all(windows, target_pointer_width = "64", not(target_vendor = "win7")),
+        target_os = "linux",
+        target_os = "freebsd"
+    ))]
     {
         let effect = apply_submenu_choice_delta(&mut state, &asset_manager, 1, NavWrap::Wrap)
             .expect("refresh-aware clock should emit shell config work");

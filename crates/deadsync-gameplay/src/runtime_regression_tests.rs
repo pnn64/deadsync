@@ -2349,6 +2349,7 @@ mod runtime_regression_tests {
                 sampled_ns: host,
                 vblank_ns: host - host % 4_000_000,
                 period_ns: 4_000_000,
+                measured_latency_ns: None,
             }));
             let raw = control.advance_frame_clock(snapshot, 0.0025, || host);
             let frame = game.advance_frame_clock(snapshot, 0.0025, || host);

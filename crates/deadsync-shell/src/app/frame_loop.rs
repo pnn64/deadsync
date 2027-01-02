@@ -214,7 +214,11 @@ impl App {
             )
     }
 
-    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    #[cfg(any(
+        all(windows, target_pointer_width = "64", not(target_vendor = "win7")),
+        target_os = "linux",
+        target_os = "freebsd"
+    ))]
     fn sync_note_scroll_refresh(&mut self, window: &Window) {
         use deadlib_window::monitor::RefreshSampler;
         use deadsync_gameplay::{GameplayNoteScrollClock, NoteScrollRefresh};
@@ -232,8 +236,8 @@ impl App {
             return;
         };
 
-        // This estimate was calibrated for the ordinary uncapped Mailbox
-        // path. Check the actual swapchain mode in case of driver fallback.
+        // This estimate targets uncapped Vulkan Mailbox. Check the actual
+        // swapchain mode in case of driver fallback.
         let shell = &self.state.shell;
         let supported = self.backend_type == BackendType::Vulkan
             && !shell.vsync_enabled
@@ -252,14 +256,84 @@ impl App {
             game.set_note_scroll_refresh(None);
             return;
         }
-        let sampler = self
-            .refresh_sampler
-            .get_or_insert_with(|| RefreshSampler::new(window));
-        game.set_note_scroll_refresh(sampler.latest(window).map(|s| NoteScrollRefresh {
-            sampled_ns: s.sampled_ns,
-            vblank_ns: s.vblank_ns,
-            period_ns: s.period_ns,
-        }));
+        #[cfg(windows)]
+        let refresh = {
+            let sampler = self
+                .refresh_sampler
+                .get_or_insert_with(|| RefreshSampler::new(window));
+            sampler.latest(window).map(|s| NoteScrollRefresh {
+                sampled_ns: s.sampled_ns,
+                vblank_ns: s.vblank_ns,
+                period_ns: s.period_ns,
+                measured_latency_ns: None,
+            })
+        };
+        #[cfg(not(windows))]
+        let refresh = {
+            // Arm every frame while RefreshAware is active so the measured
+            // sample-to-scanout latency window tracks compositor shifts quickly.
+            let sampler = self
+                .refresh_sampler
+                .get_or_insert_with(|| RefreshSampler::with_interval_ns(window, 0));
+            sampler.latest_feedback(window).and_then(|fb| {
+                if !fb.is_vsync() {
+                    return None;
+                }
+                let sample = fb.refresh_sample()?;
+                Some(NoteScrollRefresh {
+                    sampled_ns: sample.sampled_ns,
+                    vblank_ns: sample.vblank_ns,
+                    period_ns: sample.period_ns,
+                    measured_latency_ns: fb.latency_ns(),
+                })
+            })
+        };
+        game.set_note_scroll_refresh(refresh);
+    }
+
+    fn queue_active_video_frames_inner(
+        dynamic_media: &mut crate::dynamic_media::DynamicMedia,
+        asset_manager: &mut RenderAssets,
+        screens: &mut crate::app::ScreensState,
+        current_screen: CurrentScreen,
+        total_elapsed: f32,
+    ) {
+        let gameplay_time = if dynamic_media.has_gameplay_video() {
+            match current_screen {
+                CurrentScreen::Gameplay => screens.gameplay_state.as_ref().map(|state| {
+                    deadsync_core::song_time::song_time_ns_to_seconds(
+                        state.current_music_time_ns(),
+                    )
+                }),
+                CurrentScreen::Practice => screens.practice_state.as_ref().map(|state| {
+                    deadsync_core::song_time::song_time_ns_to_seconds(
+                        state.gameplay.current_music_time_ns(),
+                    )
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ui_video_time = screens
+            .attract
+            .as_ref()
+            .filter(|_| current_screen == CurrentScreen::Init)
+            .map_or(total_elapsed, |intro| intro.timeline.playback_time());
+        dynamic_media.queue_video_frames(asset_manager, gameplay_time, ui_video_time);
+        let song = match current_screen {
+            CurrentScreen::Gameplay => screens.gameplay_state.as_mut(),
+            CurrentScreen::Practice => screens
+                .practice_state
+                .as_mut()
+                .map(|state| &mut state.gameplay),
+            _ => None,
+        };
+        if let Some(state) = song {
+            state.stage.for_each_song_video_position(|path, seconds, looped| {
+                dynamic_media.queue_song_lua_video_frame(asset_manager, path, seconds, looped);
+            });
+        }
     }
 
     pub(super) fn run_frame(
@@ -313,8 +387,6 @@ impl App {
         self.preload_gameplay();
         self.poll_gameplay_preload(event_loop);
         self.poll_pending_gameplay_init(event_loop);
-        #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
-        self.sync_note_scroll_refresh(&window);
 
         let screens = &mut self.state.screens;
         let mut sampled_ages = None;
@@ -345,6 +417,43 @@ impl App {
             self.state.shell.last_frame_end_time = Instant::now();
             return;
         }
+
+        // Upload active gameplay/practice video frames before arming display
+        // feedback and sampling the audio clock so heavy YUV uploads do not
+        // inflate sample-to-present latency on video frame boundaries.
+        let mut pre_step_video_uploaded = false;
+        let pre_step_screen = self.state.screens.current_screen;
+        if matches!(
+            pre_step_screen,
+            CurrentScreen::Gameplay | CurrentScreen::Practice
+        ) && !self.state.shell.should_skip_compose_and_draw()
+            && self.dynamic_media.has_active_video()
+            && let Some(backend) = &mut self.backend
+        {
+            let upload_started = collect_phase_timings.then(Instant::now);
+            Self::queue_active_video_frames_inner(
+                &mut self.dynamic_media,
+                &mut self.asset_manager,
+                &mut self.state.screens,
+                pre_step_screen,
+                total_elapsed,
+            );
+            self.asset_manager.drain_texture_uploads(
+                backend,
+                TextureUploadBudget {
+                    max_uploads: LIVE_TEXTURE_UPLOAD_MAX_OPS,
+                    max_bytes: LIVE_TEXTURE_UPLOAD_MAX_BYTES,
+                },
+            );
+            upload_us = upload_us.saturating_add(upload_started.map_or(0, elapsed_us_since));
+            pre_step_video_uploaded = true;
+        }
+        #[cfg(any(
+            all(windows, target_pointer_width = "64", not(target_vendor = "win7")),
+            target_os = "linux",
+            target_os = "freebsd"
+        ))]
+        self.sync_note_scroll_refresh(&window);
 
         let work_caps = frame_work::screen_caps(self.state.screens.current_screen);
         let maintenance_started = collect_phase_timings.then(Instant::now);
@@ -774,53 +883,14 @@ impl App {
                     }
                 }
             }
-            if self.dynamic_media.has_active_video() {
-                let gameplay_time = if self.dynamic_media.has_gameplay_video() {
-                    match current_screen {
-                        CurrentScreen::Gameplay => screens.gameplay_state.as_ref().map(|state| {
-                            deadsync_core::song_time::song_time_ns_to_seconds(
-                                state.current_music_time_ns(),
-                            )
-                        }),
-                        CurrentScreen::Practice => screens.practice_state.as_ref().map(|state| {
-                            deadsync_core::song_time::song_time_ns_to_seconds(
-                                state.gameplay.current_music_time_ns(),
-                            )
-                        }),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                let ui_video_time = self.state.screens.attract.as_ref()
-                    .filter(|_| current_screen == CurrentScreen::Init)
-                    .map_or(total_elapsed, |intro| intro.timeline.playback_time());
-                self.dynamic_media.queue_video_frames(
+            if !pre_step_video_uploaded && self.dynamic_media.has_active_video() {
+                Self::queue_active_video_frames_inner(
+                    &mut self.dynamic_media,
                     &mut self.asset_manager,
-                    gameplay_time,
-                    ui_video_time,
+                    &mut self.state.screens,
+                    current_screen,
+                    total_elapsed,
                 );
-                let screens = &mut self.state.screens;
-                let song = match current_screen {
-                    CurrentScreen::Gameplay => screens.gameplay_state.as_mut(),
-                    CurrentScreen::Practice => screens
-                        .practice_state
-                        .as_mut()
-                        .map(|state| &mut state.gameplay),
-                    _ => None,
-                };
-                if let Some(state) = song {
-                    state.stage.for_each_song_video_position(
-                        |path, seconds, looped| {
-                            self.dynamic_media.queue_song_lua_video_frame(
-                                &mut self.asset_manager,
-                                path,
-                                seconds,
-                                looped,
-                            );
-                        },
-                    );
-                }
             }
             self.asset_manager.queue_pending_generated_textures();
             self.asset_manager.drain_texture_uploads(
@@ -830,7 +900,7 @@ impl App {
                     max_bytes: LIVE_TEXTURE_UPLOAD_MAX_BYTES,
                 },
             );
-            upload_us = upload_started.map_or(0, elapsed_us_since);
+            upload_us = upload_us.saturating_add(upload_started.map_or(0, elapsed_us_since));
         }
         if self.state.screens.current_screen == CurrentScreen::PlayerOptions
             && let Some(state) = self.state.screens.player_options_state.as_mut()

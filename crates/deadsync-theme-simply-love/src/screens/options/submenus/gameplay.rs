@@ -38,7 +38,11 @@ pub(in crate::screens::options) const GAMEPLAY_OPTIONS_ROWS: &[SubRow] = &[
         choices: &[
             localized_choice("OptionsGameplay", "NoteScrollClockRawAudio"),
             localized_choice("OptionsGameplay", "NoteScrollClockFrameStable"),
-            #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+            #[cfg(any(
+                all(windows, target_pointer_width = "64", not(target_vendor = "win7")),
+                target_os = "linux",
+                target_os = "freebsd"
+            ))]
             localized_choice("OptionsGameplay", "NoteScrollClockRefreshAware"),
         ],
         inline: true,

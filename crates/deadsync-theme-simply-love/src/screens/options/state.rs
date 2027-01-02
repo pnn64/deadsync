@@ -1291,7 +1291,11 @@ pub fn init(view: OptionsInitView) -> State {
         GAMEPLAY_OPTIONS_ROWS,
         SubRowId::NoteScrollClock,
         match cfg.note_scroll_clock {
-            #[cfg(not(all(windows, target_pointer_width = "64", not(target_vendor = "win7"))))]
+            #[cfg(not(any(
+                all(windows, target_pointer_width = "64", not(target_vendor = "win7")),
+                target_os = "linux",
+                target_os = "freebsd"
+            )))]
             config::audio::NoteScrollClock::RefreshAware => 0,
             clock => clock.choice_index(),
         },
