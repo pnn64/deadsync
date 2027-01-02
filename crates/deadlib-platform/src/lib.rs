@@ -14,6 +14,8 @@ pub mod host_time;
 pub mod idle_inhibit;
 pub mod ini;
 pub mod input;
+#[cfg(target_os = "linux")]
+pub mod linux_rt;
 pub mod lock_wait;
 pub mod logging;
 pub mod network;

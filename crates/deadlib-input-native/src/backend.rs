@@ -160,7 +160,31 @@ fn restore_input_thread(token: usize) {
     deadlib_platform::windows_rt::restore_thread_policy_token(token);
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[inline(always)]
+fn boost_input_thread() -> InputThreadPolicy {
+    let guard = deadlib_platform::linux_rt::boost_current_thread(
+        deadlib_platform::linux_rt::ThreadRole::Input,
+    );
+    let token = Box::into_raw(Box::new(guard)) as usize;
+    InputThreadPolicy::new(token, restore_input_thread)
+}
+
+#[cfg(target_os = "linux")]
+#[inline(always)]
+fn restore_input_thread(token: usize) {
+    if token != 0 {
+        // SAFETY: `token` came from `Box::into_raw` in `boost_input_thread`
+        // above and is consumed exactly once when `InputThreadPolicy` drops.
+        unsafe {
+            drop(Box::from_raw(
+                token as *mut deadlib_platform::linux_rt::ThreadPolicyGuard,
+            ));
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 #[inline(always)]
 const fn boost_input_thread() -> InputThreadPolicy {
     InputThreadPolicy::none()

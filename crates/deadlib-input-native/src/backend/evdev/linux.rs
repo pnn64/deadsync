@@ -1195,6 +1195,7 @@ fn run_inner(
     mut emit_key: impl FnMut(RawKeyboardEvent),
     host: BackendHost,
 ) {
+    let _thread_policy = host.boost_input_thread();
     let discovery = init_discovery();
     let mut devs: Vec<Dev> = Vec::new();
     let mut key_devs: Vec<KeyDev> = Vec::new();

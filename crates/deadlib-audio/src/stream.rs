@@ -16,6 +16,8 @@ use deadlib_audio_decode::resample::{
     drop_front_samples, saturating_i64_from_u64, write_channel_mapped_i16, write_resampler_output,
 };
 use deadlib_audio_resample::{OUTPUT_FRAMES as OUT_FRAMES_PER_CALL, Resampler, SINC_LEN};
+#[cfg(target_os = "linux")]
+use deadlib_platform::linux_rt::{ThreadRole, boost_current_thread};
 #[cfg(windows)]
 use deadlib_platform::windows_rt::{ThreadRole, boost_current_thread};
 use deadlib_log::{debug, error, warn};
@@ -440,7 +442,7 @@ pub fn spawn_music_decoder_thread(
         // Dev/test profiles unwind and can return the writer after a decoder
         // panic. Shipped profiles abort the process per the workspace policy.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             let _thread_policy = boost_current_thread(ThreadRole::AudioDecode);
             music_decoder_thread_loop(path, cut, looping, &decoder_control, &mut writer, context)
         }));

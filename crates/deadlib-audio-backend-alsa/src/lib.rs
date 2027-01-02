@@ -7,11 +7,12 @@ mod sys;
 use deadlib_audio_core::diag::Level;
 use deadlib_audio_core::{
     AudioOutputMode, CallbackInfo, OutputBackendReady, OutputBufferMut, OutputTelemetryClock,
-    OutputTimingQuality, RenderState, SfxReceiver, info, log_enabled, note_output_clock_fallback,
-    note_output_underrun, publish_output_timing, publish_output_timing_quality,
-    report_audio_render_callback, warn,
+    OutputTimingQuality, RenderState, SfxReceiver, debug, info, log_enabled,
+    note_output_clock_fallback, note_output_underrun, publish_output_timing,
+    publish_output_timing_quality, report_audio_render_callback, warn,
 };
 use deadlib_os::host_time::{now_nanos, timespec_nanos};
+use deadlib_os::linux_rt::{AppliedPolicy, ThreadRole, boost_current_thread};
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -411,6 +412,14 @@ fn render_thread_inner(
     stop_flag: &AtomicBool,
     ready_tx: &Sender<Result<(), String>>,
 ) -> Result<(), String> {
+    let _thread_policy = boost_current_thread(ThreadRole::AudioRender);
+    let applied = _thread_policy.applied();
+    if applied != AppliedPolicy::default() {
+        debug!(
+            "Applied Linux thread policy for audio_render (ALSA): timerslack_ns={:?} rt_prio={:?} nice={:?}",
+            applied.timer_slack_ns, applied.rt_priority, applied.nice
+        );
+    }
     let pcm = open_pcm(&prep.pcm_id)?;
     let actual = configure_run(
         &pcm,

@@ -270,6 +270,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(windows)]
     let _windows_timing = deadlib_platform::windows_rt::boost_main_thread_timing();
+    #[cfg(target_os = "linux")]
+    let _linux_timing = deadlib_platform::linux_rt::boost_main_thread_timing();
     app::load_profiles();
     // One-time merge of legacy per-profile pad configs into the machine store,
     // done at startup so the store is ready before any pad-config consumer.
