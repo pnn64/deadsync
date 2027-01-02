@@ -144,6 +144,7 @@ struct Window {
     fraction: Ptr,
     view: Ptr,
     content_type: Ptr,
+    idle_inhibitor: Ptr,
     presentation: [PresentationSlot; PRESENTATION_SLOTS],
     entered: Vec<*mut Output>,
     strips: [Ptr; 4],
@@ -204,6 +205,7 @@ struct Server {
     shape: Ptr,
     logical_manager: Ptr,
     content_types: Ptr,
+    idle_inhibit: Ptr,
     presentation: Ptr,
     presentation_monotonic: bool,
     shm: Ptr,
@@ -287,6 +289,9 @@ unsafe extern "C" fn global(s: *mut Server, reg: Ptr, id: u32, name: Name, v: u3
             b"wp_content_type_manager_v1" if (*s).content_types.is_null() => {
                 (*s).content_types = bind(CONTENT_TYPES.ptr(), 1);
             }
+            b"zwp_idle_inhibit_manager_v1" if (*s).idle_inhibit.is_null() => {
+                (*s).idle_inhibit = bind(IDLE_INHIBIT.ptr(), 1);
+            }
             b"wp_presentation" if (*s).presentation.is_null() => {
                 (*s).presentation = bind(PRESENTATION.ptr(), 3);
                 listen((*s).presentation, &PRESENTATION_EVENTS, s);
@@ -306,6 +311,7 @@ unsafe extern "C" fn close(ptr: usize) {
             p = next;
         }
         release(s.presentation);
+        release(s.idle_inhibit);
         release(s.content_types);
         release(s.logical_manager);
         for p in [
@@ -695,6 +701,7 @@ unsafe extern "C" fn destroy(ptr: usize) {
         }
         frame::clear(&mut w);
         for proxy in [
+            w.idle_inhibitor,
             w.content_type,
             w.deco,
             w.fraction,
@@ -738,6 +745,9 @@ unsafe fn setup(p: *mut Window, o: &Options) -> bool {
             if !w.content_type.is_null() {
                 send!(w.content_type, 1, CONTENT_TYPE_GAME);
             }
+        }
+        if !s.idle_inhibit.is_null() {
+            w.idle_inhibitor = new_proxy!(s.idle_inhibit, 1, IDLE_INHIBITOR.ptr(), w.surface);
         }
         if !s.decoration.is_null() {
             w.deco = new_proxy!(s.decoration, 1, DECORATION.ptr(), w.top);
@@ -1050,10 +1060,16 @@ mod tests {
                     window.supports_presentation_feedback(),
                     "compositor should advertise monotonic wp_presentation"
                 );
-                // Verify unity scale leaves viewport destination unset.
+                // Verify unity scale leaves viewport destination unset and
+                // idle inhibition attaches when the compositor advertises it.
                 let native = window.raw_owner() as *const Window;
                 unsafe {
                     assert!(!(*native).viewport_destination);
+                    assert!(
+                        (*(*native).server).idle_inhibit.is_null()
+                            || !(*native).idle_inhibitor.is_null(),
+                        "expected zwp_idle_inhibitor_v1 when manager is advertised"
+                    );
                 }
                 self.sampler = Some(RefreshSampler::with_interval_ns(&window, 0));
                 self.window = Some(window);

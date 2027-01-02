@@ -190,6 +190,18 @@ pub(super) static CONTENT_TYPE: Descriptor = Descriptor::new(
     &[DESTROY, msg(c"set_content_type", c"u")],
     &[],
 );
+pub(super) static IDLE_INHIBIT: Descriptor = Descriptor::new(
+    c"zwp_idle_inhibit_manager_v1",
+    1,
+    &[DESTROY, msg(c"create_inhibitor", c"no")],
+    &[],
+);
+pub(super) static IDLE_INHIBITOR: Descriptor = Descriptor::new(
+    c"zwp_idle_inhibitor_v1",
+    1,
+    &[DESTROY],
+    &[],
+);
 pub(super) static PRESENTATION: Descriptor = Descriptor::new(
     c"wp_presentation",
     3,
