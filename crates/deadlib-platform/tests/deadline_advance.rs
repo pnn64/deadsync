@@ -1,6 +1,6 @@
 use deadlib_platform::frame_pacing::{
     FrameIntervalReason, FrameIntervalState, FrameLoopMode, FrameLoopState, FrameWaitControl,
-    advance_redraw_deadline,
+    advance_redraw_deadline, scheduled_redraw_poll_guard,
 };
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ fn wait_plans_preserve_deadlines_through_polling_and_stalls() {
             let plan = scheduler.plan_wait(now, policy);
             assert_eq!(plan.mode, FrameLoopMode::Scheduled(policy.reason, interval));
             assert_eq!(plan.redraw_reason, due.then_some("scheduled_maxfps"));
-            let guard = Duration::from_millis(1);
+            let guard = scheduled_redraw_poll_guard(policy.reason, interval);
             let control = if deadline.saturating_duration_since(now) <= guard {
                 FrameWaitControl::Poll
             } else {

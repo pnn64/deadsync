@@ -199,6 +199,7 @@ pub(super) struct State {
     pub minimized: AtomicBool,
     pub fullscreen_active: AtomicBool,
     pub fullscreen: Mutex<Option<Fullscreen>>,
+    pub presentation_seq: AtomicU64,
     pub presentation: Mutex<Option<PresentationFeedback>>,
 }
 impl State {
@@ -211,11 +212,7 @@ impl State {
         if thread::current().id() == self.hub.wake.owner {
             return self.apply(cmd, a, b, c);
         }
-        self.hub
-            .events
-            .lock()
-            .unwrap()
-            .push_back(Event::Command(self.id, cmd, a, b, c));
+        self.hub.push_event(Event::Command(self.id, cmd, a, b, c));
         self.hub.wake.signal();
         false
     }
@@ -290,6 +287,7 @@ impl Core {
             minimized: AtomicBool::new(false),
             fullscreen_active: AtomicBool::new(attrs.fullscreen.is_some()),
             fullscreen: Mutex::new(attrs.fullscreen),
+            presentation_seq: AtomicU64::new(0),
             presentation: Mutex::new(None),
         });
         let mut handles = Handles::default();
@@ -446,6 +444,14 @@ impl Window {
     }
     pub fn request_presentation_feedback(&self) -> bool {
         self.2 == WAYLAND && self.0.command(PRESENT_FEEDBACK, 0, 0, 0)
+    }
+    #[inline]
+    pub(super) fn request_presentation_feedback_at(&self, now_ns: u64) -> bool {
+        self.2 == WAYLAND && self.0.command(PRESENT_FEEDBACK, 0, now_ns as i64, 0)
+    }
+    #[inline]
+    pub(super) fn presentation_seq(&self) -> u64 {
+        self.0.presentation_seq.load(Acquire)
     }
     pub fn latest_presentation_feedback(&self) -> Option<PresentationFeedback> {
         if self.2 != WAYLAND {

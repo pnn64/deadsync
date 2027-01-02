@@ -303,8 +303,43 @@ impl FrameLoopModeTracker {
     }
 }
 
-// Wake early to poll through the last millisecond before the redraw deadline.
+// On Linux, PR_SET_TIMERSLACK=1ns + ppoll(timespec) yields ~30-60 us wakeup
+// precision, so a 250 us guard (capped at interval/2) keeps MaxFps deadlines
+// tight without busy-spinning 50-100% of each frame at 480-1000 FPS.
+// Non-Linux platforms keep a 1 ms guard for coarser OS timer granularity.
+// Background/occluded windows never need sub-millisecond busy-spin wakeups.
+#[cfg(target_os = "linux")]
+const SCHEDULED_REDRAW_POLL_GUARD: Duration = Duration::from_micros(250);
+#[cfg(not(target_os = "linux"))]
 const SCHEDULED_REDRAW_POLL_GUARD: Duration = Duration::from_micros(1_000);
+
+/// Returns the early-wake poll guard applied before a scheduled redraw deadline.
+#[inline(always)]
+#[must_use]
+pub const fn scheduled_redraw_poll_guard(
+    reason: FrameIntervalReason,
+    interval: Duration,
+) -> Duration {
+    match reason {
+        FrameIntervalReason::Background | FrameIntervalReason::MaxFpsBackground => Duration::ZERO,
+        FrameIntervalReason::None | FrameIntervalReason::MaxFps => {
+            #[cfg(target_os = "linux")]
+            {
+                let half = Duration::from_nanos((interval.as_nanos() / 2) as u64);
+                if half.as_nanos() < SCHEDULED_REDRAW_POLL_GUARD.as_nanos() {
+                    half
+                } else {
+                    SCHEDULED_REDRAW_POLL_GUARD
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = interval;
+                SCHEDULED_REDRAW_POLL_GUARD
+            }
+        }
+    }
+}
 
 /// Event-loop wait action, independent of the windowing backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -490,10 +525,11 @@ impl FrameLoopState {
             .advance_if_due(now, interval)
             .then(|| interval_state.reason.redraw_reason());
         let time_until_deadline = self.next_redraw_at.saturating_duration_since(now);
-        let control = if time_until_deadline <= SCHEDULED_REDRAW_POLL_GUARD {
+        let guard = scheduled_redraw_poll_guard(interval_state.reason, interval);
+        let control = if time_until_deadline <= guard {
             FrameWaitControl::Poll
         } else {
-            FrameWaitControl::WaitUntil(self.next_redraw_at - SCHEDULED_REDRAW_POLL_GUARD)
+            FrameWaitControl::WaitUntil(self.next_redraw_at - guard)
         };
         FrameWaitPlan {
             mode: FrameLoopMode::Scheduled(interval_state.reason, interval),

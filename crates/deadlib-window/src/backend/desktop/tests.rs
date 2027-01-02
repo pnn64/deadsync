@@ -79,6 +79,7 @@ fn queue_preserves_order_across_chunks_and_returns_rejected_values() {
         writer,
     });
     let proxy = EventLoopProxy(Arc::new(Queue {
+        has_items: AtomicBool::new(false),
         values: Mutex::new(Some(LinkedList::new())),
         wake,
     }));
@@ -172,4 +173,53 @@ fn presentation_feedback_refresh_conversion_and_arming_policy() {
     ));
     assert!(should_arm_feedback(Some(feedback), 116_000_000, 16_000_000));
     assert!(should_arm_feedback(Some(feedback), 100_000_000, 0));
+
+    // Phase-gated arming: during warmup (< 16 vblanks) paces by min_gap to
+    // avoid exhausting 32 slots; once locked, stays quiet mid-refresh and
+    // arms inside the predicted pre-vblank latch window.
+    let period = feedback.period_ns; // 4_167_292 ns (240 Hz)
+    assert!(should_arm_phase_gated(
+        Some(feedback),
+        4,
+        100_000_000,
+        700_000,
+        100_300_000,
+        0
+    ));
+    assert!(!should_arm_phase_gated(
+        Some(feedback),
+        4,
+        100_000_000,
+        100_000,
+        100_100_000,
+        0
+    ));
+    // Locked at armed_ns = 96_000_000 -> next latch at 100_167_292 and 104_334_584.
+    // Mid-cycle (phase ~ 2.0 ms) stays quiet:
+    assert!(!should_arm_phase_gated(
+        Some(feedback),
+        16,
+        100_000_000,
+        700_000,
+        102_167_292,
+        0
+    ));
+    // Inside lead window (~0.5 ms before 104_334_584) arms:
+    assert!(should_arm_phase_gated(
+        Some(feedback),
+        16,
+        100_000_000,
+        700_000,
+        103_834_584,
+        0
+    ));
+    // Stale (> 2.5 refreshes without feedback) immediately recovers mid-cycle:
+    assert!(should_arm_phase_gated(
+        Some(feedback),
+        16,
+        100_000_000,
+        700_000,
+        100_000_000 + period * 3,
+        0
+    ));
 }

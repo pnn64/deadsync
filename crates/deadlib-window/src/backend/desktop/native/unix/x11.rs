@@ -189,8 +189,21 @@ impl Server {
     }
 }
 fn rate(m: &abi::Mode) -> u32 {
-    let pixels = m.htotal as u64 * m.vtotal as u64;
-    m.clock.wrapping_mul(1000).checked_div(pixels).unwrap_or(0) as u32
+    const RR_INTERLACE: Id = 0x10;
+    const RR_DOUBLE_SCAN: Id = 0x20;
+    let mut vtotal = m.vtotal as u128;
+    if m.flags & RR_DOUBLE_SCAN != 0 {
+        vtotal *= 2;
+    }
+    let pixels = m.htotal as u128 * vtotal;
+    if pixels == 0 {
+        return 0;
+    }
+    let mut clock = m.clock as u128 * 1000;
+    if m.flags & RR_INTERLACE != 0 {
+        clock *= 2;
+    }
+    ((clock + pixels / 2) / pixels).min(u32::MAX as u128) as u32
 }
 fn locate(w: &mut Owner, s: &Server) {
     let mut best = -1;

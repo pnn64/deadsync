@@ -97,9 +97,16 @@ pub(super) struct Hub {
     pub ptr: usize,
     pub kind: i32,
     pub monitors: Mutex<Vec<MonitorHandle>>,
+    pub has_events: AtomicBool,
     pub events: Mutex<VecDeque<Event>>,
 }
 impl Hub {
+    #[inline]
+    pub(super) fn push_event(&self, event: Event) {
+        let mut guard = self.events.lock().unwrap();
+        guard.push_back(event);
+        self.has_events.store(true, Release);
+    }
     pub fn open(wake: Arc<Wake>) -> Result<Self, EventLoopError> {
         #[cfg(target_os = "macos")]
         let (kind, api) = (3, &appkit::API);
@@ -134,6 +141,7 @@ impl Hub {
             ptr,
             kind,
             monitors: Mutex::default(),
+            has_events: AtomicBool::new(false),
             events: Mutex::default(),
         };
         hub.refresh();
@@ -270,7 +278,7 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
             let key = appkit_key(a);
             #[cfg(not(target_os = "macos"))]
             let key = KeyCode::from_evdev_code(a as u16);
-            w.hub.events.lock().unwrap().push_back(Event::Text(
+            w.hub.push_event(Event::Text(
                 w.id,
                 key,
                 b & 1 != 0,
@@ -282,6 +290,7 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
         SCREEN => {
             if w.monitor.swap(a as u64, AcqRel) != a as u64 {
                 *w.presentation.lock().unwrap() = None;
+                w.presentation_seq.fetch_add(1, Release);
             }
             return;
         }
@@ -290,7 +299,7 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
             return;
         }
         OUTPUTS => {
-            w.hub.events.lock().unwrap().push_back(Event::Outputs);
+            w.hub.push_event(Event::Outputs);
             return;
         }
         FULLSCREEN => {
@@ -305,17 +314,14 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
         }
         _ => return,
     };
-    w.hub
-        .events
-        .lock()
-        .unwrap()
-        .push_back(Event::Window(w.id, event));
+    w.hub.push_event(Event::Window(w.id, event));
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(super) unsafe fn dw_presentation(state: *const State, feedback: PresentationFeedback) {
     let w = unsafe { &*state };
     *w.presentation.lock().unwrap() = Some(feedback);
+    w.presentation_seq.fetch_add(1, Release);
 }
 
 // Mapping compatible with winit 0.30.13 (Apache-2.0, see deadlib-platform/LICENSE-winit-APACHE).

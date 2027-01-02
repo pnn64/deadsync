@@ -84,6 +84,7 @@ impl Wake {
 }
 
 struct Queue<T> {
+    has_items: AtomicBool,
     values: Mutex<Option<LinkedList<Vec<T>>>>,
     wake: Arc<Wake>,
 }
@@ -106,6 +107,7 @@ impl<T> EventLoopProxy<T> {
             items.push_back(Vec::with_capacity(count));
         }
         items.back_mut().unwrap().push(event);
+        self.0.has_items.store(true, Release);
         drop(guard);
         if wake {
             self.0.wake.signal();
@@ -169,6 +171,7 @@ impl<T> EventLoopBuilder<T> {
                 windows: RefCell::new(Vec::new()),
             },
             queue: Arc::new(Queue {
+                has_items: AtomicBool::new(false),
                 values: Mutex::new(Some(LinkedList::new())),
                 wake,
             }),
@@ -226,41 +229,51 @@ impl<T> EventLoop<T> {
                 first = false;
                 app.resumed(&active);
             }
-            std::mem::swap(
-                &mut messages,
-                self.queue.values.lock().unwrap().as_mut().unwrap(),
-            );
-            while let Some(batch) = messages.front_mut() {
-                for value in batch.drain(..) {
-                    app.user_event(&active, value);
+            if self.queue.has_items.load(Acquire) {
+                {
+                    let mut guard = self.queue.values.lock().unwrap();
+                    std::mem::swap(&mut messages, guard.as_mut().unwrap());
+                    self.queue.has_items.store(false, Release);
                 }
-                if messages.len() == 1 {
-                    break;
-                }
-                messages.pop_front();
-            }
-            std::mem::swap(&mut batch, &mut hub.events.lock().unwrap());
-            for event in batch.drain(..) {
-                match event {
-                    Event::Command(id, cmd, a, b, c) => {
-                        if let Some(w) = self.core.windows.borrow().iter().find(|w| w.id == id) {
-                            w.apply(cmd, a, b, c);
-                        }
+                while let Some(batch) = messages.front_mut() {
+                    for value in batch.drain(..) {
+                        app.user_event(&active, value);
                     }
-                    Event::Outputs => hub.refresh(),
-                    Event::Window(id, event) => app.window_event(&active, id, event),
-                    Event::Text(id, code, pressed, repeat, text) => app.window_event(
-                        &active,
-                        id,
-                        WindowEvent::KeyboardInput {
-                            event: KeyEvent {
-                                code,
-                                pressed,
-                                repeat,
-                                text: text.as_str(),
+                    if messages.len() == 1 {
+                        break;
+                    }
+                    messages.pop_front();
+                }
+            }
+            if hub.has_events.load(Acquire) {
+                {
+                    let mut guard = hub.events.lock().unwrap();
+                    std::mem::swap(&mut batch, &mut guard);
+                    hub.has_events.store(false, Release);
+                }
+                for event in batch.drain(..) {
+                    match event {
+                        Event::Command(id, cmd, a, b, c) => {
+                            if let Some(w) = self.core.windows.borrow().iter().find(|w| w.id == id)
+                            {
+                                w.apply(cmd, a, b, c);
+                            }
+                        }
+                        Event::Outputs => hub.refresh(),
+                        Event::Window(id, event) => app.window_event(&active, id, event),
+                        Event::Text(id, code, pressed, repeat, text) => app.window_event(
+                            &active,
+                            id,
+                            WindowEvent::KeyboardInput {
+                                event: KeyEvent {
+                                    code,
+                                    pressed,
+                                    repeat,
+                                    text: text.as_str(),
+                                },
                             },
-                        },
-                    ),
+                        ),
+                    }
                 }
             }
             // Do not hold a RefCell borrow while the app can create another window.

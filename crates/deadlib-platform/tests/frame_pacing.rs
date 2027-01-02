@@ -123,9 +123,11 @@ fn state_changes_and_redraw_deadlines_are_latched() {
     assert_eq!(state.take_redraw_request_timing(now).1, "test");
     let plan = state.plan_wait(now, state.interval_state(false, false));
     assert_eq!(plan.redraw_reason, Some("scheduled_maxfps"));
+    let interval = frame_interval_for_max_fps(120).unwrap();
+    let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, interval);
     assert_eq!(
         plan.control,
-        FrameWaitControl::WaitUntil(now + Duration::from_nanos(7_333_333)),
+        FrameWaitControl::WaitUntil(now + (interval - guard)),
     );
 }
 
@@ -134,6 +136,7 @@ fn due_scheduled_frame_advances_and_requests_redraw() {
     let now = Instant::now();
     let interval = Duration::from_millis(16);
     let mut state = FrameLoopState::new(0, true, now);
+    let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, interval);
 
     let plan = state.plan_wait(
         now,
@@ -147,7 +150,7 @@ fn due_scheduled_frame_advances_and_requests_redraw() {
         plan,
         FrameWaitPlan {
             mode: FrameLoopMode::Scheduled(FrameIntervalReason::MaxFps, interval),
-            control: FrameWaitControl::WaitUntil(now + Duration::from_millis(15)),
+            control: FrameWaitControl::WaitUntil(now + (interval - guard)),
             redraw_reason: Some("scheduled_maxfps"),
         }
     );
@@ -160,14 +163,27 @@ fn scheduled_frame_polls_inside_deadline_guard_without_duplicate_redraw() {
     let mut state = FrameLoopState::new(0, true, start);
     let interval_state = FrameIntervalState {
         interval: Some(interval),
-        reason: FrameIntervalReason::Background,
+        reason: FrameIntervalReason::MaxFps,
     };
+    let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, interval);
     let _ = state.plan_wait(start, interval_state);
 
-    let plan = state.plan_wait(start + Duration::from_micros(15_500), interval_state);
+    let plan = state.plan_wait(start + interval - guard / 2, interval_state);
 
     assert_eq!(plan.control, FrameWaitControl::Poll);
     assert_eq!(plan.redraw_reason, None);
+
+    // Background throttling uses a zero poll guard to avoid busy-spinning
+    // occluded or unfocused windows.
+    let mut bg = FrameLoopState::new(0, true, start);
+    let bg_state = FrameIntervalState {
+        interval: Some(interval),
+        reason: FrameIntervalReason::Background,
+    };
+    let _ = bg.plan_wait(start, bg_state);
+    let bg_plan = bg.plan_wait(start + Duration::from_micros(15_900), bg_state);
+    assert_eq!(bg_plan.control, FrameWaitControl::WaitUntil(start + interval));
+    assert_eq!(bg_plan.redraw_reason, None);
 }
 
 #[test]
@@ -217,9 +233,10 @@ fn leaving_background_recovers_the_foreground_cadence_without_a_focus_event() {
         let plan = state.plan_wait(now, play);
         assert_eq!(plan.redraw_reason.is_some(), elapsed >= 10);
         let next_ms = (elapsed / 10 + 1) * 10;
+        let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, Duration::from_millis(10));
         assert_eq!(
             plan.control,
-            FrameWaitControl::WaitUntil(start + Duration::from_millis(next_ms - 1))
+            FrameWaitControl::WaitUntil(start + Duration::from_millis(next_ms) - guard)
         );
         assert_eq!(state.take_redraw_request_timing(now).1, "menu");
         assert_eq!(state.plan_wait(now, play).redraw_reason, None);
@@ -235,10 +252,11 @@ fn short_focus_changes_do_not_move_a_pending_foreground_deadline() {
     state.plan_wait(start, play);
     state.plan_wait(start + Duration::from_millis(2), menu);
     let plan = state.plan_wait(start + Duration::from_millis(4), play);
+    let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, Duration::from_millis(10));
     assert_eq!(plan.redraw_reason, None);
     assert_eq!(
         plan.control,
-        FrameWaitControl::WaitUntil(start + Duration::from_millis(9))
+        FrameWaitControl::WaitUntil(start + Duration::from_millis(10) - guard)
     );
 }
 
@@ -247,6 +265,7 @@ fn missed_frames_keep_cadence_and_the_first_pending_request() {
     let start = Instant::now();
     let mut state = FrameLoopState::new(50, true, start);
     let interval = state.interval_state(false, false);
+    let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, Duration::from_millis(20));
     let first = state.plan_wait(start, interval);
     assert_eq!(first.redraw_reason, Some("scheduled_maxfps"));
     assert!(!state.redraw_pending());
@@ -257,7 +276,7 @@ fn missed_frames_keep_cadence_and_the_first_pending_request() {
     assert_eq!(plan.redraw_reason, Some("scheduled_maxfps"));
     assert_eq!(
         plan.control,
-        FrameWaitControl::WaitUntil(start + Duration::from_millis(79))
+        FrameWaitControl::WaitUntil(start + Duration::from_millis(80) - guard)
     );
     state.note_redraw_requested(late, "scheduled_maxfps");
     assert_eq!(state.take_redraw_request_timing(late), (73_000, "input"));
@@ -270,16 +289,22 @@ fn scheduled_wait_polls_at_guard_boundary_and_redraws_only_at_deadline() {
     let start = Instant::now();
     let mut state = FrameLoopState::new(50, true, start);
     let interval = state.interval_state(false, false);
+    let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, Duration::from_millis(20));
+    let guard_start = Duration::from_millis(20) - guard;
     state.plan_wait(start, interval);
 
-    let before_guard = state.plan_wait(start + Duration::from_micros(18_999), interval);
+    let before_guard = state.plan_wait(start + guard_start - Duration::from_micros(1), interval);
     assert_eq!(
         before_guard.control,
-        FrameWaitControl::WaitUntil(start + Duration::from_millis(19))
+        FrameWaitControl::WaitUntil(start + guard_start)
     );
     assert_eq!(before_guard.redraw_reason, None);
-    for offset in [19_000, 19_001, 19_999] {
-        let plan = state.plan_wait(start + Duration::from_micros(offset), interval);
+    for at in [
+        guard_start,
+        guard_start + Duration::from_micros(1),
+        Duration::from_micros(19_999),
+    ] {
+        let plan = state.plan_wait(start + at, interval);
         assert_eq!(plan.control, FrameWaitControl::Poll);
         assert_eq!(plan.redraw_reason, None);
     }
@@ -287,7 +312,7 @@ fn scheduled_wait_polls_at_guard_boundary_and_redraws_only_at_deadline() {
     assert_eq!(due.redraw_reason, Some("scheduled_maxfps"));
     assert_eq!(
         due.control,
-        FrameWaitControl::WaitUntil(start + Duration::from_millis(39))
+        FrameWaitControl::WaitUntil(start + Duration::from_millis(40) - guard)
     );
 }
 
@@ -334,10 +359,11 @@ fn changing_frame_cap_resets_deadline_requests_and_mode_only() {
     state.set_window_occluded(false);
     let interval = state.interval_state(false, false);
     let plan = state.plan_wait(reset, interval);
+    let guard = scheduled_redraw_poll_guard(FrameIntervalReason::MaxFps, Duration::from_millis(10));
     assert_eq!(plan.redraw_reason, Some("scheduled_maxfps"));
     assert_eq!(
         plan.control,
-        FrameWaitControl::WaitUntil(reset + Duration::from_millis(9))
+        FrameWaitControl::WaitUntil(reset + Duration::from_millis(10) - guard)
     );
 }
 

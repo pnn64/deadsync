@@ -581,7 +581,7 @@ static FEEDBACK_EVENTS: Listener<3> = Listener([
     feedback_discarded as _,
 ]);
 
-unsafe fn arm_presentation(p: *mut Window) -> bool {
+unsafe fn arm_presentation(p: *mut Window, armed_ns: u64) -> bool {
     unsafe {
         let s = &*(*p).server;
         if s.presentation.is_null() || !s.presentation_monotonic || (*p).surface.is_null() {
@@ -613,7 +613,11 @@ unsafe fn arm_presentation(p: *mut Window) -> bool {
         }
         let slot = slots.add(index);
         (*slot).window = p;
-        (*slot).armed_ns = deadlib_platform::host_time::now_nanos();
+        (*slot).armed_ns = if armed_ns != 0 {
+            armed_ns
+        } else {
+            deadlib_platform::host_time::now_nanos()
+        };
         (*slot).output_id = 0;
         if !listen(proxy, &FEEDBACK_EVENTS, slot) {
             (api.destroy)(proxy);
@@ -632,7 +636,7 @@ unsafe extern "C" fn command(ptr: usize, cmd: i32, a: i64, b: i64, _: i64) -> bo
             if a == 1 {
                 return !(*s).presentation.is_null() && (*s).presentation_monotonic;
             }
-            return arm_presentation(p);
+            return arm_presentation(p, b.max(0) as u64);
         }
         let w = &mut *p;
         let s = w.server;
@@ -839,7 +843,7 @@ unsafe extern "C" fn pump(ptr: usize, wake: i32, mut ns: i64) -> i32 {
             }
             events |= OUTPUT;
         }
-        if (*s).repeat != 0 {
+        if (*s).repeat != 0 && ns != 0 {
             let delay = (*s)
                 .next
                 .unwrap()
@@ -864,16 +868,18 @@ unsafe extern "C" fn pump(ptr: usize, wake: i32, mut ns: i64) -> i32 {
             if (api.read)(d) < 0 {
                 return -1;
             }
+            if (api.pending)(d) < 0 {
+                return -1;
+            }
         } else {
             (api.cancel)(d);
         }
-        if (api.pending)(d) < 0 {
-            return -1;
-        }
-        if (*s).repeat != 0 && Instant::now() >= (*s).next.unwrap() {
-            input::emit(&*s, (*s).repeat, 3);
-            (*s).next =
-                Some(Instant::now() + Duration::from_nanos(1_000_000_000 / (*s).rate as u64));
+        if (*s).repeat != 0 {
+            let now = Instant::now();
+            if now >= (*s).next.unwrap() {
+                input::emit(&*s, (*s).repeat, 3);
+                (*s).next = Some(now + Duration::from_nanos(1_000_000_000 / (*s).rate as u64));
+            }
         }
         woken
     }

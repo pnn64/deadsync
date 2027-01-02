@@ -67,7 +67,7 @@ pub(super) struct Mode {
     pub vtotal: u32,
     name: Name,
     len: u32,
-    flags: Id,
+    pub flags: Id,
 }
 #[repr(C)]
 pub(super) struct Resources {

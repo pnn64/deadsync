@@ -12,6 +12,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::io::ErrorKind;
 use std::mem::{MaybeUninit, size_of};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -983,6 +984,38 @@ fn remove_dev_by_path(
     }
 }
 
+enum ReadBatch {
+    Bytes(usize),
+    WouldBlock,
+    ClosedOrError,
+}
+
+fn open_evdev_nonblocking(path: &str) -> std::io::Result<std::fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(sys::O_NONBLOCK)
+        .open(path)
+}
+
+fn read_evdev_batch(fd: i32, buf: &mut [u8]) -> ReadBatch {
+    loop {
+        // SAFETY: `buf` is valid writable storage for `InputEventRaw` values
+        // and `fd` is an open non-blocking evdev file descriptor.
+        let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            return ReadBatch::Bytes(n as usize);
+        }
+        if n == 0 {
+            return ReadBatch::ClosedOrError;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(sys::EINTR) => continue,
+            Some(sys::EAGAIN) => return ReadBatch::WouldBlock,
+            _ => return ReadBatch::ClosedOrError,
+        }
+    }
+}
+
 fn open_dev(
     spec: DevSpec,
     id: PadId,
@@ -990,7 +1023,7 @@ fn open_dev(
     axis_fix: bool,
     emit_sys: &mut impl FnMut(GpSystemEvent),
 ) -> Option<Dev> {
-    let file = match std::fs::File::open(&spec.path) {
+    let file = match open_evdev_nonblocking(&spec.path) {
         Ok(file) => file,
         Err(err) => {
             warn!(
@@ -1035,7 +1068,7 @@ fn open_key_dev(
     unreadable: &mut Vec<String>,
     stats: Option<&mut KeyboardStartupStats>,
 ) -> Option<KeyDev> {
-    let file = match std::fs::File::open(&spec.path) {
+    let file = match open_evdev_nonblocking(&spec.path) {
         Ok(file) => file,
         Err(err) if node_vanished(&err) => {
             debug!(
@@ -1326,63 +1359,63 @@ fn run_inner(
                 continue;
             }
 
-            // SAFETY: `buf_bytes` is writable storage for `InputEventRaw` values,
-            // and the fd comes from the matching open evdev device.
-            let n = unsafe {
-                read(
-                    pollfds[i + dev_offset].fd,
-                    buf_bytes.as_mut_ptr().cast(),
-                    buf_bytes.len(),
-                )
-            };
-            if n <= 0 {
-                remove.push(i);
-                continue;
-            }
-
+            let fd = pollfds[i + dev_offset].fd;
             let dev = &mut devs[i];
-            let count = (n as usize / size_of::<InputEventRaw>()).min(buf.len());
+            loop {
+                let n = match read_evdev_batch(fd, buf_bytes) {
+                    ReadBatch::Bytes(n) => n,
+                    ReadBatch::WouldBlock => break,
+                    ReadBatch::ClosedOrError => {
+                        remove.push(i);
+                        break;
+                    }
+                };
+                let count = (n / size_of::<InputEventRaw>()).min(buf.len());
 
-            for event in buf.iter().take(count) {
-                // SAFETY: `count` is derived from the number of bytes returned by
-                // `read`, so the first `count` entries of `buf` were initialized by
-                // the kernel in this iteration.
-                let ev = unsafe { event.assume_init() };
-                if ev.type_ == EV_SYN {
-                    continue;
-                }
-                if ev.type_ == EV_KEY {
-                    if ev.value == 2 {
+                for event in buf.iter().take(count) {
+                    // SAFETY: `count` is derived from the number of bytes returned by
+                    // `read`, so the first `count` entries of `buf` were initialized by
+                    // the kernel in this iteration.
+                    let ev = unsafe { event.assume_init() };
+                    if ev.type_ == EV_SYN {
+                        continue;
+                    }
+                    if ev.type_ == EV_KEY {
+                        if ev.value == 2 {
+                            continue;
+                        }
+                        let (event_timestamp, event_host_nanos) =
+                            receipt.event_time(host, i64::from(ev.tv_sec), i64::from(ev.tv_usec));
+                        let pressed = ev.value != 0;
+                        emit_pad(PadEvent::RawButton {
+                            id: dev.id,
+                            timestamp: event_timestamp,
+                            host_nanos: event_host_nanos,
+                            code: PadCode(code_u32(ev.type_, ev.code)),
+                            uuid: dev.uuid,
+                            value: if pressed { 1.0 } else { 0.0 },
+                            pressed,
+                        });
+                        continue;
+                    }
+                    if ev.type_ != EV_ABS {
                         continue;
                     }
                     let (event_timestamp, event_host_nanos) =
                         receipt.event_time(host, i64::from(ev.tv_sec), i64::from(ev.tv_usec));
-                    let pressed = ev.value != 0;
-                    emit_pad(PadEvent::RawButton {
-                        id: dev.id,
-                        timestamp: event_timestamp,
-                        host_nanos: event_host_nanos,
-                        code: PadCode(code_u32(ev.type_, ev.code)),
-                        uuid: dev.uuid,
-                        value: if pressed { 1.0 } else { 0.0 },
-                        pressed,
-                    });
-                    continue;
-                }
-                if ev.type_ != EV_ABS {
-                    continue;
-                }
-                let (event_timestamp, event_host_nanos) =
-                    receipt.event_time(host, i64::from(ev.tv_sec), i64::from(ev.tv_usec));
 
-                emit_abs_event(
-                    dev,
-                    ev.code,
-                    ev.value,
-                    event_timestamp,
-                    event_host_nanos,
-                    &mut emit_pad,
-                );
+                    emit_abs_event(
+                        dev,
+                        ev.code,
+                        ev.value,
+                        event_timestamp,
+                        event_host_nanos,
+                        &mut emit_pad,
+                    );
+                }
+                if n < buf_bytes.len() {
+                    break;
+                }
             }
         }
 
@@ -1396,47 +1429,47 @@ fn run_inner(
                 continue;
             }
 
-            // SAFETY: `buf_bytes` is writable storage for `InputEventRaw` values,
-            // and the fd comes from the matching open evdev device.
-            let n = unsafe {
-                read(
-                    pollfds[i + key_offset].fd,
-                    buf_bytes.as_mut_ptr().cast(),
-                    buf_bytes.len(),
-                )
-            };
-            if n <= 0 {
-                key_remove.push(i);
-                continue;
-            }
-
-            let count = (n as usize / size_of::<InputEventRaw>()).min(buf.len());
-
-            for event in buf.iter().take(count) {
-                // SAFETY: `count` is derived from the number of bytes returned by
-                // `read`, so the first `count` entries of `buf` were initialized by
-                // the kernel in this iteration.
-                let ev = unsafe { event.assume_init() };
-                if ev.type_ != EV_KEY {
-                    continue;
-                }
-                let pressed = ev.value != 0;
-                if !keyboard_backend_active() || !keyboard_edge_captured(pressed) {
-                    continue;
-                }
-                let Some(code) = KeyCode::from_evdev_code(ev.code) else {
-                    continue;
+            let fd = pollfds[i + key_offset].fd;
+            loop {
+                let n = match read_evdev_batch(fd, buf_bytes) {
+                    ReadBatch::Bytes(n) => n,
+                    ReadBatch::WouldBlock => break,
+                    ReadBatch::ClosedOrError => {
+                        key_remove.push(i);
+                        break;
+                    }
                 };
-                let repeat = ev.value == 2;
-                let (event_timestamp, event_host_nanos) =
-                    receipt.event_time(host, i64::from(ev.tv_sec), i64::from(ev.tv_usec));
-                emit_key(RawKeyboardEvent {
-                    code,
-                    pressed,
-                    repeat,
-                    timestamp: event_timestamp,
-                    host_nanos: event_host_nanos,
-                });
+                let count = (n / size_of::<InputEventRaw>()).min(buf.len());
+
+                for event in buf.iter().take(count) {
+                    // SAFETY: `count` is derived from the number of bytes returned by
+                    // `read`, so the first `count` entries of `buf` were initialized by
+                    // the kernel in this iteration.
+                    let ev = unsafe { event.assume_init() };
+                    if ev.type_ != EV_KEY {
+                        continue;
+                    }
+                    let pressed = ev.value != 0;
+                    if !keyboard_backend_active() || !keyboard_edge_captured(pressed) {
+                        continue;
+                    }
+                    let Some(code) = KeyCode::from_evdev_code(ev.code) else {
+                        continue;
+                    };
+                    let repeat = ev.value == 2;
+                    let (event_timestamp, event_host_nanos) =
+                        receipt.event_time(host, i64::from(ev.tv_sec), i64::from(ev.tv_usec));
+                    emit_key(RawKeyboardEvent {
+                        code,
+                        pressed,
+                        repeat,
+                        timestamp: event_timestamp,
+                        host_nanos: event_host_nanos,
+                    });
+                }
+                if n < buf_bytes.len() {
+                    break;
+                }
             }
         }
 

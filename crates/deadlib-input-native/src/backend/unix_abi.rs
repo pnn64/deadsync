@@ -42,6 +42,8 @@ mod linux {
     } else {
         0x80000
     };
+    pub const O_NONBLOCK: c_int = IN_NONBLOCK;
+    pub const EINTR: c_int = 4;
     // EWOULDBLOCK aliases EAGAIN.
     pub const EAGAIN: c_int = 11;
 
