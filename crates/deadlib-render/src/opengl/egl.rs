@@ -19,8 +19,47 @@ const NONE: i32 = 0x3038;
 const EXTENSIONS: i32 = 0x3055;
 const TRACK_REFERENCES: i32 = 0x3352;
 const BAD_ATTRIBUTE: i32 = 0x3004;
+const PRESENT_OPAQUE_EXT: i32 = 0x31df;
+const CONTEXT_OPENGL_NO_ERROR_KHR: i32 = 0x31b3;
+const RED_SIZE: i32 = 0x3024;
+const GREEN_SIZE: i32 = 0x3023;
+const BLUE_SIZE: i32 = 0x3022;
+const ALPHA_SIZE: i32 = 0x3021;
+const DEPTH_SIZE: i32 = 0x3025;
+const STENCIL_SIZE: i32 = 0x3026;
+const CONFIG_ID: i32 = 0x3028;
+const SAMPLES: i32 = 0x3031;
+const SAMPLE_BUFFERS: i32 = 0x3032;
 const OPENGL: u32 = 0x30a2;
 const GLES: u32 = 0x30a0;
+
+/// Ranks EGL configs when there is no X11 visual constraint (Wayland).
+/// Lower tuple wins: non-MSAA, exact 8-bit RGB (avoiding 10-bit/FP16 configs
+/// that EGL 1.5 sorts ahead of 8-bit), opaque alpha=0 (enables Wayland direct
+/// scanout / zero-copy), no unused stencil buffer, and 24-bit depth.
+#[allow(clippy::too_many_arguments)]
+const fn wayland_config_rank(
+    r: i32,
+    g: i32,
+    b: i32,
+    a: i32,
+    depth: i32,
+    stencil: i32,
+    samples: i32,
+    sample_buffers: i32,
+) -> (u8, u8, u8, u8, u8) {
+    (
+        if sample_buffers != 0 || samples != 0 {
+            1
+        } else {
+            0
+        },
+        if r != 8 || g != 8 || b != 8 { 1 } else { 0 },
+        if a != 0 { 1 } else { 0 },
+        if stencil != 0 { 1 } else { 0 },
+        if depth != 24 { 1 } else { 0 },
+    )
+}
 
 #[derive(Clone, Copy)]
 enum Profile {
@@ -139,6 +178,9 @@ struct Display {
     surface_api: SurfaceApi,
     tracked: bool,
     version: (i32, i32),
+    has_create_context: bool,
+    has_create_context_no_error: bool,
+    has_present_opaque: bool,
 }
 impl Display {
     fn open(raw: RawDisplayHandle) -> io::Result<Self> {
@@ -267,30 +309,50 @@ impl Display {
         if unsafe { (api.eglInitialize)(raw, &mut major, &mut minor) } == 0 {
             return Err(egl_error(api, "eglInitialize"));
         }
+        let (has_create_context, has_create_context_no_error, has_present_opaque) =
+            with_extensions(api, raw, |list| {
+                (
+                    has_extension(list, b"EGL_KHR_create_context"),
+                    has_extension(list, b"EGL_KHR_create_context_no_error"),
+                    has_extension(list, b"EGL_EXT_present_opaque"),
+                )
+            });
         Ok(Self {
             api,
             raw,
             surface_api,
             tracked,
             version: (major, minor),
+            has_create_context,
+            has_create_context_no_error,
+            has_present_opaque,
         })
+    }
+
+    fn config_attrib(&self, config: Handle, attr: i32) -> i32 {
+        let mut value = 0;
+        if unsafe { (self.api.eglGetConfigAttrib)(self.raw, config, attr, &mut value) } != 0 {
+            value
+        } else {
+            0
+        }
     }
 
     fn config(&self, window: RawWindowHandle, profile: Profile) -> io::Result<Handle> {
         let attrs = [
             0x303f,
             0x308e, // RGB buffer
-            0x3024,
+            RED_SIZE,
             8,
-            0x3023,
+            GREEN_SIZE,
             8,
-            0x3022,
+            BLUE_SIZE,
             8, // R/G/B
-            0x3021,
+            ALPHA_SIZE,
             0,
-            0x3025,
+            DEPTH_SIZE,
             24,
-            0x3026,
+            STENCIL_SIZE,
             0, // alpha/depth/stencil
             0x3033,
             4, // window surface
@@ -311,49 +373,89 @@ impl Display {
             ),
             _ => None,
         };
-        // No visual constraint, e.g. Wayland: only the first sorted config
-        // is consumed. Don't query or allocate the full config array.
+        let mut configs = [ptr::null_mut(); 64];
+        let mut count = 0;
+        if unsafe {
+            (self.api.eglChooseConfig)(
+                self.raw,
+                attrs.as_ptr(),
+                configs.as_mut_ptr(),
+                configs.len() as i32,
+                &mut count,
+            )
+        } == 0
+        {
+            return Err(egl_error(self.api, "eglChooseConfig"));
+        }
+        let prefix = &configs[..count.max(0) as usize];
         if visual.is_none() {
-            let mut config = ptr::null_mut();
-            let mut count = 0;
-            if unsafe {
-                (self.api.eglChooseConfig)(self.raw, attrs.as_ptr(), &mut config, 1, &mut count)
-            } == 0
-            {
-                return Err(egl_error(self.api, "eglChooseConfig"));
+            // Wayland has no visual constraint, but EGL 1.5 sorts larger
+            // buffer sizes (ARGB8888 / RGB10A2) before opaque XRGB8888.
+            // Explicitly prefer non-MSAA R8G8B8A0 D24 S0 so Wayland fullscreen
+            // surfaces can engage direct scanout.
+            let rank = |&config: &Handle| {
+                wayland_config_rank(
+                    self.config_attrib(config, RED_SIZE),
+                    self.config_attrib(config, GREEN_SIZE),
+                    self.config_attrib(config, BLUE_SIZE),
+                    self.config_attrib(config, ALPHA_SIZE),
+                    self.config_attrib(config, DEPTH_SIZE),
+                    self.config_attrib(config, STENCIL_SIZE),
+                    self.config_attrib(config, SAMPLES),
+                    self.config_attrib(config, SAMPLE_BUFFERS),
+                )
+            };
+            let mut best = prefix
+                .iter()
+                .copied()
+                .filter(|c| !c.is_null())
+                .min_by_key(rank);
+            if count == configs.len() as i32 && best.is_none_or(|c| rank(&c) != (0, 0, 0, 0, 0)) {
+                let mut total = 0;
+                if unsafe {
+                    (self.api.eglChooseConfig)(
+                        self.raw,
+                        attrs.as_ptr(),
+                        ptr::null_mut(),
+                        0,
+                        &mut total,
+                    )
+                } != 0
+                    && total > configs.len() as i32
+                {
+                    let mut all = vec![ptr::null_mut(); total as usize];
+                    if unsafe {
+                        (self.api.eglChooseConfig)(
+                            self.raw,
+                            attrs.as_ptr(),
+                            all.as_mut_ptr(),
+                            total,
+                            &mut total,
+                        )
+                    } != 0
+                    {
+                        best = all
+                            .into_iter()
+                            .take(total.max(0) as usize)
+                            .filter(|c| !c.is_null())
+                            .min_by_key(rank);
+                    }
+                }
             }
-            if count > 0 && !config.is_null() {
+            if let Some(config) = best {
                 return Ok(config);
             }
         } else {
             // EGL ignores EGL_NATIVE_VISUAL_ID as a selection attribute.
-            // Read a bounded ordered prefix and filter by the window visual.
-            // Only allocate the complete list when the visual is not in it.
+            // Filter the bounded ordered prefix by the window visual first,
+            // and only allocate the complete list when the visual is not in it.
             let matches_visual = |config| {
                 let mut value = 0;
                 (unsafe { (self.api.eglGetConfigAttrib)(self.raw, config, 0x302e, &mut value) })
                     != 0
                     && Some(value as u32) == visual
             };
-            let mut configs = [ptr::null_mut(); 64];
-            let mut count = 0;
-            if unsafe {
-                (self.api.eglChooseConfig)(
-                    self.raw,
-                    attrs.as_ptr(),
-                    configs.as_mut_ptr(),
-                    configs.len() as i32,
-                    &mut count,
-                )
-            } == 0
-            {
-                return Err(egl_error(self.api, "eglChooseConfig"));
-            }
-            if let Some(config) = configs
-                .into_iter()
-                .take(count.max(0) as usize)
-                .find(|&config| matches_visual(config))
-            {
+            if let Some(config) = prefix.iter().copied().find(|&config| matches_visual(config)) {
                 return Ok(config);
             }
             if count == configs.len() as i32 {
@@ -397,16 +499,21 @@ impl Display {
         Err(io::Error::other("No suitable EGL window config"))
     }
 
-    fn surface(&self, config: Handle, window: &mut NativeWindow) -> io::Result<Handle> {
-        let attrs = [0x3086, 0x3084, NONE]; // render buffer / back buffer
-        let surface = unsafe {
+    fn create_surface_with_attrs(
+        &self,
+        config: Handle,
+        window: &mut NativeWindow,
+        attrs: &[i32],
+    ) -> Handle {
+        unsafe {
             match self.surface_api {
-                SurfaceApi::Platform(create) => create(
-                    self.raw,
-                    config,
-                    window.platform(),
-                    attrs.map(|v| v as isize).as_ptr(),
-                ),
+                SurfaceApi::Platform(create) => {
+                    let mut wide = [NONE as isize; 7];
+                    for (dst, &src) in wide.iter_mut().zip(attrs) {
+                        *dst = src as isize;
+                    }
+                    create(self.raw, config, window.platform(), wide.as_ptr())
+                }
                 SurfaceApi::Ext(create) => {
                     create(self.raw, config, window.platform(), attrs.as_ptr())
                 }
@@ -417,11 +524,25 @@ impl Display {
                     attrs.as_ptr(),
                 ),
             }
-        };
+        }
+    }
+
+    fn surface(&self, config: Handle, window: &mut NativeWindow) -> io::Result<(Handle, bool)> {
+        if self.has_present_opaque {
+            let opaque_attrs = [0x3086, 0x3084, PRESENT_OPAQUE_EXT, 1, NONE];
+            let surface = self.create_surface_with_attrs(config, window, &opaque_attrs);
+            if !surface.is_null() {
+                return Ok((surface, true));
+            }
+            // Clear the error and fall back without EGL_PRESENT_OPAQUE_EXT.
+            unsafe { (self.api.eglGetError)() };
+        }
+        let attrs = [0x3086, 0x3084, NONE]; // render buffer / back buffer
+        let surface = self.create_surface_with_attrs(config, window, &attrs);
         if surface.is_null() {
             Err(egl_error(self.api, "eglCreateWindowSurface"))
         } else {
-            Ok(surface)
+            Ok((surface, false))
         }
     }
 
@@ -434,34 +555,55 @@ impl Display {
     ) -> io::Result<(Handle, Handle)> {
         let api = self.api;
         let config = self.config(raw, profile)?;
-        let surface = self.surface(config, window)?;
+        let (surface, present_opaque) = self.surface(config, window)?;
         let result = (|| {
             if unsafe { (api.eglBindAPI)(profile.api()) } == 0 {
                 return Err(egl_error(api, "eglBindAPI"));
             }
-            let mut attrs = [NONE; 9];
+            let mut attrs = [NONE; 11];
+            let mut next_attr = 0usize;
             match profile {
                 Profile::Core => {
-                    if self.version < (1, 5)
-                        && !with_extensions(api, self.raw, |list| {
-                            has_extension(list, b"EGL_KHR_create_context")
-                        })
-                    {
+                    if self.version < (1, 5) && !self.has_create_context {
                         return Err(io::Error::other("EGL cannot request a core context"));
                     }
                     attrs[..6].copy_from_slice(&[0x3098, 3, 0x30fb, 3, 0x30fd, 1]);
+                    next_attr = 6;
                     if debug && self.version >= (1, 5) {
                         attrs[6..8].copy_from_slice(&[0x31b0, 1]);
+                        next_attr = 8;
                     }
                 }
-                Profile::Es => attrs[..2].copy_from_slice(&[0x3098, 3]),
+                Profile::Es => {
+                    attrs[..2].copy_from_slice(&[0x3098, 3]);
+                    next_attr = 2;
+                }
                 // An unversioned desktop request returns the driver's best
                 // backwards-compatible context, including on EGL 1.4.
                 Profile::Compatibility => {}
             }
-            let context = unsafe {
-                (api.eglCreateContext)(self.raw, config, ptr::null_mut(), attrs.as_ptr())
-            };
+            let want_no_error = !debug
+                && self.has_create_context_no_error
+                && matches!(profile, Profile::Core | Profile::Es);
+            let mut no_error = false;
+            let mut context = ptr::null_mut();
+            if want_no_error {
+                attrs[next_attr..next_attr + 2].copy_from_slice(&[CONTEXT_OPENGL_NO_ERROR_KHR, 1]);
+                context = unsafe {
+                    (api.eglCreateContext)(self.raw, config, ptr::null_mut(), attrs.as_ptr())
+                };
+                if !context.is_null() {
+                    no_error = true;
+                } else {
+                    unsafe { (api.eglGetError)() };
+                    attrs[next_attr..next_attr + 2].copy_from_slice(&[NONE, NONE]);
+                }
+            }
+            if context.is_null() {
+                context = unsafe {
+                    (api.eglCreateContext)(self.raw, config, ptr::null_mut(), attrs.as_ptr())
+                };
+            }
             if context.is_null() {
                 return Err(egl_error(api, "eglCreateContext"));
             }
@@ -472,6 +614,19 @@ impl Display {
                 }
                 return Err(error);
             }
+            deadlib_log::info!(
+                "EGL: config=0x{:02x} rgba={}/{}/{}/{} depth={} stencil={} samples={} present_opaque={} no_error={}",
+                self.config_attrib(config, CONFIG_ID),
+                self.config_attrib(config, RED_SIZE),
+                self.config_attrib(config, GREEN_SIZE),
+                self.config_attrib(config, BLUE_SIZE),
+                self.config_attrib(config, ALPHA_SIZE),
+                self.config_attrib(config, DEPTH_SIZE),
+                self.config_attrib(config, STENCIL_SIZE),
+                self.config_attrib(config, SAMPLES),
+                present_opaque,
+                no_error
+            );
             Ok((surface, context))
         })();
         if result.is_err() {
@@ -630,5 +785,25 @@ impl Drop for Context {
             (api.eglDestroyContext)(display, self.context);
             (api.eglDestroySurface)(display, self.surface);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wayland_config_rank;
+
+    #[test]
+    fn wayland_config_rank_prefers_opaque_8bit_non_msaa_no_stencil() {
+        let opaque_no_stencil = wayland_config_rank(8, 8, 8, 0, 24, 0, 0, 0);
+        let opaque_stencil = wayland_config_rank(8, 8, 8, 0, 24, 8, 0, 0);
+        let argb8888 = wayland_config_rank(8, 8, 8, 8, 24, 0, 0, 0);
+        let rgb10a2 = wayland_config_rank(10, 10, 10, 2, 24, 0, 0, 0);
+        let msaa = wayland_config_rank(8, 8, 8, 0, 24, 0, 4, 1);
+
+        assert_eq!(opaque_no_stencil, (0, 0, 0, 0, 0));
+        assert!(opaque_no_stencil < opaque_stencil);
+        assert!(opaque_stencil < argb8888);
+        assert!(argb8888 < rgb10a2);
+        assert!(rgb10a2 < msaa);
     }
 }

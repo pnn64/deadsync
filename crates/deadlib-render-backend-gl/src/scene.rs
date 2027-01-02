@@ -329,7 +329,7 @@ impl Store {
         vao: 0,
         mapped: ptr::null_mut(),
     };
-    fn create(&mut self, g: &Gl, bytes: isize, mode: UploadMode) -> Result<()> {
+    fn create(&mut self, g: &Gl, bytes: isize, mode: UploadMode, pre_touch: bool) -> Result<()> {
         unsafe {
             if let Some(api) = &g.modern {
                 (api.gen_vaos)(1, &mut self.vao);
@@ -347,15 +347,13 @@ impl Store {
                 if self.mapped.is_null() {
                     return Err(Error::Unavailable("scene persistent mapping"));
                 }
-                ptr::write_bytes(self.mapped, 0, bytes as usize);
+                if pre_touch {
+                    for offset in (0..bytes as usize).step_by(4096) {
+                        self.mapped.add(offset).write(0);
+                    }
+                }
             } else {
-                let zero = vec![0u8; bytes as usize];
-                (g.buffer_data)(
-                    gl::ARRAY_BUFFER,
-                    bytes,
-                    zero.as_ptr().cast(),
-                    gl::STREAM_DRAW,
-                );
+                (g.buffer_data)(gl::ARRAY_BUFFER, bytes, ptr::null(), gl::STREAM_DRAW);
             }
             Ok(())
         }
@@ -459,11 +457,11 @@ impl Slot {
             if init_indices {
                 compat::upload_quad(g, indices);
             }
-            slot.mesh.create(g, bytes[1], mode)?;
-            slot.textured.create(g, bytes[2], mode)?;
+            slot.mesh.create(g, bytes[1], mode, true)?;
+            slot.textured.create(g, bytes[2], mode, true)?;
             return gl_check(g, "compatibility vertex stores");
         }
-        slot.sprites.create(g, bytes[0], mode)?;
+        slot.sprites.create(g, bytes[0], mode, true)?;
         unsafe {
             (g.bind_buffer)(gl::ELEMENT_ARRAY_BUFFER, indices);
             if init_indices {
@@ -476,18 +474,18 @@ impl Slot {
             }
             sprite_attrs(g, 0, true);
         }
-        slot.mesh.create(g, bytes[1], mode)?;
+        slot.mesh.create(g, bytes[1], mode, true)?;
         unsafe {
             (g.enable_attrib)(0);
             (g.attrib_pointer)(0, 2, gl::FLOAT, 0, 24, ptr::null());
             (g.enable_attrib)(1);
             (g.attrib_pointer)(1, 4, gl::FLOAT, 0, 24, 8usize as *const c_void);
         }
-        slot.textured.create(g, bytes[2], mode)?;
+        slot.textured.create(g, bytes[2], mode, true)?;
         textured_vertex_attrs(g, true);
         slot.textured_bound = slot.textured.buffer;
         // The instance store's VAO owns the combined vertex/instance layout.
-        slot.textured_instances.create(g, bytes[3], mode)?;
+        slot.textured_instances.create(g, bytes[3], mode, true)?;
         textured_instance_attrs(g, 0, true);
         unsafe {
             (g.bind_buffer)(gl::ARRAY_BUFFER, slot.textured.buffer);
@@ -496,6 +494,69 @@ impl Slot {
         slot.base = 0;
         slot.textured_base = 0;
         gl_check(g, "scene slot stores")
+    }
+    fn grow_stores(
+        &mut self,
+        g: &Gl,
+        indices: u32,
+        bytes: [isize; 4],
+        mode: UploadMode,
+        grew: [bool; 4],
+    ) -> Result<()> {
+        if g.modern.is_none() {
+            if grew[1] {
+                self.mesh.destroy(g);
+                self.mesh.create(g, bytes[1], mode, false)?;
+            }
+            if grew[2] {
+                self.textured.destroy(g);
+                self.textured.create(g, bytes[2], mode, false)?;
+            }
+            return gl_check(g, "grow compatibility vertex stores");
+        }
+        if grew[0] {
+            self.sprites.destroy(g);
+            self.sprites.create(g, bytes[0], mode, false)?;
+            unsafe {
+                (g.bind_buffer)(gl::ELEMENT_ARRAY_BUFFER, indices);
+                sprite_attrs(g, 0, true);
+            }
+            self.base = 0;
+        }
+        if grew[1] {
+            self.mesh.destroy(g);
+            self.mesh.create(g, bytes[1], mode, false)?;
+            unsafe {
+                (g.enable_attrib)(0);
+                (g.attrib_pointer)(0, 2, gl::FLOAT, 0, 24, ptr::null());
+                (g.enable_attrib)(1);
+                (g.attrib_pointer)(1, 4, gl::FLOAT, 0, 24, 8usize as *const c_void);
+            }
+        }
+        if grew[2] {
+            self.textured.destroy(g);
+            self.textured.create(g, bytes[2], mode, false)?;
+            textured_vertex_attrs(g, true);
+        }
+        if grew[3] {
+            self.textured_instances.destroy(g);
+            self.textured_instances.create(g, bytes[3], mode, false)?;
+            textured_instance_attrs(g, 0, true);
+            unsafe {
+                (g.bind_buffer)(gl::ARRAY_BUFFER, self.textured.buffer);
+            }
+            textured_vertex_attrs(g, true);
+            self.textured_base = 0;
+            self.textured_bound = self.textured.buffer;
+        } else if grew[2] {
+            unsafe {
+                (g.modern().bind_vao)(self.textured_instances.vao);
+                (g.bind_buffer)(gl::ARRAY_BUFFER, self.textured.buffer);
+            }
+            textured_vertex_attrs(g, false);
+            self.textured_bound = self.textured.buffer;
+        }
+        gl_check(g, "grow scene slot stores")
     }
     fn destroy_stores(&mut self, g: &Gl) {
         self.sprites.destroy(g);
@@ -1088,9 +1149,37 @@ impl SceneRenderer {
     pub const fn base_instance(&self) -> bool {
         self.base_instance.is_some()
     }
+    fn retire_slot_fences(&mut self) -> Result<()> {
+        let Some(api) = &self.gl.modern else {
+            return Ok(());
+        };
+        for slot in &mut self.slots[..self.cfg.slots] {
+            if slot.fence.is_null() {
+                continue;
+            }
+            let status = unsafe {
+                (api.client_wait)(slot.fence, gl::SYNC_FLUSH_COMMANDS_BIT, u64::MAX)
+            };
+            match status {
+                gl::ALREADY_SIGNALED | gl::CONDITION_SATISFIED => {
+                    unsafe { (api.delete_sync)(slot.fence) };
+                    slot.fence = ptr::null_mut();
+                    self.completed = self.completed.max(slot.serial);
+                }
+                code => {
+                    self.poisoned = true;
+                    return Err(Error::Gl {
+                        operation: "glClientWaitSync",
+                        code,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
     /// Warm an adaptive resource budget for real frame streams. The normal
-    /// draw path stays fixed-capacity. Growth is exceptional and retires all
-    /// GPU reads before replacing mapped stores; no old ranges are copied.
+    /// draw path stays fixed-capacity. Growth retires only live slot fences
+    /// and replaces only the overflowing stream(s); no old ranges are copied.
     pub fn reserve_frame(
         &mut self,
         sprites: usize,
@@ -1122,17 +1211,18 @@ impl SceneRenderer {
                 .try_reserve_exact(cfg.max_targets - self.targets.len())
                 .map_err(|_| Error::Unavailable("AFT slot allocation"))?;
         }
-        if cfg.max_sprites != self.cfg.max_sprites
-            || cfg.max_mesh_vertices != self.cfg.max_mesh_vertices
-            || cfg.max_textured_vertices != self.cfg.max_textured_vertices
-            || cfg.max_textured_instances != self.cfg.max_textured_instances
-        {
+        let grew = [
+            cfg.max_sprites != self.cfg.max_sprites,
+            cfg.max_mesh_vertices != self.cfg.max_mesh_vertices,
+            cfg.max_textured_vertices != self.cfg.max_textured_vertices,
+            cfg.max_textured_instances != self.cfg.max_textured_instances,
+        ];
+        if grew.into_iter().any(|g| g) {
             let bytes = config_bytes(cfg)?;
-            self.wait_idle()?;
+            self.retire_slot_fences()?;
             let g = &self.gl;
             for slot in &mut self.slots[..cfg.slots] {
-                slot.destroy_stores(g);
-                if let Err(e) = slot.create_stores(g, self.indices, bytes, self.mode, false) {
+                if let Err(e) = slot.grow_stores(g, self.indices, bytes, self.mode, grew) {
                     self.poisoned = true;
                     return Err(e);
                 }
@@ -1162,8 +1252,7 @@ impl SceneRenderer {
         let unpack = self
             .video
             .as_mut()
-            .filter(|_| !self.cfg.vsync)
-            .and_then(|video| video.stage(update.data, self.serial, self.completed));
+            .and_then(|video| video.stage(&self.gl, update.data, self.serial, self.completed));
         self.textures
             .update(&self.gl, update, self.completed, unpack)
     }
@@ -1178,16 +1267,13 @@ impl SceneRenderer {
         }
         self.state.invalidate_textures();
         let id = self.textures.create(&self.gl, data, sampler, dynamic)?;
-        // On NVIDIA's threaded WGL path a client-memory upload can block the
-        // game after it samples the song clock. Share a single optional buffer
-        // across videos. Older GL implementations retain direct uploads.
+        // Share a resizable 2-slot persistent PBO ring across dynamic YUV
+        // videos whenever `GL_ARB_buffer_storage` is available so video uploads
+        // do not block the gameplay thread after sampling audio time.
         if dynamic
             && matches!(data, TextureData::Yuv420 { .. })
             && self.video.is_none()
-            && !self.cfg.vsync
             && self.mode == UploadMode::Persistent
-            && self.device.starts_with("NVIDIA ")
-            && !matches!(self.surface, Surface::Borrowed(_))
         {
             self.video = video::VideoBuffer::try_create(&self.gl, data);
         }
