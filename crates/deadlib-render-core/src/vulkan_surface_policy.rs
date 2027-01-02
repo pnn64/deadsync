@@ -80,6 +80,25 @@ pub const fn native_min_image_count(min: u32, max: u32, desired: u32) -> u32 {
     latency + 1
 }
 
+pub const fn native_desired_frame_latency(wayland_fullscreen: bool, resolved: Mode) -> u32 {
+    if !wayland_fullscreen {
+        return DESIRED_FRAME_LATENCY;
+    }
+    match resolved {
+        // Wayland fullscreen direct scanout (DRM/KMS) holds one buffer on
+        // scanout and one queued for the next page flip. Two images halve
+        // Mailbox to half refresh rate and three still lock to 1x refresh;
+        // four images leave two buffers to ping-pong without stalling acquire.
+        Mode::Mailbox => 3,
+        // Direct-scanout Immediate tearing needs a third buffer so acquire
+        // does not stall waiting for the previous async flip to retire.
+        Mode::Immediate => 2,
+        Mode::AutoVsync | Mode::Fifo | Mode::FifoRelaxed | Mode::AutoNoVsync => {
+            DESIRED_FRAME_LATENCY
+        }
+    }
+}
+
 pub const fn native_fifo_acquire_fence(windows: bool, resolved: Mode) -> bool {
     windows && matches!(resolved, Mode::Fifo | Mode::FifoRelaxed)
 }
@@ -114,5 +133,47 @@ mod tests {
             );
             assert!(!native_fifo_acquire_fence(false, mode));
         }
+    }
+    #[test]
+    fn wayland_fullscreen_latency_targets_only_uncapped_direct_scanout_modes() {
+        for mode in [
+            Mode::AutoVsync,
+            Mode::Fifo,
+            Mode::FifoRelaxed,
+            Mode::Mailbox,
+            Mode::Immediate,
+            Mode::AutoNoVsync,
+        ] {
+            assert_eq!(
+                native_desired_frame_latency(false, mode),
+                DESIRED_FRAME_LATENCY
+            );
+        }
+        assert_eq!(native_desired_frame_latency(true, Mode::Mailbox), 3);
+        assert_eq!(native_desired_frame_latency(true, Mode::Immediate), 2);
+        assert_eq!(
+            native_desired_frame_latency(true, Mode::Fifo),
+            DESIRED_FRAME_LATENCY
+        );
+        assert_eq!(
+            native_desired_frame_latency(true, Mode::FifoRelaxed),
+            DESIRED_FRAME_LATENCY
+        );
+        assert_eq!(
+            native_min_image_count(2, 8, native_desired_frame_latency(true, Mode::Mailbox)),
+            4
+        );
+        assert_eq!(
+            native_min_image_count(2, 8, native_desired_frame_latency(true, Mode::Immediate)),
+            3
+        );
+        assert_eq!(
+            native_min_image_count(2, 8, native_desired_frame_latency(true, Mode::Fifo)),
+            2
+        );
+        assert_eq!(
+            native_min_image_count(2, 3, native_desired_frame_latency(true, Mode::Mailbox)),
+            3
+        );
     }
 }

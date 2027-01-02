@@ -300,6 +300,7 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
             } else if mode.is_none() {
                 *mode = Some(Fullscreen::Borderless(None));
             }
+            w.fullscreen_active.store(a != 0, Release);
             return;
         }
         _ => return,

@@ -594,6 +594,9 @@ impl Window {
         }
         self.show(if minimized { SW_MINIMIZE } else { SW_RESTORE });
     }
+    pub fn is_fullscreen(&self) -> bool {
+        self.state.fullscreen.lock().unwrap().mode.is_some()
+    }
     pub fn fullscreen(&self) -> Option<Fullscreen> {
         self.state.fullscreen.lock().unwrap().mode.clone()
     }

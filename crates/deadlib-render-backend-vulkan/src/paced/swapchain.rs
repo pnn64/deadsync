@@ -6,10 +6,7 @@ use super::{
 };
 use crate::vk;
 use deadlib_render_core::vulkan_surface_policy as surface_policy;
-use deadlib_render_core::{
-    PresentModePolicy,
-    vulkan_surface_policy::{DESIRED_FRAME_LATENCY, Mode},
-};
+use deadlib_render_core::{PresentModePolicy, vulkan_surface_policy::Mode};
 use std::sync::Arc;
 
 const ACQUIRE_TIMEOUT_NS: u64 = 1_000_000_000;
@@ -129,6 +126,7 @@ pub(super) struct Config {
     pub(super) minimum_images: u32,
     pub(super) maximum_images: u32,
     pub(super) acquire_fence: bool,
+    pub(super) wayland_fullscreen: bool,
 }
 
 fn mode_from_vk(mode: vk::PresentModeKHR) -> Option<Mode> {
@@ -265,6 +263,7 @@ fn choose_config(
     size: vk::Extent2D,
     vsync: bool,
     policy: PresentModePolicy,
+    wayland_fullscreen: bool,
 ) -> Result<Config> {
     if size.width == 0 || size.height == 0 {
         return Err("zero native WSI extent".into());
@@ -301,7 +300,7 @@ fn choose_config(
         requested_images: surface_policy::native_min_image_count(
             caps.min_image_count,
             caps.max_image_count,
-            DESIRED_FRAME_LATENCY,
+            surface_policy::native_desired_frame_latency(wayland_fullscreen, chosen),
         ),
         minimum_images: caps.min_image_count,
         maximum_images: caps.max_image_count,
@@ -309,6 +308,7 @@ fn choose_config(
             cfg!(target_os = "windows"),
             chosen,
         ),
+        wayland_fullscreen,
     })
 }
 
@@ -405,7 +405,15 @@ impl Swapchain {
             ctx.instance
                 .get_physical_device_surface_present_modes(ctx.physical, ctx.surface())?
         };
-        let config = choose_config(caps, &pairs, &modes, size, vsync, policy)?;
+        let config = choose_config(
+            caps,
+            &pairs,
+            &modes,
+            size,
+            vsync,
+            policy,
+            ctx.is_wayland_fullscreen(),
+        )?;
         let info = vk::SwapchainCreateInfoKHR::default()
             .surface(ctx.surface())
             .min_image_count(config.requested_images)
@@ -758,13 +766,56 @@ mod tests {
                 vk::PresentModeKHR::IMMEDIATE,
             ),
         ] {
-            let cfg =
-                choose_config(caps, &pairs, &modes, caps.current_extent, vsync, policy).unwrap();
+            let cfg = choose_config(
+                caps,
+                &pairs,
+                &modes,
+                caps.current_extent,
+                vsync,
+                policy,
+                false,
+            )
+            .unwrap();
             assert_eq!(cfg.requested_images, 2);
             assert_eq!(cfg.format, expected_format);
             assert_eq!(cfg.mode, expected);
             assert_eq!(cfg.alpha, vk::CompositeAlphaFlagsKHR::OPAQUE);
             assert_eq!(cfg.acquire_fence, cfg!(target_os = "windows") && vsync);
+            assert!(!cfg.wayland_fullscreen);
+        }
+        for (vsync, policy, expected_mode, expected_images) in [
+            (
+                true,
+                PresentModePolicy::Mailbox,
+                vk::PresentModeKHR::FIFO,
+                2,
+            ),
+            (
+                false,
+                PresentModePolicy::Mailbox,
+                vk::PresentModeKHR::MAILBOX,
+                4,
+            ),
+            (
+                false,
+                PresentModePolicy::Immediate,
+                vk::PresentModeKHR::IMMEDIATE,
+                3,
+            ),
+        ] {
+            let cfg = choose_config(
+                caps,
+                &pairs,
+                &modes,
+                caps.current_extent,
+                vsync,
+                policy,
+                true,
+            )
+            .unwrap();
+            assert_eq!(cfg.mode, expected_mode);
+            assert_eq!(cfg.requested_images, expected_images);
+            assert!(cfg.wayland_fullscreen);
         }
         let cfg = choose_config(
             caps,
@@ -773,6 +824,7 @@ mod tests {
             caps.current_extent,
             false,
             PresentModePolicy::Immediate,
+            false,
         )
         .unwrap();
         assert_eq!(cfg.mode, vk::PresentModeKHR::FIFO);
@@ -839,6 +891,7 @@ mod tests {
             caps.current_extent,
             true,
             PresentModePolicy::Mailbox,
+            false,
         )
         .unwrap();
         assert_eq!(cfg.format, vk::Format::R16G16B16A16_SFLOAT);
@@ -856,6 +909,7 @@ mod tests {
                 caps.current_extent,
                 true,
                 PresentModePolicy::Mailbox,
+                false,
             )
             .is_err()
         );
@@ -867,6 +921,7 @@ mod tests {
                 vk::Extent2D::default(),
                 false,
                 PresentModePolicy::Mailbox,
+                false,
             )
             .is_err()
         );

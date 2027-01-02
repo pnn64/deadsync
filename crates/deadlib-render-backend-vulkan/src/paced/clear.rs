@@ -762,6 +762,12 @@ impl NativeClear {
     pub(super) fn window_extent(&self) -> vk::Extent2D {
         self.ctx.window_extent()
     }
+    #[inline]
+    pub(super) fn wayland_fullscreen_changed(&self) -> bool {
+        self.sc
+            .as_ref()
+            .is_some_and(|sc| sc.config.wayland_fullscreen != self.ctx.is_wayland_fullscreen())
+    }
     pub(super) fn is_suspended(&self) -> bool {
         self.suspended
     }

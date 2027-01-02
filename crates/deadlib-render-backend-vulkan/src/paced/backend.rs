@@ -176,6 +176,9 @@ impl State {
         }
         if self.renderer.is_suspended() && self.size.width != 0 && self.size.height != 0 {
             let _ = self.reconfigure(false);
+        } else if !self.renderer.is_suspended() && self.renderer.wayland_fullscreen_changed() {
+            self.size = self.renderer.window_extent();
+            let _ = self.reconfigure(false);
         }
         match self.renderer.prepare_frame() {
             Ok((outdated, lost)) if outdated || lost => {
@@ -198,6 +201,9 @@ impl State {
             return Err(std::io::Error::other(error.clone()).into());
         }
         if self.renderer.is_suspended() && self.size.width != 0 && self.size.height != 0 {
+            self.reconfigure(false)?;
+        } else if !self.renderer.is_suspended() && self.renderer.wayland_fullscreen_changed() {
+            self.size = self.renderer.window_extent();
             self.reconfigure(false)?;
         }
         let capture = self.requested && self.renderer.can_capture();

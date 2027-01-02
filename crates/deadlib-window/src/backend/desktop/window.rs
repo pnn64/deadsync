@@ -197,6 +197,7 @@ pub(super) struct State {
     pub redraw: AtomicBool,
     pub focus: AtomicBool,
     pub minimized: AtomicBool,
+    pub fullscreen_active: AtomicBool,
     pub fullscreen: Mutex<Option<Fullscreen>>,
     pub presentation: Mutex<Option<PresentationFeedback>>,
 }
@@ -287,6 +288,7 @@ impl Core {
             redraw: AtomicBool::new(true),
             focus: AtomicBool::new(false),
             minimized: AtomicBool::new(false),
+            fullscreen_active: AtomicBool::new(attrs.fullscreen.is_some()),
             fullscreen: Mutex::new(attrs.fullscreen),
             presentation: Mutex::new(None),
         });
@@ -410,6 +412,10 @@ impl Window {
     pub fn set_minimized(&self, v: bool) {
         self.0.command(2, v.into(), 0, 0);
     }
+    #[inline]
+    pub fn is_fullscreen(&self) -> bool {
+        self.0.fullscreen_active.load(Acquire)
+    }
     pub fn fullscreen(&self) -> Option<Fullscreen> {
         self.0.fullscreen.lock().unwrap().clone()
     }
@@ -421,6 +427,7 @@ impl Window {
             if *f == m {
                 return;
             }
+            self.0.fullscreen_active.store(m.is_some(), Release);
             *f = m;
         }
         self.0.command(6, kind.into(), screen as i64, mode as i64);

@@ -10,7 +10,7 @@ use crate::{
 };
 use deadlib_render_core::VulkanInstanceNames;
 use deadlib_window::{
-    raw_window_handle::{HasDisplayHandle, HasWindowHandle},
+    raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle},
     window::Window,
 };
 use std::{
@@ -86,6 +86,7 @@ pub(super) struct Context {
     #[cfg(test)]
     pub(super) validation_enabled: bool,
     debug: Option<(DebugUtils, vk::DebugUtilsMessengerEXT)>,
+    wayland_surface: bool,
     _window: Arc<Window>,
 }
 
@@ -117,7 +118,9 @@ impl Context {
             return Err("Vulkan requires a Vulkan 1.1 loader".into());
         }
         let api_version = loader_version.min(vk::API_VERSION_1_3);
-        let mut base = native_surface::InstanceExtensions::new(window.display_handle()?.as_raw())?;
+        let display_raw = window.display_handle()?.as_raw();
+        let wayland_surface = matches!(display_raw, RawDisplayHandle::Wayland(_));
+        let mut base = native_surface::InstanceExtensions::new(display_raw)?;
         let mut flags = vk::InstanceCreateFlags::empty();
         if cfg!(any(target_os = "macos", target_os = "ios")) {
             base.push(c"VK_KHR_portability_enumeration");
@@ -210,6 +213,7 @@ impl Context {
             #[cfg(test)]
             validation_enabled,
             debug: None,
+            wayland_surface,
             _window: window,
         };
         if debug_enabled {
@@ -361,6 +365,10 @@ impl Context {
     }
     pub(super) fn has_surface(&self) -> bool {
         self.surface.lock().unwrap().is_some()
+    }
+    #[inline]
+    pub(super) fn is_wayland_fullscreen(&self) -> bool {
+        self.wayland_surface && self._window.is_fullscreen()
     }
     pub(super) fn window_extent(&self) -> vk::Extent2D {
         let size = self._window.inner_size();
