@@ -35,8 +35,17 @@ pub mod error {
 }
 
 pub mod monitor {
-    #[cfg(all(windows, target_pointer_width = "64", not(target_vendor = "win7")))]
+    #[cfg(any(
+        all(windows, target_pointer_width = "64", not(target_vendor = "win7")),
+        not(windows)
+    ))]
     pub use crate::backend::{RefreshSample, RefreshSampler};
+    #[cfg(not(windows))]
+    pub use crate::backend::{
+        PRESENTATION_FLAG_FIXED_RATE, PRESENTATION_FLAG_HW_CLOCK, PRESENTATION_FLAG_HW_COMPLETION,
+        PRESENTATION_FLAG_VARIABLE_RATE, PRESENTATION_FLAG_VSYNC, PRESENTATION_FLAG_ZERO_COPY,
+        PresentationFeedback,
+    };
     pub use crate::backend::{MonitorHandle, VideoModeHandle};
 }
 

@@ -53,6 +53,85 @@ unsafe extern "C" {
     fn mmap(addr: Ptr, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> Ptr;
     fn munmap(addr: Ptr, len: usize) -> i32;
 }
+const PRESENTATION_SLOTS: usize = 32;
+const CONTENT_TYPE_GAME: u32 = 3;
+
+#[derive(Default)]
+struct PresentationSlot {
+    window: *mut Window,
+    proxy: Ptr,
+    armed_ns: u64,
+    output_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ToplevelStates {
+    maximized: bool,
+    fullscreen: bool,
+    constrained: bool,
+    suspended: bool,
+}
+
+fn decode_toplevel_states(states: &[u32]) -> ToplevelStates {
+    let mut parsed = ToplevelStates::default();
+    for &state in states {
+        parsed.maximized |= state == 1;
+        parsed.fullscreen |= state == 2;
+        parsed.constrained |= matches!(state, 1 | 2 | 5..=8);
+        parsed.suspended |= state == 9;
+    }
+    parsed
+}
+
+const fn viewport_destination_action(
+    scale: i32,
+    width: i32,
+    height: i32,
+    active: bool,
+) -> Option<(i32, i32)> {
+    if scale == 120 {
+        if active { Some((-1, -1)) } else { None }
+    } else {
+        Some((width, height))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_presentation_feedback(
+    monotonic: bool,
+    sampled_ns: u64,
+    armed_ns: u64,
+    tv_sec_hi: u32,
+    tv_sec_lo: u32,
+    tv_nsec: u32,
+    refresh: u32,
+    seq_hi: u32,
+    seq_lo: u32,
+    flags: u32,
+    output_id: u32,
+) -> Option<PresentationFeedback> {
+    if !monotonic || tv_nsec >= 1_000_000_000 {
+        return None;
+    }
+    let seconds = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+    let presented_ns = seconds
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::from(tv_nsec))?;
+    if presented_ns == 0 {
+        return None;
+    }
+    let seq = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+    Some(PresentationFeedback {
+        sampled_ns,
+        presented_ns,
+        period_ns: u64::from(refresh),
+        armed_ns,
+        seq,
+        flags,
+        output_id,
+    })
+}
+
 #[derive(Default)]
 struct Window {
     next: *mut Window,
@@ -64,6 +143,8 @@ struct Window {
     deco: Ptr,
     fraction: Ptr,
     view: Ptr,
+    content_type: Ptr,
+    presentation: [PresentationSlot; PRESENTATION_SLOTS],
     entered: Vec<*mut Output>,
     strips: [Ptr; 4],
     roles: [Ptr; 4],
@@ -76,10 +157,12 @@ struct Window {
     pending: (i32, i32),
     normal: (i32, i32),
     scale: i32,
+    viewport_destination: bool,
     configured: bool,
     fixed: bool,
     fullscreen: bool,
     constrained: bool,
+    suspended: bool,
     transparent: bool,
     cursor: bool,
 }
@@ -120,6 +203,9 @@ struct Server {
     shapes: Ptr,
     shape: Ptr,
     logical_manager: Ptr,
+    content_types: Ptr,
+    presentation: Ptr,
+    presentation_monotonic: bool,
     shm: Ptr,
     subcompositor: Ptr,
     arrow: Ptr,
@@ -147,7 +233,13 @@ unsafe extern "C" fn ping(_: Ptr, p: Ptr, serial: u32) {
         send!(p, 3, serial);
     }
 }
+unsafe extern "C" fn presentation_clock(s: *mut Server, _: Ptr, clk_id: u32) {
+    unsafe {
+        (*s).presentation_monotonic = clk_id == deadlib_platform::host_time::CLOCK_ID as u32;
+    }
+}
 static WM_EVENTS: Listener<1> = Listener([ping as _]);
+static PRESENTATION_EVENTS: Listener<1> = Listener([presentation_clock as _]);
 static REGISTRY_EVENTS: Listener<2> = Listener([global as _, output::remove as _]);
 
 unsafe extern "C" fn global(s: *mut Server, reg: Ptr, id: u32, name: Name, v: u32) {
@@ -172,7 +264,7 @@ unsafe extern "C" fn global(s: *mut Server, reg: Ptr, id: u32, name: Name, v: u3
             b"wl_shm" => (*s).shm = bind(api.shm, 1),
             b"wl_subcompositor" => (*s).subcompositor = bind(api.subcompositor, 1),
             b"xdg_wm_base" => {
-                (*s).wm = bind(WM.ptr(), 5);
+                (*s).wm = bind(WM.ptr(), 6);
                 listen((*s).wm, &WM_EVENTS, s);
             }
             b"wl_seat" if (*s).seat.is_null() => {
@@ -192,6 +284,13 @@ unsafe extern "C" fn global(s: *mut Server, reg: Ptr, id: u32, name: Name, v: u3
             b"wp_fractional_scale_manager_v1" => (*s).fractional = bind(FRACTIONS.ptr(), 1),
             b"wp_viewporter" => (*s).viewporter = bind(VIEWPORTER.ptr(), 1),
             b"wp_cursor_shape_manager_v1" => (*s).shapes = bind(SHAPES.ptr(), 1),
+            b"wp_content_type_manager_v1" if (*s).content_types.is_null() => {
+                (*s).content_types = bind(CONTENT_TYPES.ptr(), 1);
+            }
+            b"wp_presentation" if (*s).presentation.is_null() => {
+                (*s).presentation = bind(PRESENTATION.ptr(), 3);
+                listen((*s).presentation, &PRESENTATION_EVENTS, s);
+            }
             _ => {}
         }
     }
@@ -206,6 +305,8 @@ unsafe extern "C" fn close(ptr: usize) {
             output::free(p);
             p = next;
         }
+        release(s.presentation);
+        release(s.content_types);
         release(s.logical_manager);
         for p in [
             s.arrow,
@@ -300,9 +401,14 @@ fn resize(w: &mut Window, width: i32, height: i32) {
     }
     unsafe {
         if !w.view.is_null() {
-            send!(w.view, 2, w.width, w.height);
+            if let Some((dst_w, dst_h)) =
+                viewport_destination_action(w.scale, w.width, w.height, w.viewport_destination)
+            {
+                send!(w.view, 2, dst_w, dst_h);
+                w.viewport_destination = dst_w > 0;
+            }
         } else if (wl().version)(w.surface) >= 3 {
-            send!(w.surface, 8, w.scale / 120);
+            send!(w.surface, 8, (w.scale / 120).max(1));
         }
         let bar = frame::draw(w);
         let height = w.height.saturating_add(bar);
@@ -363,14 +469,24 @@ unsafe extern "C" fn top_configure(
 ) {
     unsafe {
         let w = &mut *w;
-        w.maximized = false;
-        w.fullscreen = false;
-        w.constrained = false;
-        for i in 0..(*states).size / 4 {
-            let state = *(*states).data.add(i);
-            w.maximized |= state == 1;
-            w.fullscreen |= state == 2;
-            w.constrained |= matches!(state, 1 | 2 | 5..=8);
+        let count = (*states).size / 4;
+        let slice = if count == 0 || (*states).data.is_null() {
+            &[]
+        } else {
+            std::slice::from_raw_parts((*states).data, count)
+        };
+        let parsed = decode_toplevel_states(slice);
+        w.maximized = parsed.maximized;
+        w.fullscreen = parsed.fullscreen;
+        w.constrained = parsed.constrained;
+        // Do not emit Occluded before the initial configure completes; an
+        // unmapped surface must still commit its first buffer to get mapped.
+        if w.configured {
+            let was_suspended = w.suspended;
+            w.suspended = parsed.suspended;
+            if w.suspended != was_suspended {
+                dw_event(w.rust, OCCLUDED, w.suspended.into(), 0, null());
+            }
         }
         dw_event(w.rust, FULLSCREEN, w.fullscreen.into(), 0, null());
         w.pending = (width, height);
@@ -393,9 +509,125 @@ static TOP_EVENTS: Listener<4> =
 static XDG_EVENTS: Listener<1> = Listener([configure as _]);
 static DECO_EVENTS: Listener<1> = Listener([decoration as _]);
 
+unsafe extern "C" fn feedback_sync_output(slot: *mut PresentationSlot, proxy: Ptr, output: Ptr) {
+    unsafe {
+        if (*slot).proxy != proxy {
+            return;
+        }
+        let mut o = (*(*(*slot).window).server).outputs;
+        while !o.is_null() {
+            if (*o).proxy == output {
+                (*slot).output_id = (*o).id;
+                return;
+            }
+            o = (*o).next;
+        }
+    }
+}
+unsafe extern "C" fn feedback_presented(
+    slot: *mut PresentationSlot,
+    proxy: Ptr,
+    tv_sec_hi: u32,
+    tv_sec_lo: u32,
+    tv_nsec: u32,
+    refresh: u32,
+    seq_hi: u32,
+    seq_lo: u32,
+    flags: u32,
+) {
+    unsafe {
+        let armed_ns = (*slot).armed_ns;
+        let output_id = (*slot).output_id;
+        let w = (*slot).window;
+        if (*slot).proxy == proxy {
+            (*slot).proxy = null_mut();
+        }
+        (wl().destroy)(proxy);
+        let sampled_ns = deadlib_platform::host_time::now_nanos();
+        if let Some(feedback) = decode_presentation_feedback(
+            (*(*w).server).presentation_monotonic,
+            sampled_ns,
+            armed_ns,
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            refresh,
+            seq_hi,
+            seq_lo,
+            flags,
+            output_id,
+        ) {
+            dw_presentation((*w).rust, feedback);
+        }
+    }
+}
+unsafe extern "C" fn feedback_discarded(slot: *mut PresentationSlot, proxy: Ptr) {
+    unsafe {
+        if (*slot).proxy == proxy {
+            (*slot).proxy = null_mut();
+        }
+        (wl().destroy)(proxy);
+    }
+}
+static FEEDBACK_EVENTS: Listener<3> = Listener([
+    feedback_sync_output as _,
+    feedback_presented as _,
+    feedback_discarded as _,
+]);
+
+unsafe fn arm_presentation(p: *mut Window) -> bool {
+    unsafe {
+        let s = &*(*p).server;
+        if s.presentation.is_null() || !s.presentation_monotonic || (*p).surface.is_null() {
+            return false;
+        }
+        let slots = (&raw mut (*p).presentation).cast::<PresentationSlot>();
+        let mut chosen = None;
+        for i in 0..PRESENTATION_SLOTS {
+            if (*slots.add(i)).proxy.is_null() {
+                chosen = Some(i);
+                break;
+            }
+        }
+        let Some(index) = chosen else {
+            return false;
+        };
+        let api = wl();
+        let proxy = (api.marshal)(
+            s.presentation,
+            1,
+            PRESENTATION_FEEDBACK.ptr(),
+            (api.version)(s.presentation),
+            0,
+            (*p).surface,
+            null::<c_void>(),
+        );
+        if proxy.is_null() {
+            return false;
+        }
+        let slot = slots.add(index);
+        (*slot).window = p;
+        (*slot).armed_ns = deadlib_platform::host_time::now_nanos();
+        (*slot).output_id = 0;
+        if !listen(proxy, &FEEDBACK_EVENTS, slot) {
+            (api.destroy)(proxy);
+            return false;
+        }
+        (*slot).proxy = proxy;
+        true
+    }
+}
+
 unsafe extern "C" fn command(ptr: usize, cmd: i32, a: i64, b: i64, _: i64) -> bool {
     unsafe {
         let p = ptr as *mut Window;
+        if cmd == PRESENT_FEEDBACK {
+            let s = (*p).server;
+            if a == 1 {
+                return !(*s).presentation.is_null() && (*s).presentation_monotonic;
+            }
+            return arm_presentation(p);
+        }
         let w = &mut *p;
         let s = w.server;
         match cmd {
@@ -455,8 +687,22 @@ unsafe extern "C" fn destroy(ptr: usize) {
             s.hover = null_mut();
         }
         let display = s.d;
+        for slot in &mut w.presentation {
+            if !slot.proxy.is_null() {
+                (wl().destroy)(slot.proxy);
+                slot.proxy = null_mut();
+            }
+        }
         frame::clear(&mut w);
-        for proxy in [w.deco, w.fraction, w.view, w.top, w.xdg, w.surface] {
+        for proxy in [
+            w.content_type,
+            w.deco,
+            w.fraction,
+            w.view,
+            w.top,
+            w.xdg,
+            w.surface,
+        ] {
             release(proxy);
         }
         (wl().flush)(display);
@@ -487,6 +733,12 @@ unsafe fn setup(p: *mut Window, o: &Options) -> bool {
         }
         send!(w.top, 2, o.title);
         send!(w.top, 3, c"deadsync".as_ptr());
+        if !s.content_types.is_null() {
+            w.content_type = new_proxy!(s.content_types, 1, CONTENT_TYPE.ptr(), w.surface);
+            if !w.content_type.is_null() {
+                send!(w.content_type, 1, CONTENT_TYPE_GAME);
+            }
+        }
         if !s.decoration.is_null() {
             w.deco = new_proxy!(s.decoration, 1, DECORATION.ptr(), w.top);
             if listen(w.deco, &DECO_EVENTS, p) {
@@ -614,5 +866,273 @@ unsafe extern "C" fn pump(ptr: usize, wake: i32, mut ns: i64) -> i32 {
                 Some(Instant::now() + Duration::from_nanos(1_000_000_000 / (*s).rate as u64));
         }
         woken
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::desktop::{
+        PRESENTATION_FLAG_HW_CLOCK, PRESENTATION_FLAG_HW_COMPLETION, PRESENTATION_FLAG_VSYNC,
+        PRESENTATION_FLAG_ZERO_COPY,
+    };
+
+    #[test]
+    fn toplevel_states_decode_suspended_and_layout_flags() {
+        assert_eq!(decode_toplevel_states(&[]), ToplevelStates::default());
+        assert_eq!(
+            decode_toplevel_states(&[1, 9]),
+            ToplevelStates {
+                maximized: true,
+                fullscreen: false,
+                constrained: true,
+                suspended: true,
+            }
+        );
+        assert_eq!(
+            decode_toplevel_states(&[2]),
+            ToplevelStates {
+                maximized: false,
+                fullscreen: true,
+                constrained: true,
+                suspended: false,
+            }
+        );
+        assert_eq!(
+            decode_toplevel_states(&[5, 8]),
+            ToplevelStates {
+                maximized: false,
+                fullscreen: false,
+                constrained: true,
+                suspended: false,
+            }
+        );
+    }
+
+    #[test]
+    fn viewport_destination_stays_unset_at_unity_scale() {
+        assert_eq!(viewport_destination_action(120, 1920, 1080, false), None);
+        assert_eq!(
+            viewport_destination_action(180, 1280, 720, false),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            viewport_destination_action(180, 1280, 720, true),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            viewport_destination_action(120, 1920, 1080, true),
+            Some((-1, -1))
+        );
+    }
+
+    #[test]
+    fn presentation_feedback_validates_clock_and_assembles_64bit_fields() {
+        let flags = PRESENTATION_FLAG_VSYNC
+            | PRESENTATION_FLAG_HW_CLOCK
+            | PRESENTATION_FLAG_HW_COMPLETION
+            | PRESENTATION_FLAG_ZERO_COPY;
+        let feedback = decode_presentation_feedback(
+            true,
+            10_005_000_000,
+            10_001_000_000,
+            0,
+            10,
+            4_167_292,
+            4_167_292,
+            0x0000_0002,
+            0x0000_0005,
+            flags,
+            42,
+        )
+        .expect("monotonic presentation event should decode");
+        assert_eq!(feedback.sampled_ns, 10_005_000_000);
+        assert_eq!(feedback.presented_ns, 10_004_167_292);
+        assert_eq!(feedback.period_ns, 4_167_292);
+        assert_eq!(feedback.armed_ns, 10_001_000_000);
+        assert_eq!(feedback.seq, (2u64 << 32) | 5);
+        assert_eq!(feedback.flags, flags);
+        assert_eq!(feedback.output_id, 42);
+        assert_eq!(feedback.latency_ns(), Some(3_167_292));
+        assert!(feedback.is_vsync());
+        assert!(feedback.is_hw_clock());
+        assert!(feedback.is_hw_completion());
+        assert!(feedback.is_zero_copy());
+
+        // High 32-bit seconds component assembles without truncation.
+        let large_sec = decode_presentation_feedback(
+            true,
+            5_000_000_000_000_000_000,
+            0,
+            1,
+            2,
+            3,
+            16_666_667,
+            0,
+            1,
+            flags,
+            1,
+        )
+        .expect("high-word seconds should decode");
+        assert_eq!(
+            large_sec.presented_ns,
+            ((1u64 << 32) + 2) * 1_000_000_000 + 3
+        );
+
+        // Non-monotonic clock, out-of-range tv_nsec, overflow, and zero timestamp are rejected.
+        assert!(
+            decode_presentation_feedback(false, 10, 0, 0, 1, 0, 4_167_292, 0, 1, flags, 1).is_none()
+        );
+        assert!(
+            decode_presentation_feedback(
+                true,
+                10,
+                0,
+                0,
+                1,
+                1_000_000_000,
+                4_167_292,
+                0,
+                1,
+                flags,
+                1
+            )
+            .is_none()
+        );
+        assert!(
+            decode_presentation_feedback(
+                true,
+                10,
+                0,
+                u32::MAX,
+                u32::MAX,
+                0,
+                4_167_292,
+                0,
+                1,
+                flags,
+                1
+            )
+            .is_none()
+        );
+        assert!(
+            decode_presentation_feedback(true, 10, 0, 0, 0, 0, 4_167_292, 0, 1, flags, 1).is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live Wayland compositor"]
+    fn live_wayland_presentation_feedback_and_protocols() {
+        use crate::application::ApplicationHandler;
+        use crate::dpi::PhysicalSize;
+        use crate::event::{ControlFlow, WindowEvent};
+        use crate::event_loop::{ActiveEventLoop, EventLoop};
+        use crate::monitor::RefreshSampler;
+        use crate::window::{Window as PublicWindow, WindowId};
+
+        struct Probe {
+            window: Option<PublicWindow>,
+            sampler: Option<RefreshSampler>,
+            samples: Vec<PresentationFeedback>,
+            deadline: Instant,
+        }
+
+        impl ApplicationHandler for Probe {
+            fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+                let window = event_loop
+                    .create_window(
+                        PublicWindow::default_attributes()
+                            .with_title("DeadSync Wayland probe")
+                            .with_inner_size(PhysicalSize::new(256, 256)),
+                    )
+                    .expect("create Wayland window");
+                assert!(
+                    window.supports_presentation_feedback(),
+                    "compositor should advertise monotonic wp_presentation"
+                );
+                // Verify unity scale leaves viewport destination unset.
+                let native = window.raw_owner() as *const Window;
+                unsafe {
+                    assert!(!(*native).viewport_destination);
+                }
+                self.sampler = Some(RefreshSampler::with_interval_ns(&window, 0));
+                self.window = Some(window);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(5),
+                ));
+            }
+
+            fn window_event(
+                &mut self,
+                event_loop: &ActiveEventLoop,
+                _: WindowId,
+                event: WindowEvent<'_>,
+            ) {
+                if !matches!(event, WindowEvent::RedrawRequested) {
+                    return;
+                }
+                let Some(window) = self.window.as_ref() else {
+                    return;
+                };
+                if let Some(sampler) = self.sampler.as_mut()
+                    && let Some(feedback) = sampler.latest_feedback(window)
+                    && self
+                        .samples
+                        .last()
+                        .is_none_or(|prev| prev.presented_ns != feedback.presented_ns)
+                {
+                    assert!(feedback.presented_ns > 0);
+                    assert!(feedback.sampled_ns > 0);
+                    assert!(feedback.refresh_sample().is_some());
+                    eprintln!(
+                        "wp_presentation feedback: presented_ns={} period_ns={} latency_ns={:?} seq={} flags=0x{:x} output_id={}",
+                        feedback.presented_ns,
+                        feedback.period_ns,
+                        feedback.latency_ns(),
+                        feedback.seq,
+                        feedback.flags,
+                        feedback.output_id
+                    );
+                    self.samples.push(feedback);
+                    if self.samples.len() >= 3 {
+                        event_loop.exit();
+                        return;
+                    }
+                }
+                // Commit an SHM frame after sampler armed feedback to trigger compositor scanout.
+                let native = window.raw_owner() as *mut Window;
+                unsafe {
+                    let s = &*(*native).server;
+                    let width = (*native).width.max(1);
+                    let height = (*native).height.max(1);
+                    if let Some(buf) = frame::Buffer::new(s, width, height) {
+                        buf.attach((*native).surface);
+                    }
+                }
+                if Instant::now() >= self.deadline {
+                    event_loop.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+        }
+
+        let mut probe = Probe {
+            window: None,
+            sampler: None,
+            samples: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(3),
+        };
+        EventLoop::builder()
+            .with_any_thread(true)
+            .build()
+            .expect("build Wayland event loop")
+            .run_app(&mut probe)
+            .expect("run Wayland event loop");
+        assert!(
+            probe.samples.len() >= 3,
+            "expected >= 3 presented callbacks, got {}",
+            probe.samples.len()
+        );
     }
 }

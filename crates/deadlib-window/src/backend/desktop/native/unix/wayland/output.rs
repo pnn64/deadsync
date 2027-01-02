@@ -195,10 +195,13 @@ unsafe extern "C" fn preferred(w: *mut Window, _: Ptr, factor: u32) {
         set_scale(&mut *w, factor as i32);
     }
 }
+fn active_output<T: Copy>(entered: &[T]) -> Option<T> {
+    entered.last().copied()
+}
 fn update(w: &mut Window) {
     // Output removal detaches it from every window before freeing the node.
     unsafe {
-        let current = w.entered.first().map_or(0, |&o| (*o).id);
+        let current = active_output(&w.entered).map_or(0, |o| (*o).id);
         dw_event(w.rust, SCREEN, current.into(), 0, null());
         if w.fraction.is_null() && !w.entered.is_empty() {
             let scale = w.entered.iter().map(|&o| (*o).scale).fold(1, i32::max);
@@ -238,3 +241,16 @@ unsafe extern "C" fn leave(w: *mut Window, _: Ptr, proxy: Ptr) {
 }
 pub(super) static SURFACE_EVENTS: Listener<2> = Listener([enter as _, leave as _]);
 pub(super) static FRACTION_EVENTS: Listener<1> = Listener([preferred as _]);
+
+#[cfg(test)]
+mod tests {
+    use super::active_output;
+
+    #[test]
+    fn active_output_prefers_most_recently_entered_monitor() {
+        assert_eq!(active_output::<u32>(&[]), None);
+        assert_eq!(active_output(&[10u32]), Some(10));
+        assert_eq!(active_output(&[10u32, 20]), Some(20));
+        assert_eq!(active_output(&[10u32, 20, 30]), Some(30));
+    }
+}

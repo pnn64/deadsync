@@ -32,7 +32,11 @@ impl Descriptor {
             name: name.as_ptr(),
             version,
             requests: requests.len() as i32,
-            methods: requests.as_ptr(),
+            methods: if requests.is_empty() {
+                null()
+            } else {
+                requests.as_ptr()
+            },
             events: events.len() as i32,
             listeners: if events.is_empty() {
                 null()
@@ -45,7 +49,7 @@ impl Descriptor {
         std::ptr::from_ref(self).cast()
     }
 }
-const TYPES: &[Interface; 6] = &[null(); 6];
+const TYPES: &[Interface; 8] = &[null(); 8];
 const fn msg(name: &'static CStr, sig: &'static CStr) -> Message {
     Message {
         name: name.as_ptr(),
@@ -61,7 +65,7 @@ const SKIP: Message = Message {
 const DESTROY: Message = msg(c"destroy", c"");
 pub(super) static WM: Descriptor = Descriptor::new(
     c"xdg_wm_base",
-    5,
+    6,
     &[
         DESTROY,
         SKIP,
@@ -72,7 +76,7 @@ pub(super) static WM: Descriptor = Descriptor::new(
 );
 pub(super) static SURFACE: Descriptor = Descriptor::new(
     c"xdg_surface",
-    5,
+    6,
     &[
         DESTROY,
         msg(c"get_toplevel", c"n"),
@@ -84,7 +88,7 @@ pub(super) static SURFACE: Descriptor = Descriptor::new(
 );
 pub(super) static TOP: Descriptor = Descriptor::new(
     c"xdg_toplevel",
-    5,
+    6,
     &[
         DESTROY,
         SKIP,
@@ -172,5 +176,33 @@ pub(super) static LOGICAL: Descriptor = Descriptor::new(
         msg(c"done", c""),
         msg(c"name", c"2s"),
         msg(c"description", c"2s"),
+    ],
+);
+pub(super) static CONTENT_TYPES: Descriptor = Descriptor::new(
+    c"wp_content_type_manager_v1",
+    1,
+    &[DESTROY, msg(c"get_surface_content_type", c"no")],
+    &[],
+);
+pub(super) static CONTENT_TYPE: Descriptor = Descriptor::new(
+    c"wp_content_type_v1",
+    1,
+    &[DESTROY, msg(c"set_content_type", c"u")],
+    &[],
+);
+pub(super) static PRESENTATION: Descriptor = Descriptor::new(
+    c"wp_presentation",
+    3,
+    &[DESTROY, msg(c"feedback", c"on")],
+    &[msg(c"clock_id", c"u")],
+);
+pub(super) static PRESENTATION_FEEDBACK: Descriptor = Descriptor::new(
+    c"wp_presentation_feedback",
+    3,
+    &[],
+    &[
+        msg(c"sync_output", c"o"),
+        msg(c"presented", c"uuuuuuu"),
+        msg(c"discarded", c""),
     ],
 );

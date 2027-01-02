@@ -7,6 +7,9 @@ fn desktop_ownership_contract() {
     send_sync::<EventLoopProxy<String>>();
     send_sync::<MonitorHandle>();
     send_sync::<VideoModeHandle>();
+    send_sync::<RefreshSample>();
+    send_sync::<PresentationFeedback>();
+    send_sync::<RefreshSampler>();
 }
 
 #[test]
@@ -107,4 +110,66 @@ fn icon_lengths_are_checked_before_native_creation() {
     assert!(Icon::from_rgba(vec![0; 3], 1, 1).is_err());
     assert!(Icon::from_rgba(vec![0; 8], 1, 1).is_err());
     assert!(Icon::from_rgba(vec![], u32::MAX, u32::MAX).is_err());
+}
+
+#[test]
+fn presentation_feedback_refresh_conversion_and_arming_policy() {
+    let feedback = PresentationFeedback {
+        sampled_ns: 100_000_000,
+        presented_ns: 99_500_000,
+        period_ns: 4_167_292,
+        armed_ns: 96_000_000,
+        seq: 123,
+        flags: PRESENTATION_FLAG_VSYNC
+            | PRESENTATION_FLAG_HW_CLOCK
+            | PRESENTATION_FLAG_HW_COMPLETION,
+        output_id: 7,
+    };
+    assert_eq!(
+        feedback.refresh_sample(),
+        Some(RefreshSample {
+            sampled_ns: 100_000_000,
+            vblank_ns: 99_500_000,
+            period_ns: 4_167_292,
+        })
+    );
+    assert_eq!(feedback.latency_ns(), Some(3_500_000));
+    assert!(!feedback.is_zero_copy());
+    assert!(!feedback.is_variable_rate());
+
+    // Zero refresh period or variable refresh rate cannot produce a fixed-rate RefreshSample.
+    assert_eq!(
+        PresentationFeedback {
+            period_ns: 0,
+            ..feedback
+        }
+        .refresh_sample(),
+        None
+    );
+    assert_eq!(
+        PresentationFeedback {
+            flags: feedback.flags | PRESENTATION_FLAG_VARIABLE_RATE,
+            ..feedback
+        }
+        .refresh_sample(),
+        None
+    );
+    assert_eq!(
+        PresentationFeedback {
+            armed_ns: 0,
+            ..feedback
+        }
+        .latency_ns(),
+        None
+    );
+
+    // Arming policy: always arm when empty, stay quiet inside interval, burst once stale.
+    assert!(should_arm_feedback(None, 100_000_000, 16_000_000));
+    assert!(!should_arm_feedback(
+        Some(feedback),
+        115_999_999,
+        16_000_000
+    ));
+    assert!(should_arm_feedback(Some(feedback), 116_000_000, 16_000_000));
+    assert!(should_arm_feedback(Some(feedback), 100_000_000, 0));
 }

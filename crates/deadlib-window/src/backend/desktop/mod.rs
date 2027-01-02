@@ -19,6 +19,8 @@ use std::{
 };
 mod native;
 use native::*;
+mod refresh;
+pub use refresh::*;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -285,6 +287,17 @@ impl<T> EventLoop<T> {
             let flow = active.flow.get();
             timeout = 0;
             if !matches!(flow, ControlFlow::Poll) {
+                // Continuous frame loops normally re-arm redraw before reaching
+                // this point; skip wake-arming and queue locks when already due.
+                if self
+                    .core
+                    .windows
+                    .borrow()
+                    .iter()
+                    .any(|w| w.redraw.load(Acquire) || !w.live.load(Acquire))
+                {
+                    continue;
+                }
                 hub.wake.waiting.store(true, SeqCst);
                 if self
                     .queue

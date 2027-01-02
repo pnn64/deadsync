@@ -198,6 +198,7 @@ pub(super) struct State {
     pub focus: AtomicBool,
     pub minimized: AtomicBool,
     pub fullscreen: Mutex<Option<Fullscreen>>,
+    pub presentation: Mutex<Option<PresentationFeedback>>,
 }
 impl State {
     pub(super) fn apply(&self, cmd: i32, a: i64, b: i64, c: i64) -> bool {
@@ -287,6 +288,7 @@ impl Core {
             focus: AtomicBool::new(false),
             minimized: AtomicBool::new(false),
             fullscreen: Mutex::new(attrs.fullscreen),
+            presentation: Mutex::new(None),
         });
         let mut handles = Handles::default();
         // SAFETY: the record has a stable address. Options and title/icon
@@ -432,9 +434,25 @@ impl Window {
     pub fn set_cursor_visible(&self, v: bool) {
         self.0.command(5, v.into(), 0, 0);
     }
+    pub fn supports_presentation_feedback(&self) -> bool {
+        self.2 == WAYLAND && self.0.command(PRESENT_FEEDBACK, 1, 0, 0)
+    }
+    pub fn request_presentation_feedback(&self) -> bool {
+        self.2 == WAYLAND && self.0.command(PRESENT_FEEDBACK, 0, 0, 0)
+    }
+    pub fn latest_presentation_feedback(&self) -> Option<PresentationFeedback> {
+        if self.2 != WAYLAND {
+            return None;
+        }
+        *self.0.presentation.lock().unwrap()
+    }
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn focus_unmanaged(&self) -> bool {
         self.0.command(7, 0, 0, 0)
+    }
+    #[cfg(test)]
+    pub(super) fn raw_owner(&self) -> usize {
+        *self.0.owner.get().unwrap()
     }
 }
 

@@ -2,8 +2,9 @@
 //! compose state. Renderer threads only borrow handles and query XCB.
 use super::{
     Api, CLOSE, CURSOR, FOCUS, FOCUS_BARE, FULLSCREEN, Handles, KEY, MINIMIZE, MINIMIZED, MODE,
-    MOVE, MonitorHandle, OCCLUDED, OUTPUTS, Options, POSITION, REDRAW, RESIZE, SCALE, SCREEN, SIZE,
-    State, TRANSPARENT, VISIBLE, dw_event, dw_output, dw_video,
+    MOVE, MonitorHandle, OCCLUDED, OUTPUTS, Options, POSITION, PRESENT_FEEDBACK,
+    PresentationFeedback, REDRAW, RESIZE, SCALE, SCREEN, SIZE, State, TRANSPARENT, VISIBLE,
+    dw_event, dw_output, dw_presentation, dw_video,
 };
 use crate::unix::Library;
 use std::{

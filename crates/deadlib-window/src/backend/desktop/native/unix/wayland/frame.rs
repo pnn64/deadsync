@@ -10,14 +10,14 @@ unsafe extern "C" {
     fn memfd_create(name: Name, flags: u32) -> i32;
 }
 
-struct Buffer {
+pub(super) struct Buffer {
     proxy: Ptr,
     map: Ptr,
     width: i32,
     height: i32,
 }
 impl Buffer {
-    fn new(s: &Server, width: i32, height: i32) -> Option<Self> {
+    pub(super) fn new(s: &Server, width: i32, height: i32) -> Option<Self> {
         if s.shm.is_null() || !(1..=65535).contains(&width) || !(1..=65535).contains(&height) {
             return None;
         }
@@ -57,7 +57,7 @@ impl Buffer {
             std::slice::from_raw_parts_mut(self.map.cast(), (self.width * self.height) as usize)
         }
     }
-    fn attach(self, surface: Ptr) {
+    pub(super) fn attach(self, surface: Ptr) {
         unsafe {
             send!(surface, 1, self.proxy, 0, 0);
             send!(surface, 2, 0, 0, self.width, self.height);

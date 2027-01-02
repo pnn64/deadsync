@@ -23,6 +23,7 @@ const CURSOR: i32 = 5;
 const MODE: i32 = 6;
 #[cfg(not(target_os = "macos"))]
 const FOCUS_BARE: i32 = 7;
+pub(super) const PRESENT_FEEDBACK: i32 = 8;
 
 #[repr(C)]
 pub(super) struct Options {
@@ -279,7 +280,9 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
             return;
         }
         SCREEN => {
-            w.monitor.store(a as u64, Release);
+            if w.monitor.swap(a as u64, AcqRel) != a as u64 {
+                *w.presentation.lock().unwrap() = None;
+            }
             return;
         }
         MINIMIZED => {
@@ -306,6 +309,12 @@ unsafe extern "C" fn dw_event(state: *const State, kind: i32, a: i64, b: i64, te
         .lock()
         .unwrap()
         .push_back(Event::Window(w.id, event));
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) unsafe fn dw_presentation(state: *const State, feedback: PresentationFeedback) {
+    let w = unsafe { &*state };
+    *w.presentation.lock().unwrap() = Some(feedback);
 }
 
 // Mapping compatible with winit 0.30.13 (Apache-2.0, see deadlib-platform/LICENSE-winit-APACHE).
