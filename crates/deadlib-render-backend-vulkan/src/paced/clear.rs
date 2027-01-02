@@ -837,11 +837,27 @@ impl NativeClear {
         sampler: SamplerDesc,
         data: PixelData<'_>,
     ) -> Result<Texture> {
+        let needs_poll = self.queue.completed() < self.queue.last()
+            && self
+                .scene
+                .as_ref()
+                .is_some_and(|(_, scene)| !scene.has_reusable_asset_batch(self.queue.completed()));
+        if needs_poll {
+            let _ = self.queue.poll_completed();
+        }
         let scene = &mut self.scene.as_mut().ok_or("Vulkan scene unavailable")?.1;
         scene.collect_assets(self.queue.last(), self.queue.completed());
         scene.create_asset(sampler, data, self.queue.completed())
     }
     pub(super) fn update_asset(&mut self, texture: &Texture, data: PixelData<'_>) -> Result<()> {
+        let needs_poll = self.queue.completed() < self.queue.last()
+            && self
+                .scene
+                .as_ref()
+                .is_some_and(|(_, scene)| !scene.has_reusable_asset_batch(self.queue.completed()));
+        if needs_poll {
+            let _ = self.queue.poll_completed();
+        }
         self.scene
             .as_mut()
             .ok_or("Vulkan scene unavailable")?
@@ -870,6 +886,9 @@ impl NativeClear {
         let started = Instant::now();
         let outcome = sc.acquire(&mut self.queue)?;
         let acquire_ns = started.elapsed().as_nanos() as u64;
+        if self.queue.completed() < self.queue.last() {
+            let _ = self.queue.poll_completed();
+        }
         self.completion.observe(self.queue.completed());
         if let Some((_, scene)) = &mut self.scene {
             scene.collect_assets(self.queue.last(), self.queue.completed());
@@ -931,10 +950,10 @@ impl NativeClear {
         lookup: &impl Lookup,
     ) -> Result<(Stats, Option<(u64, [u8; 4])>)> {
         let mut stats = Stats::default();
-        if let Some((_, scene)) = &mut self.scene {
-            scene.collect_assets(self.queue.last(), self.queue.completed());
-        }
         if self.suspended {
+            if let Some((_, scene)) = &mut self.scene {
+                scene.collect_assets(self.queue.last(), self.queue.completed());
+            }
             return Ok((stats, None));
         }
         if offscreen {
@@ -958,6 +977,9 @@ impl NativeClear {
             let started = Instant::now();
             let result = sc.acquire(&mut self.queue)?;
             stats.acquire_ns = started.elapsed().as_nanos() as u64;
+            if self.queue.completed() < self.queue.last() {
+                let _ = self.queue.poll_completed();
+            }
             match result {
                 AcquireOutcome::Frame(frame) => frame,
                 AcquireOutcome::Timeout => return Ok((stats, None)),
@@ -1003,6 +1025,9 @@ impl NativeClear {
         }
         let record_started = Instant::now();
         stats.setup_ns += record_started.duration_since(setup_started).as_nanos() as u64;
+        if let Some((_, renderer)) = &mut self.scene {
+            renderer.record_pending_assets(cmd)?;
+        }
         if upload_bytes != 0 {
             self.scene
                 .as_mut()
@@ -1039,26 +1064,13 @@ impl NativeClear {
         }
         let submit_started = Instant::now();
         stats.record_ns += submit_started.duration_since(record_started).as_nanos() as u64;
-        let pending = match &self.scene {
-            Some((_, scene)) => scene.finish_pending()?,
-            None => None,
-        };
-        let commands_to_submit = [pending.unwrap_or(vk::CommandBuffer::null()), cmd];
-        stats.submission = unsafe {
-            sc.submit(
-                &mut self.queue,
-                &commands_to_submit[usize::from(pending.is_none())..],
-            )?
-        };
+        stats.submission = unsafe { sc.submit(&mut self.queue, &[cmd])? };
         if let Some((_, scene)) = &mut self.scene {
             scene.submitted_assets(stats.submission);
-            scene.collect_assets(self.queue.last(), self.queue.completed());
-            scene.collect_retired(self.queue.completed());
         }
-        self.completion.observe(self.queue.completed());
         let after_submit = Instant::now();
         stats.submit_ns += after_submit.duration_since(submit_started).as_nanos() as u64;
-        if split {
+        let present_started = if split {
             let cmd = split_cmd;
             unsafe {
                 device.begin_command_buffer(cmd, &begin)?;
@@ -1069,11 +1081,13 @@ impl NativeClear {
             }
             let split_started = Instant::now();
             stats.submission = unsafe { sc.submit(&mut self.queue, &[cmd])? };
-            stats.submit_ns += split_started.elapsed().as_nanos() as u64;
-            self.completion.observe(self.queue.completed());
-        }
+            let after_split = Instant::now();
+            stats.submit_ns += after_split.duration_since(split_started).as_nanos() as u64;
+            after_split
+        } else {
+            after_submit
+        };
         let present_id = self.completion.register(stats.submission);
-        let present_started = Instant::now();
         match sc.present()? {
             PresentOutcome::Presented => stats.presented = true,
             PresentOutcome::Suboptimal => {
@@ -1089,9 +1103,17 @@ impl NativeClear {
         if pressure || capture {
             assert!(self.queue.wait(stats.submission, u64::MAX)?);
             stats.wait_ns = after_present.elapsed().as_nanos() as u64;
-            self.completion.observe(self.queue.completed());
         }
-        stats.completed = self.queue.completed();
+        let completed = self.queue.completed();
+        self.completion.observe(completed);
+        // Reclaim retired targets, dropped assets, and burst staging pages
+        // AFTER present (and post-present wait) so destruction never sits on
+        // the submit -> present critical path and sees the freshest completion.
+        if let Some((_, scene)) = &mut self.scene {
+            scene.collect_assets(self.queue.last(), completed);
+            scene.collect_retired(completed);
+        }
+        stats.completed = completed;
         stats.present_stats = self.completion.stats(
             sc.config.mode,
             present_id,

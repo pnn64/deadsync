@@ -57,11 +57,11 @@ impl UpdateStaging {
         self.offset = 0;
         Ok(())
     }
-    fn write(&mut self, data: &[u8]) -> (vk::Buffer, u64) {
+    fn write(&mut self, data: &[u8], align: usize) -> (vk::Buffer, u64) {
         let buffer = self.buffer.as_mut().unwrap();
         let offset = self.offset;
         buffer.write(offset, data);
-        self.offset += data.len().next_multiple_of(4);
+        self.offset += data.len().next_multiple_of(align);
         (buffer.raw, offset as u64)
     }
     fn flush(&self) -> Result<()> {
@@ -467,12 +467,16 @@ impl Textures {
     }
 }
 impl Textures {
+    fn copy_alignment(&self) -> usize {
+        (self.ctx.properties.limits.optimal_buffer_copy_offset_alignment as usize).max(4)
+    }
     pub(super) fn validate_updates(&self, updates: &[TextureUpdate<'_>]) -> Result<usize> {
+        let align = self.copy_alignment();
         let mut needed = 0usize;
         let mut add = |n: usize| -> Result<()> {
             needed = needed
                 .checked_add(
-                    n.checked_next_multiple_of(4)
+                    n.checked_next_multiple_of(align)
                         .ok_or("native texture staging overflow")?,
                 )
                 .ok_or("native texture staging overflow")?;
@@ -531,6 +535,7 @@ impl Textures {
         if bytes == 0 {
             return Ok(());
         }
+        let align = self.copy_alignment();
         staging.prepare(&self.ctx, bytes)?;
         for update in updates {
             let (_, texture) = self
@@ -540,7 +545,15 @@ impl Textures {
             match &update.data {
                 PixelData::Rgba { extent, pixels } => {
                     if !pixels.is_empty() {
-                        self.update_plane(cmd, staging, &texture.planes[0], *extent, pixels);
+                        self.update_plane(
+                            cmd,
+                            staging,
+                            &texture.planes[0],
+                            *extent,
+                            *extent == texture.extent,
+                            pixels,
+                            align,
+                        );
                     }
                 }
                 PixelData::Yuv(data) => {
@@ -552,21 +565,25 @@ impl Textures {
                         width: data.width / 2,
                         height: data.height / 2,
                     };
+                    let old_layout = if full == texture.extent {
+                        vk::ImageLayout::UNDEFINED
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    };
                     let planes = [(full, data.y), (half, data.u), (half, data.v)];
                     let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 3];
                     let mut post_barriers = [vk::ImageMemoryBarrier::default(); 3];
-                    let mut writes = [(vk::Buffer::null(), 0u64, vk::Extent2D::default(), vk::Image::null()); 3];
+                    let mut writes =
+                        [(vk::Buffer::null(), 0u64, vk::Extent2D::default(), vk::Image::null()); 3];
                     for (i, &(extent, pixels)) in planes.iter().enumerate() {
-                        let (source, offset) = staging.write(pixels);
+                        let (source, offset) = staging.write(pixels, align);
                         let image = &texture.planes[i];
                         pre_barriers[i] = vk::ImageMemoryBarrier::default()
                             .image(image.raw)
-                            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .old_layout(old_layout)
                             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                             .subresource_range(image.range)
-                            .src_access_mask(
-                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE,
-                            )
+                            .src_access_mask(vk::AccessFlags::empty())
                             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
@@ -581,16 +598,38 @@ impl Textures {
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
                         writes[i] = (source, offset, extent, image.raw);
                     }
+                    let params = [data.levels, data.coeffs];
+                    let params_changed = texture.params.get() != params;
+                    let mut buf_pre = [vk::BufferMemoryBarrier::default(); 1];
+                    let mut buf_post = [vk::BufferMemoryBarrier::default(); 1];
+                    let mut ubo_copy = None;
+                    if params_changed {
+                        let destination = texture.conversion.raw;
+                        let (source, offset) = staging.write(as_bytes(&params), align);
+                        let base = vk::BufferMemoryBarrier::default()
+                            .buffer(destination)
+                            .size(32)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+                        buf_pre[0] = base
+                            .src_access_mask(vk::AccessFlags::empty())
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                        buf_post[0] = base
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::UNIFORM_READ);
+                        ubo_copy = Some((source, offset, destination));
+                        texture.params.set(params);
+                    }
+                    let buf_count = usize::from(params_changed);
                     let device = self.ctx.device();
                     unsafe {
                         device.cmd_pipeline_barrier(
                             cmd,
-                            vk::PipelineStageFlags::FRAGMENT_SHADER
-                                | vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
                             vk::PipelineStageFlags::TRANSFER,
                             vk::DependencyFlags::empty(),
                             &[],
-                            &[],
+                            &buf_pre[..buf_count],
                             &pre_barriers,
                         );
                         for &(source, offset, extent, image) in &writes {
@@ -614,61 +653,23 @@ impl Textures {
                                 &[copy],
                             );
                         }
-                        device.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            vk::DependencyFlags::empty(),
-                            &[],
-                            &[],
-                            &post_barriers,
-                        );
-                    }
-                    let params = [data.levels, data.coeffs];
-                    if texture.params.get() != params {
-                        let device = self.ctx.device();
-                        let destination = texture.conversion.raw;
-                        let (source, offset) = staging.write(as_bytes(&params));
-                        let barrier = vk::BufferMemoryBarrier::default()
-                            .buffer(destination)
-                            .size(32)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-                        unsafe {
-                            device.cmd_pipeline_barrier(
-                                cmd,
-                                vk::PipelineStageFlags::FRAGMENT_SHADER
-                                    | vk::PipelineStageFlags::TRANSFER,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[barrier
-                                    .src_access_mask(
-                                        vk::AccessFlags::UNIFORM_READ
-                                            | vk::AccessFlags::TRANSFER_WRITE,
-                                    )
-                                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
-                                &[],
-                            );
+                        if let Some((source, offset, destination)) = ubo_copy {
                             device.cmd_copy_buffer(
                                 cmd,
                                 source,
                                 destination,
                                 &[vk::BufferCopy::default().src_offset(offset).size(32)],
                             );
-                            device.cmd_pipeline_barrier(
-                                cmd,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[barrier
-                                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                                    .dst_access_mask(vk::AccessFlags::UNIFORM_READ)],
-                                &[],
-                            );
                         }
-                        texture.params.set(params);
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &buf_post[..buf_count],
+                            &post_barriers,
+                        );
                     }
                 }
             }
@@ -682,16 +683,22 @@ impl Textures {
         staging: &mut UpdateStaging,
         image: &Image,
         extent: vk::Extent2D,
+        full_overwrite: bool,
         pixels: &[u8],
+        align: usize,
     ) {
-        let (source, offset) = staging.write(pixels);
+        let (source, offset) = staging.write(pixels, align);
         image.barrier(
             cmd,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            if full_overwrite {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
             vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::empty(),
             vk::AccessFlags::TRANSFER_WRITE,
         );
         let copy = vk::BufferImageCopy::default()

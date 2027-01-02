@@ -391,6 +391,11 @@ impl NativeClear {
         stats.prepare_ns += prepare;
         stats.upload_ns += upload;
         stats.storage = storage;
+        self.scene
+            .as_mut()
+            .ok_or("Vulkan scene unavailable")?
+            .1
+            .record_pending_assets(command)?;
         if upload_bytes != 0 {
             self.scene
                 .as_mut()
@@ -433,18 +438,8 @@ impl NativeClear {
         }
         stats.record_ns += record_started.elapsed().as_nanos() as u64;
 
-        let pending = self
-            .scene
-            .as_ref()
-            .ok_or("Vulkan scene unavailable")?
-            .1
-            .finish_pending()?;
-        let commands = [pending.unwrap_or(vk::CommandBuffer::null()), command];
         let submit_started = Instant::now();
-        let submission = unsafe {
-            self.queue
-                .submit(&commands[usize::from(pending.is_none())..], None, None)?
-        };
+        let submission = unsafe { self.queue.submit(&[command], None, None)? };
         stats.submit_ns += submit_started.elapsed().as_nanos() as u64;
         if let Some((_, scene)) = &mut self.scene {
             scene.submitted_assets(submission);

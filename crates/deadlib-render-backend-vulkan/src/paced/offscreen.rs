@@ -8,7 +8,9 @@ use super::{
     textures::{TargetBinding, TextureBinding, Textures},
 };
 use crate::vk;
-use deadlib_render_core::{DrawOp, RenderTargetFrame, TextureHandle, render_target_base_handle};
+use deadlib_render_core::{
+    DrawOp, RenderTargetFrame, TextureHandle, is_render_target_texture, render_target_base_handle,
+};
 use std::sync::Arc;
 
 const DEPTH_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
@@ -203,74 +205,57 @@ impl Target {
             && self.float == frame.float_color
             && self.depth.is_some() == frame.depth
     }
-    fn initialize_color(&mut self, cmd: vk::CommandBuffer) {
-        if self.sampled {
-            return;
-        }
-        // Newly allocated targets can be sampled by an earlier pass, before
-        // their first draw. WGPU initializes such reads to transparent zero.
-        self.color.barrier(
-            cmd,
-            vk::ImageLayout::UNDEFINED,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::AccessFlags::empty(),
-            vk::AccessFlags::TRANSFER_WRITE,
-        );
-        unsafe {
-            self.ctx.device().cmd_clear_color_image(
-                cmd,
-                self.color.raw,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &vk::ClearColorValue { float32: [0.0; 4] },
-                &[self.color.range],
-            );
-        }
-        self.color.barrier(
-            cmd,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::SHADER_READ,
-        );
-        self.sampled = true;
-    }
-    fn begin(&self, cmd: vk::CommandBuffer, pass: &PassFamily, frame: &RenderTargetFrame) {
-        let (old, stage, access) = if self.sampled {
+    fn push_pre_barriers(
+        &self,
+        frame: &RenderTargetFrame,
+        barriers: &mut Vec<vk::ImageMemoryBarrier<'static>>,
+        src_stage: &mut vk::PipelineStageFlags,
+        dst_stage: &mut vk::PipelineStageFlags,
+    ) {
+        // When clearing, discard prior color/depth contents with old_layout =
+        // UNDEFINED. For WAR from SHADER_READ_ONLY_OPTIMAL, an execution
+        // dependency on FRAGMENT_SHADER (src_access = empty) suffices since
+        // prior reads do not dirty caches and prior writes were already
+        // flushed by the preceding COLOR_ATTACHMENT -> SHADER_READ barrier.
+        let preserve_existing = frame.preserve && self.initialized;
+        let (old, stage) = if self.sampled {
             (
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                if preserve_existing {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else {
+                    vk::ImageLayout::UNDEFINED
+                },
                 vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::AccessFlags::SHADER_READ,
             )
         } else {
             (
                 vk::ImageLayout::UNDEFINED,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::AccessFlags::empty(),
             )
         };
-        let mut barriers = [vk::ImageMemoryBarrier::default(); 2];
-        let mut count = 1usize;
-        barriers[0] = vk::ImageMemoryBarrier::default()
-            .image(self.color.raw)
-            .old_layout(old)
-            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .subresource_range(self.color.range)
-            .src_access_mask(access)
-            .dst_access_mask(COLOR_ACCESS)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-        let mut src_stage = stage;
-        let mut dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+        barriers.push(
+            vk::ImageMemoryBarrier::default()
+                .image(self.color.raw)
+                .old_layout(old)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .subresource_range(self.color.range)
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(COLOR_ACCESS)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+        );
+        *src_stage |= stage;
+        *dst_stage |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
         if let Some(depth) = &self.depth {
             let (d_old, d_stage, d_access) = if self.initialized {
                 (
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    if preserve_existing {
+                        vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    },
                     DEPTH_STAGES,
-                    DEPTH_ACCESS,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                 )
             } else {
                 (
@@ -279,30 +264,35 @@ impl Target {
                     vk::AccessFlags::empty(),
                 )
             };
-            barriers[1] = vk::ImageMemoryBarrier::default()
-                .image(depth.raw)
-                .old_layout(d_old)
-                .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                .subresource_range(depth.range)
-                .src_access_mask(d_access)
-                .dst_access_mask(DEPTH_ACCESS)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-            src_stage |= d_stage;
-            dst_stage |= DEPTH_STAGES;
-            count = 2;
-        }
-        unsafe {
-            self.ctx.device().cmd_pipeline_barrier(
-                cmd,
-                src_stage,
-                dst_stage,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barriers[..count],
+            barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .image(depth.raw)
+                    .old_layout(d_old)
+                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .subresource_range(depth.range)
+                    .src_access_mask(d_access)
+                    .dst_access_mask(DEPTH_ACCESS)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
             );
+            *src_stage |= d_stage;
+            *dst_stage |= DEPTH_STAGES;
         }
+    }
+    fn push_post_barrier(&self, barriers: &mut Vec<vk::ImageMemoryBarrier<'static>>) {
+        barriers.push(
+            vk::ImageMemoryBarrier::default()
+                .image(self.color.raw)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .subresource_range(self.color.range)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+        );
+    }
+    fn begin_render_pass(&self, cmd: vk::CommandBuffer, pass: &PassFamily, frame: &RenderTargetFrame) {
         let clear = [
             vk::ClearValue {
                 color: vk::ClearColorValue {
@@ -335,19 +325,10 @@ impl Target {
                 .cmd_begin_render_pass(cmd, &info, vk::SubpassContents::INLINE);
         }
     }
-    fn end(&mut self, cmd: vk::CommandBuffer) {
+    fn end_render_pass(&mut self, cmd: vk::CommandBuffer) {
         unsafe {
             self.ctx.device().cmd_end_render_pass(cmd);
         }
-        self.color.barrier(
-            cmd,
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-            vk::AccessFlags::SHADER_READ,
-        );
         self.initialized = true;
         self.sampled = true;
     }
@@ -361,12 +342,61 @@ impl Drop for Target {
     }
 }
 
+fn plan_dependencies(
+    handles: &[TextureHandle],
+    frames: &[RenderTargetFrame],
+    read_before: &mut Vec<bool>,
+    first_later_reader: &mut Vec<u32>,
+) {
+    let count = frames.len();
+    read_before.clear();
+    read_before.resize(count, false);
+    first_later_reader.clear();
+    first_later_reader.resize(count, u32::MAX);
+    if count <= 1 {
+        return;
+    }
+    let active_handles = &handles[..count];
+    for (pass_idx, frame) in frames.iter().enumerate() {
+        let mut observe = |handle: TextureHandle| {
+            if !is_render_target_texture(handle) {
+                return;
+            }
+            let base = render_target_base_handle(handle);
+            let Some(target_idx) = active_handles.iter().position(|&h| h == base) else {
+                return;
+            };
+            if target_idx > pass_idx {
+                read_before[target_idx] = true;
+            } else if target_idx < pass_idx {
+                let slot = &mut first_later_reader[target_idx];
+                *slot = (*slot).min(pass_idx as u32);
+            }
+        };
+        for op in &frame.ops {
+            match op {
+                DrawOp::Sprite(run) => observe(run.texture_handle),
+                DrawOp::TexturedMesh(run) => {
+                    observe(run.texture_handle);
+                    observe(run.additive_texture);
+                }
+                DrawOp::Mesh(_) => {}
+            }
+        }
+    }
+}
+
 pub(super) struct Offscreen {
     ctx: Arc<Context>,
     handles: Vec<TextureHandle>,
     targets: Vec<Target>,
     retired: Retirement<Target>,
     passes: Vec<PassFamily>,
+    // Reusable per-frame barrier planning scratch (zero warmed allocations).
+    read_before: Vec<bool>,
+    first_later_reader: Vec<u32>,
+    init_indices: Vec<usize>,
+    barriers: Vec<vk::ImageMemoryBarrier<'static>>,
 }
 impl Offscreen {
     pub(super) fn new(ctx: Arc<Context>) -> Result<Self> {
@@ -382,6 +412,10 @@ impl Offscreen {
             targets: Vec::new(),
             retired: Retirement::default(),
             passes,
+            read_before: Vec::with_capacity(16),
+            first_later_reader: Vec::with_capacity(16),
+            init_indices: Vec::with_capacity(16),
+            barriers: Vec::with_capacity(32),
         })
     }
     pub(super) fn ensure(
@@ -423,24 +457,155 @@ impl Offscreen {
         self.retired.collect(completed);
         Ok(())
     }
-    pub(super) fn initialize(&mut self, cmd: vk::CommandBuffer, frames: &[RenderTargetFrame]) {
-        for (index, target) in self.targets[..frames.len()].iter_mut().enumerate() {
-            // On the ordinary path, the first use is the attachment clear.
-            // Only a new target read by a preceding pass needs an explicit
-            // zero initialization. Do not scan draw ops on warmed frames.
-            if !target.sampled
-                && frames[..index].iter().flat_map(|pass| &pass.ops).any(|op| {
-                    let matches = |handle| render_target_base_handle(handle) == target.handle;
-                    match op {
-                        DrawOp::Sprite(run) => matches(run.texture_handle),
-                        DrawOp::TexturedMesh(run) => {
-                            matches(run.texture_handle) || matches(run.additive_texture)
-                        }
-                        DrawOp::Mesh(_) => false,
-                    }
-                })
-            {
-                target.initialize_color(cmd);
+    pub(super) fn begin_frame(&mut self, cmd: vk::CommandBuffer, frames: &[RenderTargetFrame]) {
+        plan_dependencies(
+            &self.handles,
+            frames,
+            &mut self.read_before,
+            &mut self.first_later_reader,
+        );
+        // Newly allocated targets sampled by an earlier pass must first be
+        // zero-initialized (matching WGPU's transparent-zero behavior).
+        self.init_indices.clear();
+        for (index, target) in self.targets[..frames.len()].iter().enumerate() {
+            if !target.sampled && self.read_before[index] {
+                self.init_indices.push(index);
+            }
+        }
+        if !self.init_indices.is_empty() {
+            self.barriers.clear();
+            for &index in &self.init_indices {
+                let color = &self.targets[index].color;
+                self.barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .image(color.raw)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .subresource_range(color.range)
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+                );
+            }
+            let device = self.ctx.device();
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &self.barriers,
+                );
+                for &index in &self.init_indices {
+                    let color = &self.targets[index].color;
+                    device.cmd_clear_color_image(
+                        cmd,
+                        color.raw,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue { float32: [0.0; 4] },
+                        &[color.range],
+                    );
+                }
+            }
+            self.barriers.clear();
+            for &index in &self.init_indices {
+                let target = &mut self.targets[index];
+                self.barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .image(target.color.raw)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .subresource_range(target.color.range)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+                );
+                target.sampled = true;
+            }
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &self.barriers,
+                );
+            }
+        }
+        // Batch pre-pass attachment transitions for every target not read by
+        // an earlier offscreen pass into a single pipeline barrier before
+        // Pass 0 so independent AFT passes run without inter-pass bubbles.
+        self.barriers.clear();
+        let mut src_stage = vk::PipelineStageFlags::empty();
+        let mut dst_stage = vk::PipelineStageFlags::empty();
+        for (index, frame) in frames.iter().enumerate() {
+            if !self.read_before[index] {
+                self.targets[index].push_pre_barriers(
+                    frame,
+                    &mut self.barriers,
+                    &mut src_stage,
+                    &mut dst_stage,
+                );
+            }
+        }
+        if !self.barriers.is_empty() {
+            unsafe {
+                self.ctx.device().cmd_pipeline_barrier(
+                    cmd,
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &self.barriers,
+                );
+            }
+        }
+    }
+    pub(super) fn prepare_pass(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        index: usize,
+        frame: &RenderTargetFrame,
+    ) {
+        // Emit a mid-loop barrier only when an earlier target is first read by
+        // this pass (RAW) or this target was deferred because an earlier pass
+        // sampled its previous frame (WAR), combining both into one barrier.
+        self.barriers.clear();
+        let mut src_stage = vk::PipelineStageFlags::empty();
+        let mut dst_stage = vk::PipelineStageFlags::empty();
+        for prev in 0..index {
+            if self.first_later_reader[prev] == index as u32 {
+                self.targets[prev].push_post_barrier(&mut self.barriers);
+                src_stage |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+                dst_stage |= vk::PipelineStageFlags::FRAGMENT_SHADER;
+            }
+        }
+        if self.read_before[index] {
+            self.targets[index].push_pre_barriers(
+                frame,
+                &mut self.barriers,
+                &mut src_stage,
+                &mut dst_stage,
+            );
+        }
+        if !self.barriers.is_empty() {
+            unsafe {
+                self.ctx.device().cmd_pipeline_barrier(
+                    cmd,
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &self.barriers,
+                );
             }
         }
     }
@@ -451,11 +616,34 @@ impl Offscreen {
         frame: &RenderTargetFrame,
     ) -> &Pipelines {
         let pass = &self.passes[pass_index(frame.float_color, frame.depth)];
-        self.targets[index].begin(cmd, pass, frame);
+        self.targets[index].begin_render_pass(cmd, pass, frame);
         pass.pipelines[frame.alpha as usize].as_ref().unwrap()
     }
     pub(super) fn end(&mut self, cmd: vk::CommandBuffer, index: usize) {
-        self.targets[index].end(cmd);
+        self.targets[index].end_render_pass(cmd);
+    }
+    pub(super) fn finish_frame(&mut self, cmd: vk::CommandBuffer, count: usize) {
+        // Transition every target not already transitioned for an intra-frame
+        // offscreen reader to SHADER_READ_ONLY_OPTIMAL in one batched barrier.
+        self.barriers.clear();
+        for index in 0..count {
+            if self.first_later_reader[index] == u32::MAX {
+                self.targets[index].push_post_barrier(&mut self.barriers);
+            }
+        }
+        if !self.barriers.is_empty() {
+            unsafe {
+                self.ctx.device().cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &self.barriers,
+                );
+            }
+        }
     }
     #[inline]
     pub(super) fn get(&self, handle: TextureHandle) -> Option<&TextureBinding> {
@@ -609,9 +797,11 @@ fn target_retirement_waits_for_actual_gpu_completion() {
             )
             .unwrap();
     }
-    targets.initialize(cmd, std::slice::from_ref(&frame));
+    targets.begin_frame(cmd, std::slice::from_ref(&frame));
+    targets.prepare_pass(cmd, 0, &frame);
     targets.begin(cmd, 0, &frame);
     targets.end(cmd, 0);
+    targets.finish_frame(cmd, 1);
     unsafe {
         device.end_command_buffer(cmd).unwrap();
     }
@@ -673,4 +863,56 @@ fn target_retirement_waits_for_actual_gpu_completion() {
     drop(queue);
     drop(ctx);
     assert_eq!(validation_errors(), 0);
+}
+
+#[test]
+fn offscreen_dependency_plan_batches_independent_and_tracks_raw_war() {
+    use deadlib_render_core::{BlendMode, SpriteRun, render_target_texture_handle};
+    let make_frame = |id: u64, reads: &[u64]| RenderTargetFrame {
+        texture_handle: render_target_texture_handle(id),
+        width: 64,
+        height: 64,
+        viewport: [64, 64],
+        float_color: false,
+        alpha: true,
+        depth: false,
+        preserve: false,
+        cameras: Vec::new(),
+        sprite_instances: Vec::new(),
+        mesh_vertices: Vec::new(),
+        tmesh_instances: Vec::new(),
+        tmesh_geometries: Vec::new(),
+        ops: reads
+            .iter()
+            .map(|&target| {
+                DrawOp::Sprite(SpriteRun {
+                    texture_handle: render_target_texture_handle(target),
+                    blend: BlendMode::Alpha,
+                    camera: 0,
+                    instance_start: 0,
+                    instance_count: 1,
+                })
+            })
+            .collect(),
+    };
+    let handles = [
+        render_target_texture_handle(1),
+        render_target_texture_handle(2),
+        render_target_texture_handle(3),
+    ];
+    let mut read_before = Vec::new();
+    let mut first_later = Vec::new();
+
+    // 3 independent passes: all batched pre-Pass-0 and post-Pass-2.
+    let independent = [make_frame(1, &[]), make_frame(2, &[]), make_frame(3, &[])];
+    plan_dependencies(&handles, &independent, &mut read_before, &mut first_later);
+    assert_eq!(read_before, [false, false, false]);
+    assert_eq!(first_later, [u32::MAX, u32::MAX, u32::MAX]);
+
+    // Chained + feedback: Pass 0 reads T2's previous frame; Pass 1 reads T0;
+    // Pass 2 reads T0 and T1.
+    let mixed = [make_frame(1, &[3]), make_frame(2, &[1]), make_frame(3, &[1, 2])];
+    plan_dependencies(&handles, &mixed, &mut read_before, &mut first_later);
+    assert_eq!(read_before, [false, false, true]);
+    assert_eq!(first_later, [1, 2, u32::MAX]);
 }

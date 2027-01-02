@@ -29,6 +29,8 @@ const QUAD: [[f32; 4]; 4] = [
 ];
 const INDICES: [u16; 6] = [0, 1, 2, 2, 3, 0];
 
+const INITIAL_SLOT_BUFFER_BYTES: usize = 64 * 1024;
+
 struct CachedGeometry {
     buffer: Buffer,
     count: u32,
@@ -40,9 +42,13 @@ struct Slot {
     staging: UpdateStaging,
 }
 impl Slot {
-    fn new(ctx: Arc<Context>) -> Result<Self> {
+    fn new(ctx: Arc<Context>, initial_capacity: usize) -> Result<Self> {
         Ok(Self {
-            buffer: Buffer::new(ctx, 4096, vk::BufferUsageFlags::VERTEX_BUFFER)?,
+            buffer: Buffer::new(
+                ctx,
+                initial_capacity.max(INITIAL_SLOT_BUFFER_BYTES),
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?,
             offsets: [0; 4],
             offscreen_offsets: [0; 4],
             staging: UpdateStaging::default(),
@@ -210,7 +216,7 @@ impl Scene {
             vk::BufferUsageFlags::INDEX_BUFFER,
         )?;
         let slots = (0..slot_count)
-            .map(|_| Slot::new(Arc::clone(&ctx)))
+            .map(|_| Slot::new(Arc::clone(&ctx), INITIAL_SLOT_BUFFER_BYTES))
             .collect::<Result<Vec<_>>>()?;
         let offscreen = Offscreen::new(Arc::clone(&ctx))?;
         Ok(Self {
@@ -234,9 +240,16 @@ impl Scene {
     }
     pub(super) fn ensure_slots(&mut self, count: usize) -> Result<()> {
         // Reconfiguration has waited for device idle. Preserve all warmed
-        // upload capacity, growing only if the actual swapchain requires it.
+        // upload capacity and inherit it into newly added slots (e.g. when
+        // expanding 2 -> 4 slots on Wayland fullscreen toggle).
+        let capacity = self
+            .slots
+            .iter()
+            .map(|slot| slot.buffer.capacity)
+            .max()
+            .unwrap_or(INITIAL_SLOT_BUFFER_BYTES);
         while self.slots.len() < count {
-            self.slots.push(Slot::new(Arc::clone(&self.ctx))?);
+            self.slots.push(Slot::new(Arc::clone(&self.ctx), capacity)?);
         }
         Ok(())
     }
@@ -269,10 +282,16 @@ impl Scene {
     ) -> Result<()> {
         self.assets.update(texture, data, completed)
     }
+    pub(super) fn has_reusable_asset_batch(&self, completed: u64) -> bool {
+        self.assets.has_reusable_batch(completed)
+    }
     pub(super) fn collect_assets(&mut self, last: u64, completed: u64) {
         self.assets.collect(last, completed);
     }
-    pub(super) fn finish_pending(&self) -> Result<Option<vk::CommandBuffer>> {
+    pub(super) fn record_pending_assets(&mut self, cmd: vk::CommandBuffer) -> Result<()> {
+        self.assets.record_pending(cmd)
+    }
+    pub(super) fn finish_pending(&mut self) -> Result<Option<vk::CommandBuffer>> {
         self.assets.finish_pending()
     }
     pub(super) fn submitted_assets(&mut self, value: u64) {
@@ -362,12 +381,13 @@ impl Scene {
         if frame.render_targets.is_empty() {
             return 0;
         }
-        self.offscreen.initialize(cmd, &frame.render_targets);
+        self.offscreen.begin_frame(cmd, &frame.render_targets);
         let mut vertices = 0u32;
         let mut offsets = self.slots[slot_index].offscreen_offsets;
         let mut geometry = 0usize;
         for (index, target) in frame.render_targets.iter().enumerate() {
             let [width, height] = render_target_viewport(target);
+            self.offscreen.prepare_pass(cmd, index, target);
             let pipelines = self.offscreen.begin(cmd, index, target);
             let sources =
                 &self.offscreen_uploads.sources[geometry..geometry + target.tmesh_geometries.len()];
@@ -391,6 +411,7 @@ impl Scene {
             offsets[1] += std::mem::size_of_val(target.mesh_vertices.as_slice()) as u64;
             offsets[2] += std::mem::size_of_val(target.tmesh_instances.as_slice()) as u64;
         }
+        self.offscreen.finish_frame(cmd, frame.render_targets.len());
         vertices
     }
 

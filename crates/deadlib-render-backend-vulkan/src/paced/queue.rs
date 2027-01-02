@@ -54,8 +54,10 @@ impl FencePool {
         Ok(self.completed)
     }
 
-    fn take(&mut self, ctx: &Context) -> Result<vk::Fence> {
-        self.poll(ctx)?;
+    fn take(&mut self, ctx: &Context, poll_first: bool) -> Result<vk::Fence> {
+        if poll_first {
+            self.poll(ctx)?;
+        }
         if let Some(fence) = self.free.pop() {
             Ok(fence)
         } else {
@@ -90,12 +92,24 @@ const fn relay_indices(last: u64) -> (Option<usize>, usize) {
     (if last == 0 { None } else { Some(next ^ 1) }, next)
 }
 
+// Vertex shaders only consume per-slot vertex buffers (already gated by slot
+// wait on acquire), immutable quad/index/cached buffers, and push constants.
+// Overlapping submissions only share transfer targets, depth attachments,
+// sampled textures, and offscreen color targets, so waiting at these stages
+// lets front-end command parsing and vertex shading overlap prior fragment/
+// color tails while preserving strict timeline/relay signal ordering.
+const OVERLAP_WAIT_STAGES: vk::PipelineStageFlags = vk::PipelineStageFlags::from_raw(
+    vk::PipelineStageFlags::TRANSFER.as_raw()
+        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags::FRAGMENT_SHADER.as_raw()
+        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.as_raw(),
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SubmitSyncPlan {
     wait_timeline: Option<u64>,
     relay_wait: Option<usize>,
     relay_signal: Option<usize>,
-    poll_after_submit: bool,
 }
 
 #[inline(always)]
@@ -103,14 +117,13 @@ const fn submit_sync_plan(has_timeline: bool, last: u64, completed: u64) -> Subm
     let in_flight = completed < last;
     if has_timeline {
         // When the previous submission is already retired on the host, the
-        // host wait/query established a full dependency and no TOP_OF_PIPE
-        // wait is needed. When work is still in flight (e.g. VSync or no-wait),
+        // host wait/query established a full dependency and no GPU wait is
+        // needed. When work is still in flight (e.g. VSync or no-wait),
         // wait on the timeline semaphore directly instead of binary relays.
         SubmitSyncPlan {
             wait_timeline: if in_flight { Some(last) } else { None },
             relay_wait: None,
             relay_signal: None,
-            poll_after_submit: in_flight,
         }
     } else {
         let (relay_wait, relay_signal) = relay_indices(last);
@@ -118,7 +131,6 @@ const fn submit_sync_plan(has_timeline: bool, last: u64, completed: u64) -> Subm
             wait_timeline: None,
             relay_wait,
             relay_signal: Some(relay_signal),
-            poll_after_submit: in_flight,
         }
     }
 }
@@ -186,6 +198,18 @@ impl QueueSync {
             .last
             .checked_add(1)
             .ok_or("submission counter overflow")?;
+        // Refresh completion state BEFORE planning waits when work may still
+        // be in flight: this skips unnecessary timeline waits whenever the
+        // prior frame already retired on the GPU, avoids polling twice in
+        // fence mode, and keeps completed_value fresh for non-wait modes.
+        let mut polled = false;
+        if self.completed_value < self.last {
+            if let Err(e) = self.poll_completed() {
+                self.poisoned = true;
+                return Err(e);
+            }
+            polled = true;
+        }
         let has_timeline = self.timeline != vk::Semaphore::null();
         let plan = submit_sync_plan(has_timeline, self.last, self.completed_value);
         let mut waits = [vk::Semaphore::null(); 2];
@@ -203,11 +227,11 @@ impl QueueSync {
         if let Some(wait_val) = plan.wait_timeline {
             waits[nw] = self.timeline;
             wait_values[nw] = wait_val;
-            stages[nw] = vk::PipelineStageFlags::TOP_OF_PIPE;
+            stages[nw] = OVERLAP_WAIT_STAGES;
             nw += 1;
         } else if let Some(index) = plan.relay_wait {
             waits[nw] = self.relay[index];
-            stages[nw] = vk::PipelineStageFlags::TOP_OF_PIPE;
+            stages[nw] = OVERLAP_WAIT_STAGES;
             nw += 1;
         }
         let mut signals = [vk::Semaphore::null(); 2];
@@ -225,7 +249,7 @@ impl QueueSync {
         } else {
             signals[ns] = self.relay[plan.relay_signal.unwrap()];
             ns += 1;
-            match self.fences.take(&self.ctx) {
+            match self.fences.take(&self.ctx, !polled) {
                 Ok(f) => f,
                 Err(e) => {
                     self.poisoned = true;
@@ -258,12 +282,6 @@ impl QueueSync {
                     self.fences.active.push_back((value, fence));
                 }
                 self.last = value;
-                if plan.poll_after_submit
-                    && let Err(e) = self.poll_completed()
-                {
-                    self.poisoned = true;
-                    return Err(e);
-                }
                 Ok(value)
             }
             Err(e) => {
@@ -362,36 +380,32 @@ fn relay_waits_previous_signal_and_alternates() {
 
 #[test]
 fn submit_sync_plan_skips_binary_relays_and_idle_waits_on_timeline() {
-    // First submission on timeline: no wait, no relays, no post-submit poll.
+    // First submission on timeline: no wait, no relays.
     assert_eq!(
         submit_sync_plan(true, 0, 0),
         SubmitSyncPlan {
             wait_timeline: None,
             relay_wait: None,
             relay_signal: None,
-            poll_after_submit: false,
         }
     );
-    // Previous frame already host-retired (default back-pressure path): no
-    // TOP_OF_PIPE wait and no redundant post-submit counter poll.
+    // Previous frame already host-retired: no timeline wait needed.
     assert_eq!(
         submit_sync_plan(true, 42, 42),
         SubmitSyncPlan {
             wait_timeline: None,
             relay_wait: None,
             relay_signal: None,
-            poll_after_submit: false,
         }
     );
     // Earlier submission still in flight (VSync / no-wait / split-submit):
-    // serialize directly on timeline counter and poll prior completions.
+    // serialize directly on timeline counter.
     assert_eq!(
         submit_sync_plan(true, 42, 41),
         SubmitSyncPlan {
             wait_timeline: Some(42),
             relay_wait: None,
             relay_signal: None,
-            poll_after_submit: true,
         }
     );
     // Legacy fence fallback retains alternating binary relays.
@@ -401,7 +415,6 @@ fn submit_sync_plan_skips_binary_relays_and_idle_waits_on_timeline() {
             wait_timeline: None,
             relay_wait: None,
             relay_signal: Some(0),
-            poll_after_submit: false,
         }
     );
     assert_eq!(
@@ -410,7 +423,6 @@ fn submit_sync_plan_skips_binary_relays_and_idle_waits_on_timeline() {
             wait_timeline: None,
             relay_wait: Some(0),
             relay_signal: Some(1),
-            poll_after_submit: true,
         }
     );
     assert_eq!(
@@ -419,7 +431,6 @@ fn submit_sync_plan_skips_binary_relays_and_idle_waits_on_timeline() {
             wait_timeline: None,
             relay_wait: Some(1),
             relay_signal: Some(0),
-            poll_after_submit: false,
         }
     );
 }

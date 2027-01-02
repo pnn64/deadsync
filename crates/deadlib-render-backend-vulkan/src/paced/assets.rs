@@ -88,6 +88,7 @@ struct Asset {
     conversion: Option<Buffer>,
     params: [[f32; 4]; 2],
     extent: vk::Extent2D,
+    pending_epoch: u64,
 }
 struct UploadData<'a> {
     extent: vk::Extent2D,
@@ -97,7 +98,7 @@ struct UploadData<'a> {
     bytes: usize,
 }
 impl<'a> UploadData<'a> {
-    fn parse(data: &PixelData<'a>) -> Result<Self> {
+    fn parse(data: &PixelData<'a>, align: usize) -> Result<Self> {
         let absent = (vk::Extent2D::default(), &[][..]);
         let (extent, planes, count, params) = match data {
             PixelData::Rgba { extent, pixels } => {
@@ -135,10 +136,17 @@ impl<'a> UploadData<'a> {
                 )
             }
         };
+        let ubo_bytes = if count == 3 {
+            32usize
+                .checked_next_multiple_of(align)
+                .ok_or("native pending upload overflow")?
+        } else {
+            0
+        };
         let bytes = planes[..count]
             .iter()
-            .try_fold(if count == 3 { 32usize } else { 0 }, |sum, (_, data)| {
-                sum.checked_add(data.len().checked_next_multiple_of(4)?)
+            .try_fold(ubo_bytes, |sum, (_, data)| {
+                sum.checked_add(data.len().checked_next_multiple_of(align)?)
             })
             .ok_or("native pending upload overflow")?;
         Ok(Self {
@@ -154,64 +162,68 @@ impl<'a> UploadData<'a> {
     }
 }
 
-// One mapped page arena per pending command buffer. When a page fills,
-// append/reuse the next page instead of copying already staged image data.
+#[derive(Clone, Copy)]
+struct ImageCopyOp {
+    source: vk::Buffer,
+    offset: u64,
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+    extent: vk::Extent2D,
+    initial: bool,
+    discard: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BufferCopyOp {
+    source: vk::Buffer,
+    offset: u64,
+    destination: vk::Buffer,
+    size: u64,
+}
+
+#[inline]
+fn copy_offset_alignment(ctx: &Context) -> usize {
+    (ctx.properties.limits.optimal_buffer_copy_offset_alignment as usize).max(4)
+}
+
+// One mapped page arena per pending upload batch. Pixel data is staged into
+// mapped pages immediately and coalesced into the main frame command buffer
+// with a single pre-barrier, back-to-back copies, and a single post-barrier.
 struct Page {
     buffer: Buffer,
     used: usize,
 }
 struct Batch {
     ctx: Arc<Context>,
-    pool: vk::CommandPool,
-    command: vk::CommandBuffer,
     pages: Vec<Page>,
     page: usize,
     last: u64,
     allocated: usize,
+    image_copies: Vec<ImageCopyOp>,
+    buffer_copies: Vec<BufferCopyOp>,
+    wave_splits: Vec<(usize, usize)>,
 }
 impl Batch {
-    fn new(ctx: Arc<Context>) -> Result<Self> {
-        let pool = unsafe {
-            ctx.device().create_command_pool(
-                &vk::CommandPoolCreateInfo::default()
-                    .queue_family_index(ctx.family)
-                    .flags(vk::CommandPoolCreateFlags::TRANSIENT),
-            )?
-        };
-        let mut result = Self {
+    fn new(ctx: Arc<Context>) -> Self {
+        Self {
             ctx,
-            pool,
-            command: vk::CommandBuffer::null(),
             pages: Vec::new(),
             page: 0,
             last: 0,
             allocated: 0,
-        };
-        result.command = unsafe {
-            result.ctx.device().allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?
-        }[0];
-        Ok(result)
+            image_copies: Vec::with_capacity(16),
+            buffer_copies: Vec::with_capacity(4),
+            wave_splits: Vec::new(),
+        }
     }
-    fn begin(&mut self) -> Result<()> {
+    fn begin(&mut self) {
         self.page = 0;
         for page in &mut self.pages {
             page.used = 0;
         }
-        let device = self.ctx.device();
-        unsafe {
-            device.reset_command_pool(self.pool, vk::CommandPoolResetFlags::empty())?;
-            device.begin_command_buffer(
-                self.command,
-                &vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )?;
-        }
-        Ok(())
+        self.image_copies.clear();
+        self.buffer_copies.clear();
+        self.wave_splits.clear();
     }
     fn reserve(&mut self, bytes: usize) -> Result<()> {
         if let Some(page) = self.pages.get(self.page)
@@ -225,10 +237,18 @@ impl Batch {
             .get(self.page)
             .is_none_or(|page| page.buffer.capacity < bytes)
         {
-            let capacity = bytes
-                .max(1024 * 1024)
-                .checked_next_power_of_two()
-                .ok_or("native upload page overflow")?;
+            const FOUR_MIB: usize = 4 * 1024 * 1024;
+            const TWO_MIB: usize = 2 * 1024 * 1024;
+            let capacity = if bytes <= FOUR_MIB {
+                bytes
+                    .max(1024 * 1024)
+                    .checked_next_power_of_two()
+                    .ok_or("native upload page overflow")?
+            } else {
+                bytes
+                    .checked_next_multiple_of(TWO_MIB)
+                    .ok_or("native upload page overflow")?
+            };
             let page = Page {
                 buffer: Buffer::upload_page(Arc::clone(&self.ctx), capacity)?,
                 used: 0,
@@ -264,167 +284,203 @@ impl Batch {
         self.pages.truncate(count);
         self.allocated = kept;
     }
-    fn write(&mut self, data: &[u8]) -> (vk::Buffer, u64) {
+    fn write(&mut self, data: &[u8], align: usize) -> (vk::Buffer, u64) {
         let page = &mut self.pages[self.page];
         let offset = page.used;
         page.buffer.write(offset, data);
-        page.used += data.len().next_multiple_of(4);
+        page.used += data.len().next_multiple_of(align);
         (page.buffer.raw, offset as u64)
     }
-    fn finish(&self) -> Result<vk::CommandBuffer> {
+    fn flush_pages(&self) -> Result<()> {
         for page in &self.pages {
             if page.used != 0 {
                 page.buffer.flush_range(page.used)?;
             }
         }
-        unsafe {
-            self.ctx.device().end_command_buffer(self.command)?;
-        }
-        Ok(self.command)
+        Ok(())
     }
-    fn upload(&mut self, asset: &mut Asset, data: &UploadData<'_>, initial: bool) -> Result<()> {
-        // Reserve the entire operation before recording any GPU references.
+    fn stage_upload(
+        &mut self,
+        asset: &mut Asset,
+        data: &UploadData<'_>,
+        initial: bool,
+        align: usize,
+        epoch: &mut u64,
+    ) -> Result<()> {
+        // Reserve the entire operation before staging any GPU references.
         // Allocation failure cannot leave commands referencing a failed asset.
         self.reserve(data.bytes)?;
-        let cmd = self.command;
-        let (old, pre_stage, pre_access) = if initial {
-            (
-                vk::ImageLayout::UNDEFINED,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::AccessFlags::empty(),
-            )
-        } else {
-            (
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
-                vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE,
-            )
-        };
-        let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 3];
-        let mut post_barriers = [vk::ImageMemoryBarrier::default(); 3];
-        let mut writes = [(vk::Buffer::null(), 0u64, vk::Extent2D::default(), vk::Image::null()); 3];
-        let mut active = 0usize;
+        if asset.pending_epoch == *epoch {
+            // Rare case: the same asset is uploaded multiple times before the
+            // next draw. Split into a separate barrier wave to prevent WAW.
+            self.wave_splits
+                .push((self.image_copies.len(), self.buffer_copies.len()));
+            *epoch = epoch.wrapping_add(1).max(1);
+        }
+        asset.pending_epoch = *epoch;
+        let discard = initial || data.extent == asset.extent;
         for (index, &(extent, pixels)) in data.planes[..data.count].iter().enumerate() {
             if pixels.is_empty() {
                 continue;
             }
-            let (source, offset) = self.write(pixels);
+            let (source, offset) = self.write(pixels, align);
             let image = &asset.planes[index];
-            pre_barriers[active] = vk::ImageMemoryBarrier::default()
-                .image(image.raw)
-                .old_layout(old)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .subresource_range(image.range)
-                .src_access_mask(pre_access)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-            post_barriers[active] = vk::ImageMemoryBarrier::default()
-                .image(image.raw)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .subresource_range(image.range)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-            writes[active] = (source, offset, extent, image.raw);
-            active += 1;
-        }
-        if active != 0 {
-            let device = self.ctx.device();
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    pre_stage,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &pre_barriers[..active],
-                );
-                for &(source, offset, extent, image) in &writes[..active] {
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(offset)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .layer_count(1),
-                        )
-                        .image_extent(vk::Extent3D {
-                            width: extent.width,
-                            height: extent.height,
-                            depth: 1,
-                        });
-                    device.cmd_copy_buffer_to_image(
-                        cmd,
-                        source,
-                        image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[region],
-                    );
-                }
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &post_barriers[..active],
-                );
-            }
+            self.image_copies.push(ImageCopyOp {
+                source,
+                offset,
+                image: image.raw,
+                range: image.range,
+                extent,
+                initial,
+                discard,
+            });
         }
         if data.yuv() && asset.params != data.params {
-            let (source, offset) = self.write(as_bytes(&data.params));
+            let (source, offset) = self.write(as_bytes(&data.params), align);
             let destination = asset.conversion.as_ref().unwrap().raw;
-            let barrier = vk::BufferMemoryBarrier::default()
-                .buffer(destination)
-                .size(32)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
-            let device = self.ctx.device();
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[barrier
-                        .src_access_mask(
-                            vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::TRANSFER_WRITE,
-                        )
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)],
-                    &[],
-                );
-                device.cmd_copy_buffer(
-                    cmd,
-                    source,
-                    destination,
-                    &[vk::BufferCopy::default().src_offset(offset).size(32)],
-                );
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[barrier
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(vk::AccessFlags::UNIFORM_READ)],
-                    &[],
-                );
-            }
+            self.buffer_copies.push(BufferCopyOp {
+                source,
+                offset,
+                destination,
+                size: 32,
+            });
             asset.params = data.params;
         }
         Ok(())
     }
 }
-impl Drop for Batch {
-    fn drop(&mut self) {
+
+struct BarrierScratch {
+    pre_images: Vec<vk::ImageMemoryBarrier<'static>>,
+    post_images: Vec<vk::ImageMemoryBarrier<'static>>,
+    pre_buffers: Vec<vk::BufferMemoryBarrier<'static>>,
+    post_buffers: Vec<vk::BufferMemoryBarrier<'static>>,
+}
+impl BarrierScratch {
+    fn new() -> Self {
+        Self {
+            pre_images: Vec::with_capacity(16),
+            post_images: Vec::with_capacity(16),
+            pre_buffers: Vec::with_capacity(4),
+            post_buffers: Vec::with_capacity(4),
+        }
+    }
+    fn record_wave(
+        &mut self,
+        device: &crate::api::Device,
+        cmd: vk::CommandBuffer,
+        images: &[ImageCopyOp],
+        buffers: &[BufferCopyOp],
+    ) {
+        if images.is_empty() && buffers.is_empty() {
+            return;
+        }
+        self.pre_images.clear();
+        self.post_images.clear();
+        self.pre_buffers.clear();
+        self.post_buffers.clear();
+        let mut any_existing = false;
+        for &op in images {
+            let old = if op.discard {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            };
+            any_existing |= !op.initial;
+            self.pre_images.push(
+                vk::ImageMemoryBarrier::default()
+                    .image(op.image)
+                    .old_layout(old)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .subresource_range(op.range)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+            );
+            self.post_images.push(
+                vk::ImageMemoryBarrier::default()
+                    .image(op.image)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .subresource_range(op.range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED),
+            );
+        }
+        for &op in buffers {
+            any_existing = true;
+            let base = vk::BufferMemoryBarrier::default()
+                .buffer(op.destination)
+                .size(op.size)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+            self.pre_buffers.push(
+                base.src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+            );
+            self.post_buffers.push(
+                base.src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::UNIFORM_READ),
+            );
+        }
+        let pre_stage = if any_existing {
+            vk::PipelineStageFlags::FRAGMENT_SHADER
+        } else {
+            vk::PipelineStageFlags::TOP_OF_PIPE
+        };
         unsafe {
-            self.ctx.device().destroy_command_pool(self.pool);
+            device.cmd_pipeline_barrier(
+                cmd,
+                pre_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &self.pre_buffers,
+                &self.pre_images,
+            );
+            for &op in images {
+                let region = vk::BufferImageCopy::default()
+                    .buffer_offset(op.offset)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_extent(vk::Extent3D {
+                        width: op.extent.width,
+                        height: op.extent.height,
+                        depth: 1,
+                    });
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    op.source,
+                    op.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            for &op in buffers {
+                device.cmd_copy_buffer(
+                    cmd,
+                    op.source,
+                    op.destination,
+                    &[vk::BufferCopy::default()
+                        .src_offset(op.offset)
+                        .size(op.size)],
+                );
+            }
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &self.post_buffers,
+                &self.post_images,
+            );
         }
     }
 }
@@ -433,6 +489,8 @@ pub(super) struct Assets {
     ctx: Arc<Context>,
     owner: Arc<Owner>,
     next_id: u64,
+    epoch: u64,
+    copy_align: usize,
     live: FastU64Map<Asset>,
     retired: Retirement<Asset>,
     pending_retired: Vec<Asset>,
@@ -440,13 +498,20 @@ pub(super) struct Assets {
     batches: Vec<Batch>,
     active: Option<usize>,
     oversized: bool,
+    scratch: BarrierScratch,
+    // Lazy standalone command buffer used only when wait_idle() flushes
+    // pending uploads with no main frame command buffer.
+    flush_cmd: Option<(vk::CommandPool, vk::CommandBuffer)>,
 }
 impl Assets {
     pub(super) fn new(ctx: Arc<Context>) -> Self {
+        let copy_align = copy_offset_alignment(&ctx);
         Self {
             ctx,
             owner: Arc::default(),
             next_id: 1,
+            epoch: 1,
+            copy_align,
             live: FastU64Map::default(),
             retired: Retirement::default(),
             pending_retired: Vec::new(),
@@ -454,14 +519,19 @@ impl Assets {
             batches: Vec::new(),
             active: None,
             oversized: false,
+            scratch: BarrierScratch::new(),
+            flush_cmd: None,
         }
     }
     fn owns(&self, texture: &Texture) -> bool {
         Arc::ptr_eq(&self.owner, &texture.owner)
     }
-    fn active_batch(&mut self, completed: u64) -> Result<usize> {
+    pub(super) fn has_reusable_batch(&self, completed: u64) -> bool {
+        self.active.is_some() || self.batches.iter().any(|batch| batch.last <= completed)
+    }
+    fn active_batch(&mut self, completed: u64) -> usize {
         if let Some(index) = self.active {
-            return Ok(index);
+            return index;
         }
         let index = if let Some(index) = self
             .batches
@@ -470,13 +540,14 @@ impl Assets {
         {
             index
         } else {
-            self.batches.push(Batch::new(Arc::clone(&self.ctx))?);
+            self.batches.push(Batch::new(Arc::clone(&self.ctx)));
             self.batches.len() - 1
         };
         self.batches[index].trim_burst();
-        self.batches[index].begin()?;
+        self.batches[index].begin();
+        self.epoch = self.epoch.wrapping_add(1).max(1);
         self.active = Some(index);
-        Ok(index)
+        index
     }
     pub(super) fn create(
         &mut self,
@@ -486,7 +557,7 @@ impl Assets {
         data: PixelData<'_>,
         completed: u64,
     ) -> Result<Texture> {
-        let data = UploadData::parse(&data)?;
+        let data = UploadData::parse(&data, self.copy_align)?;
         if data.extent.width == 0 || data.extent.height == 0 {
             return Err("zero-sized native texture".into());
         }
@@ -540,9 +611,11 @@ impl Assets {
             conversion,
             params: data.params,
             extent: data.extent,
+            pending_epoch: 0,
         };
-        let index = self.active_batch(completed)?;
-        self.batches[index].upload(&mut asset, &data, true)?;
+        let index = self.active_batch(completed);
+        let align = self.copy_align;
+        self.batches[index].stage_upload(&mut asset, &data, true, align, &mut self.epoch)?;
         self.oversized |=
             self.batches[index].allocated > 32 * 1024 * 1024 && self.batches[index].pages.len() > 2;
         let token = Texture {
@@ -562,7 +635,7 @@ impl Assets {
         if !self.owns(texture) {
             return Err("texture/backend mismatch".into());
         }
-        let data = UploadData::parse(&data)?;
+        let data = UploadData::parse(&data, self.copy_align)?;
         if data.bytes == 0 {
             let asset = self.live.get(&texture.id).ok_or("unknown native texture")?;
             if asset.binding.binding.yuv != data.yuv()
@@ -583,9 +656,10 @@ impl Assets {
                 return Err("native texture update exceeds allocation or has wrong format".into());
             }
         }
-        let index = self.active_batch(completed)?;
+        let index = self.active_batch(completed);
+        let align = self.copy_align;
         let asset = self.live.get_mut(&texture.id).unwrap();
-        self.batches[index].upload(asset, &data, false)?;
+        self.batches[index].stage_upload(asset, &data, false, align, &mut self.epoch)?;
         self.oversized |=
             self.batches[index].allocated > 32 * 1024 * 1024 && self.batches[index].pages.len() > 2;
         Ok(())
@@ -620,10 +694,91 @@ impl Assets {
             }
         }
     }
-    pub(super) fn finish_pending(&self) -> Result<Option<vk::CommandBuffer>> {
-        self.active
-            .map(|index| self.batches[index].finish())
-            .transpose()
+    /// Record all staged asset uploads directly into the caller's command
+    /// buffer, coalescing barriers across textures and eliminating a separate
+    /// command buffer submission.
+    pub(super) fn record_pending(&mut self, cmd: vk::CommandBuffer) -> Result<()> {
+        let Some(index) = self.active else {
+            return Ok(());
+        };
+        let batch = &self.batches[index];
+        batch.flush_pages()?;
+        let device = self.ctx.device();
+        if batch.wave_splits.is_empty() {
+            self.scratch
+                .record_wave(device, cmd, &batch.image_copies, &batch.buffer_copies);
+        } else {
+            let mut img_start = 0usize;
+            let mut buf_start = 0usize;
+            for &(img_end, buf_end) in &batch.wave_splits {
+                self.scratch.record_wave(
+                    device,
+                    cmd,
+                    &batch.image_copies[img_start..img_end],
+                    &batch.buffer_copies[buf_start..buf_end],
+                );
+                img_start = img_end;
+                buf_start = buf_end;
+            }
+            self.scratch.record_wave(
+                device,
+                cmd,
+                &batch.image_copies[img_start..],
+                &batch.buffer_copies[buf_start..],
+            );
+        }
+        Ok(())
+    }
+    /// Standalone flush command buffer used only by wait_idle() when pending
+    /// uploads exist without an enclosing draw command buffer.
+    pub(super) fn finish_pending(&mut self) -> Result<Option<vk::CommandBuffer>> {
+        if self.active.is_none() {
+            return Ok(None);
+        }
+        let device = self.ctx.device();
+        let (pool, cmd) = match self.flush_cmd {
+            Some(pair) => pair,
+            None => {
+                let pool = unsafe {
+                    device.create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(self.ctx.family)
+                            .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                    )?
+                };
+                let cmd = match unsafe {
+                    device.allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default()
+                            .command_pool(pool)
+                            .level(vk::CommandBufferLevel::PRIMARY)
+                            .command_buffer_count(1),
+                    )
+                } {
+                    Ok(cmds) => cmds[0],
+                    Err(e) => {
+                        unsafe {
+                            device.destroy_command_pool(pool);
+                        }
+                        return Err(e.into());
+                    }
+                };
+                self.flush_cmd = Some((pool, cmd));
+                (pool, cmd)
+            }
+        };
+        unsafe {
+            device.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
+            device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+        }
+        self.record_pending(cmd)?;
+        unsafe {
+            self.ctx.device().end_command_buffer(cmd)?;
+        }
+        Ok(Some(cmd))
     }
     pub(super) fn submitted(&mut self, value: u64) {
         if let Some(index) = self.active.take() {
@@ -648,5 +803,14 @@ impl Assets {
             .map(|batch| batch.allocated)
             .max()
             .unwrap_or(0)
+    }
+}
+impl Drop for Assets {
+    fn drop(&mut self) {
+        if let Some((pool, _)) = self.flush_cmd.take() {
+            unsafe {
+                self.ctx.device().destroy_command_pool(pool);
+            }
+        }
     }
 }
