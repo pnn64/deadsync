@@ -1082,7 +1082,6 @@ impl NativeClear {
         stats.present_ns = after_present.duration_since(present_started).as_nanos() as u64;
         if pressure || capture {
             assert!(self.queue.wait(stats.submission, u64::MAX)?);
-            self.queue.poll_completed()?;
             stats.wait_ns = after_present.elapsed().as_nanos() as u64;
             self.completion.observe(self.queue.completed());
         }
@@ -1121,7 +1120,7 @@ impl NativeClear {
         }
         self.ctx.wait_idle()?;
         assert!(self.queue.wait(self.queue.last(), u64::MAX)?);
-        let completed = self.queue.poll_completed()?;
+        let completed = self.queue.completed();
         self.completion.observe(completed);
         if let Some((_, scene)) = &mut self.scene {
             scene.collect_retired(completed);

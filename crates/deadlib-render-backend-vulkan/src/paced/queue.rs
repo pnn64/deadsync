@@ -85,9 +85,42 @@ impl FencePool {
 }
 
 #[inline(always)]
-fn relay_indices(last: u64) -> (Option<usize>, usize) {
+const fn relay_indices(last: u64) -> (Option<usize>, usize) {
     let next = (last & 1) as usize;
     (if last == 0 { None } else { Some(next ^ 1) }, next)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SubmitSyncPlan {
+    wait_timeline: Option<u64>,
+    relay_wait: Option<usize>,
+    relay_signal: Option<usize>,
+    poll_after_submit: bool,
+}
+
+#[inline(always)]
+const fn submit_sync_plan(has_timeline: bool, last: u64, completed: u64) -> SubmitSyncPlan {
+    let in_flight = completed < last;
+    if has_timeline {
+        // When the previous submission is already retired on the host, the
+        // host wait/query established a full dependency and no TOP_OF_PIPE
+        // wait is needed. When work is still in flight (e.g. VSync or no-wait),
+        // wait on the timeline semaphore directly instead of binary relays.
+        SubmitSyncPlan {
+            wait_timeline: if in_flight { Some(last) } else { None },
+            relay_wait: None,
+            relay_signal: None,
+            poll_after_submit: in_flight,
+        }
+    } else {
+        let (relay_wait, relay_signal) = relay_indices(last);
+        SubmitSyncPlan {
+            wait_timeline: None,
+            relay_wait,
+            relay_signal: Some(relay_signal),
+            poll_after_submit: in_flight,
+        }
+    }
 }
 
 pub(super) struct QueueSync {
@@ -111,22 +144,23 @@ impl QueueSync {
             completed_value: 0,
             poisoned: false,
         };
-        // Prewarm both binary relay semaphores (the reference creates the
-        // second at its first submission); they are reused in alternation.
-        for slot in &mut queue.relay {
-            *slot = unsafe {
-                queue
-                    .ctx
-                    .device()
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default())?
-            };
-        }
         if queue.ctx.completion.has_timeline() {
             let mut type_info = vk::SemaphoreTypeCreateInfo::default()
                 .semaphore_type(vk::SemaphoreType::TIMELINE)
                 .initial_value(0);
             let info = vk::SemaphoreCreateInfo::default().push_next(&mut type_info);
             queue.timeline = unsafe { queue.ctx.device().create_semaphore(&info)? };
+        } else {
+            // Legacy Vulkan 1.1 fence fallback: prewarm both binary relay
+            // semaphores so observing a later fence proves earlier work retired.
+            for slot in &mut queue.relay {
+                *slot = unsafe {
+                    queue
+                        .ctx
+                        .device()
+                        .create_semaphore(&vk::SemaphoreCreateInfo::default())?
+                };
+            }
         }
         Ok(queue)
     }
@@ -152,8 +186,10 @@ impl QueueSync {
             .last
             .checked_add(1)
             .ok_or("submission counter overflow")?;
-        let (relay_wait, relay_signal) = relay_indices(self.last);
+        let has_timeline = self.timeline != vk::Semaphore::null();
+        let plan = submit_sync_plan(has_timeline, self.last, self.completed_value);
         let mut waits = [vk::Semaphore::null(); 2];
+        let mut wait_values = [0u64; 2];
         let mut stages = [vk::PipelineStageFlags::TOP_OF_PIPE; 2];
         let mut nw = 0;
         if let Some(sem) = acquire {
@@ -164,27 +200,31 @@ impl QueueSync {
             stages[nw] = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
             nw += 1;
         }
-        if let Some(index) = relay_wait {
+        if let Some(wait_val) = plan.wait_timeline {
+            waits[nw] = self.timeline;
+            wait_values[nw] = wait_val;
+            stages[nw] = vk::PipelineStageFlags::TOP_OF_PIPE;
+            nw += 1;
+        } else if let Some(index) = plan.relay_wait {
             waits[nw] = self.relay[index];
             stages[nw] = vk::PipelineStageFlags::TOP_OF_PIPE;
             nw += 1;
         }
-        let mut signals = [vk::Semaphore::null(); 3];
+        let mut signals = [vk::Semaphore::null(); 2];
+        let mut values = [0u64; 2];
         let mut ns = 0;
         if let Some(sem) = present {
             signals[ns] = sem;
             ns += 1;
         }
-        signals[ns] = self.relay[relay_signal];
-        ns += 1;
-        let mut values = [0u64; 3];
-        let wait_values = [0u64; 2];
-        let fence = if self.timeline != vk::Semaphore::null() {
+        let fence = if has_timeline {
             signals[ns] = self.timeline;
             values[ns] = value;
             ns += 1;
             vk::Fence::null()
         } else {
+            signals[ns] = self.relay[plan.relay_signal.unwrap()];
+            ns += 1;
             match self.fences.take(&self.ctx) {
                 Ok(f) => f,
                 Err(e) => {
@@ -201,12 +241,12 @@ impl QueueSync {
             .wait_dst_stage_mask(&stages[..nw])
             .command_buffers(commands)
             .signal_semaphores(&signals[..ns]);
-        if self.timeline != vk::Semaphore::null() {
+        if has_timeline {
             submit = submit.push_next(&mut timeline);
         }
-        // SAFETY: one render thread owns the queue. Each relay signal is
-        // consumed by the following queue submission, which waits at
-        // TOP_OF_PIPE before signalling the other retained semaphore.
+        // SAFETY: one render thread owns the queue. Timeline mode orders
+        // overlapping submissions via the timeline counter (and omits the wait
+        // once already host-retired); fence mode orders via alternating relays.
         // The WSI layer enforces acquire/present semaphore ownership.
         match unsafe {
             self.ctx
@@ -218,11 +258,9 @@ impl QueueSync {
                     self.fences.active.push_back((value, fence));
                 }
                 self.last = value;
-                // The reference core maintains its lifetime tracker with a
-                // nonblocking completion poll after *every* HAL submission,
-                // before the application registers callbacks and presents.
-                // Sampling later changes both telemetry and driver pacing.
-                if let Err(e) = self.poll_completed() {
+                if plan.poll_after_submit
+                    && let Err(e) = self.poll_completed()
+                {
                     self.poisoned = true;
                     return Err(e);
                 }
@@ -244,6 +282,9 @@ impl QueueSync {
         }
         if value > self.last || self.poisoned {
             return Err("unknown/poisoned native WSI submission".into());
+        }
+        if value <= self.completed_value {
+            return Ok(true);
         }
         let semaphores = [self.timeline];
         let values = [value];
@@ -317,4 +358,68 @@ fn relay_waits_previous_signal_and_alternates() {
         assert_eq!(wait, Some(relay_indices(last - 1).1));
         assert_ne!(wait, Some(signal));
     }
+}
+
+#[test]
+fn submit_sync_plan_skips_binary_relays_and_idle_waits_on_timeline() {
+    // First submission on timeline: no wait, no relays, no post-submit poll.
+    assert_eq!(
+        submit_sync_plan(true, 0, 0),
+        SubmitSyncPlan {
+            wait_timeline: None,
+            relay_wait: None,
+            relay_signal: None,
+            poll_after_submit: false,
+        }
+    );
+    // Previous frame already host-retired (default back-pressure path): no
+    // TOP_OF_PIPE wait and no redundant post-submit counter poll.
+    assert_eq!(
+        submit_sync_plan(true, 42, 42),
+        SubmitSyncPlan {
+            wait_timeline: None,
+            relay_wait: None,
+            relay_signal: None,
+            poll_after_submit: false,
+        }
+    );
+    // Earlier submission still in flight (VSync / no-wait / split-submit):
+    // serialize directly on timeline counter and poll prior completions.
+    assert_eq!(
+        submit_sync_plan(true, 42, 41),
+        SubmitSyncPlan {
+            wait_timeline: Some(42),
+            relay_wait: None,
+            relay_signal: None,
+            poll_after_submit: true,
+        }
+    );
+    // Legacy fence fallback retains alternating binary relays.
+    assert_eq!(
+        submit_sync_plan(false, 0, 0),
+        SubmitSyncPlan {
+            wait_timeline: None,
+            relay_wait: None,
+            relay_signal: Some(0),
+            poll_after_submit: false,
+        }
+    );
+    assert_eq!(
+        submit_sync_plan(false, 1, 0),
+        SubmitSyncPlan {
+            wait_timeline: None,
+            relay_wait: Some(0),
+            relay_signal: Some(1),
+            poll_after_submit: true,
+        }
+    );
+    assert_eq!(
+        submit_sync_plan(false, 2, 2),
+        SubmitSyncPlan {
+            wait_timeline: None,
+            relay_wait: Some(1),
+            relay_signal: Some(0),
+            poll_after_submit: false,
+        }
+    );
 }

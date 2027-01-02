@@ -182,7 +182,6 @@ impl UploadBatch {
             return Err("native image upload timed out".into());
         }
         self.in_flight = false;
-        queue.poll_completed()?;
         Ok(())
     }
 }
