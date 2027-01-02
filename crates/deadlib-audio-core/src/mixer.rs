@@ -204,7 +204,20 @@ impl Drop for ActiveSfx {
 
 #[inline(always)]
 pub fn push_queued_sfx(active: &mut Vec<ActiveSfx>, queued: QueuedSfx, controls: &MixControls) {
+    push_queued_sfx_with(active, queued, controls, drop);
+}
+
+#[inline(always)]
+pub fn push_queued_sfx_with<F>(
+    active: &mut Vec<ActiveSfx>,
+    queued: QueuedSfx,
+    controls: &MixControls,
+    mut recycle: F,
+) where
+    F: FnMut(ActiveSfx),
+{
     if !controls.is_current(queued.bus, queued.generation) {
+        recycle(ActiveSfx::from_queued(queued));
         return;
     }
     if let Some(slot) = queued.restart_slot
@@ -214,18 +227,27 @@ pub fn push_queued_sfx(active: &mut Vec<ActiveSfx>, queued: QueuedSfx, controls:
                 && sfx.restart_slot == Some(slot)
         })
     {
-        *previous = ActiveSfx::from_queued(queued);
+        let replaced = std::mem::replace(previous, ActiveSfx::from_queued(queued));
+        recycle(replaced);
         return;
     }
     // A bus generation reset can leave stale voices occupying the fixed
     // capacity until the next callback. Make room for current-generation SFX.
     if active.len() == MAX_ACTIVE_SFX {
-        active.retain(|sfx| controls.is_current(sfx.bus, sfx.generation));
+        let mut i = 0;
+        while i < active.len() {
+            if controls.is_current(active[i].bus, active[i].generation) {
+                i += 1;
+            } else {
+                let stale = active.swap_remove(i);
+                recycle(stale);
+            }
+        }
     }
     if active.len() < MAX_ACTIVE_SFX {
         active.push(ActiveSfx::from_queued(queued));
-    } else if let Some(voice) = queued.voice {
-        voice.stop();
+    } else {
+        recycle(ActiveSfx::from_queued(queued));
     }
 }
 
@@ -236,40 +258,80 @@ pub fn mix_active_sfx(
     device_channels: usize,
     controls: &MixControls,
 ) -> bool {
+    mix_active_sfx_with(
+        active,
+        mix_f32,
+        total_before,
+        device_channels,
+        controls,
+        drop,
+    )
+}
+
+pub fn mix_active_sfx_with<FA>(
+    active: &mut Vec<ActiveSfx>,
+    mix_f32: &mut [f32],
+    total_before: u64,
+    device_channels: usize,
+    controls: &MixControls,
+    mut recycle_active: FA,
+) -> bool
+where
+    FA: FnMut(ActiveSfx),
+{
     let buf_len = mix_f32.len();
     let mut mixed_sfx = false;
-    active.retain_mut(|sfx| {
-        if !controls.is_current(sfx.bus, sfx.generation) {
-            return false;
-        }
-        if let Some(voice) = &sfx.voice {
-            if !voice.is_playing() { return false; }
-            if voice.paused.load(Ordering::Acquire) { return true; }
-        }
-        let start_sample = match scheduled_onset_decision(
-            sfx.target_stream_frame,
-            total_before,
-            device_channels,
-            buf_len,
-        ) {
-            ScheduledOnset::Drop => return false,
-            ScheduledOnset::Pending => return true,
-            ScheduledOnset::StartAt(offset) => offset,
+    let mut i = 0;
+    while i < active.len() {
+        let keep = {
+            let sfx = &mut active[i];
+            if !controls.is_current(sfx.bus, sfx.generation) {
+                false
+            } else if let Some(voice) = &sfx.voice
+                && !voice.is_playing()
+            {
+                false
+            } else if sfx
+                .voice
+                .as_ref()
+                .is_some_and(|voice| voice.paused.load(Ordering::Acquire))
+            {
+                true
+            } else {
+                match scheduled_onset_decision(
+                    sfx.target_stream_frame,
+                    total_before,
+                    device_channels,
+                    buf_len,
+                ) {
+                    ScheduledOnset::Drop => false,
+                    ScheduledOnset::Pending => true,
+                    ScheduledOnset::StartAt(start_sample) => {
+                        sfx.target_stream_frame = 0;
+                        let n = (sfx.data.len().saturating_sub(sfx.cursor))
+                            .min(buf_len - start_sample);
+                        mixed_sfx |= n > 0;
+                        let bus_gain = controls.bus_gain(sfx.bus);
+                        let src = &sfx.data[sfx.cursor..sfx.cursor + n];
+                        let dst = &mut mix_f32[start_sample..start_sample + n];
+                        if device_channels == 2 && sfx.pan != SfxPan::Center {
+                            mix_sfx_panned_stereo(src, dst, bus_gain, sfx.pan);
+                        } else {
+                            mix_sfx_samples(src, dst, bus_gain);
+                        }
+                        sfx.cursor += n;
+                        sfx.cursor < sfx.data.len()
+                    }
+                }
+            }
         };
-        sfx.target_stream_frame = 0;
-        let n = (sfx.data.len().saturating_sub(sfx.cursor)).min(buf_len - start_sample);
-        mixed_sfx |= n > 0;
-        let bus_gain = controls.bus_gain(sfx.bus);
-        let src = &sfx.data[sfx.cursor..sfx.cursor + n];
-        let dst = &mut mix_f32[start_sample..start_sample + n];
-        if device_channels == 2 && sfx.pan != SfxPan::Center {
-            mix_sfx_panned_stereo(src, dst, bus_gain, sfx.pan);
+        if keep {
+            i += 1;
         } else {
-            mix_sfx_samples(src, dst, bus_gain);
+            let finished = active.swap_remove(i);
+            recycle_active(finished);
         }
-        sfx.cursor += n;
-        sfx.cursor < sfx.data.len()
-    });
+    }
     mixed_sfx
 }
 

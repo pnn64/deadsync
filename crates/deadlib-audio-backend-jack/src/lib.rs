@@ -69,6 +69,13 @@ type JackSetProcessCallbackFn = unsafe extern "C" fn(
     process_callback: unsafe extern "C" fn(JackNFrames, *mut c_void) -> c_int,
     arg: *mut c_void,
 ) -> c_int;
+// SAFETY: Same FFI contract as above; the xrun callback must remain valid while
+// the client is active.
+type JackSetXrunCallbackFn = unsafe extern "C" fn(
+    client: *mut JackClientRaw,
+    xrun_callback: unsafe extern "C" fn(*mut c_void) -> c_int,
+    arg: *mut c_void,
+) -> c_int;
 // SAFETY: Same FFI contract as above; the passed client handle must come from JACK.
 type JackGetSampleRateFn = unsafe extern "C" fn(client: *mut JackClientRaw) -> JackNFrames;
 // SAFETY: Same FFI contract as above; the passed client handle must come from JACK.
@@ -143,6 +150,7 @@ struct JackApi {
     jack_get_cycle_times: Option<JackGetCycleTimesFn>,
     jack_get_time: Option<JackGetTimeFn>,
     jack_port_get_latency_range: Option<JackPortGetLatencyRangeFn>,
+    jack_set_xrun_callback: Option<JackSetXrunCallbackFn>,
 }
 
 static JACK_API: OnceLock<Result<JackApi, String>> = OnceLock::new();
@@ -218,6 +226,8 @@ fn load_jack_api() -> Result<JackApi, String> {
         // SAFETY: same lifetime reasoning as above; these symbols are optional.
         jack_port_get_latency_range: unsafe { load_symbol(&lib, b"jack_port_get_latency_range\0") }
             .ok(),
+        // SAFETY: same lifetime reasoning as above; this symbol is optional.
+        jack_set_xrun_callback: unsafe { load_symbol(&lib, b"jack_set_xrun_callback\0") }.ok(),
         _lib: lib,
     })
 }
@@ -385,10 +395,11 @@ impl JackCallbackState {
     #[inline(always)]
     fn process(&mut self, nframes: u32) {
         let frames = nframes as usize;
-        let samples = frames.saturating_mul(2);
-        if samples > self.interleaved.len() {
-            // JACK may change its period after startup. The realtime callback
-            // must not grow storage, so emit silence until the stream restarts.
+        if frames == 0 {
+            return;
+        }
+        let max_chunk_frames = self.interleaved.len() / 2;
+        if max_chunk_frames == 0 {
             // SAFETY: both port buffers belong to this callback invocation.
             unsafe {
                 zero_port(self.api, self.port_l, nframes);
@@ -400,36 +411,53 @@ impl JackCallbackState {
         let (latency_frames, latency_known) = self.playback_latency_frames();
         let measured_anchor = self.playback_anchor(nframes, latency_frames);
         let now = now_nanos();
-        let (anchor_nanos, quality) = callback_timing(measured_anchor, latency_known, now);
+        let latency_ns = frames_to_nanos(self.sample_rate_hz, latency_frames);
+        let (anchor_nanos, quality) =
+            callback_timing(measured_anchor, latency_known, now, latency_ns);
         if quality != OutputTimingQuality::Trusted {
             note_output_clock_fallback(now, log_enabled!(Level::Trace));
         }
-        let callback = CallbackInfo { anchor_nanos };
-        let result = if measured_anchor.is_some() {
-            self.render.render_with_device_clock(
-                OutputBufferMut::F32(&mut self.interleaved[..samples]),
-                callback,
-                self.sfx_receiver.try_iter(),
-            )
-        } else {
-            self.render.render(
-                OutputBufferMut::F32(&mut self.interleaved[..samples]),
-                callback,
-                self.sfx_receiver.try_iter(),
-            )
-        };
-        report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         // SAFETY: JACK owns the port buffers for exactly this callback invocation,
         // and `port_buffer` returns slices over those frame-local buffers.
         let left = unsafe { port_buffer(self.api, self.port_l, nframes) };
         // SAFETY: same callback-local buffer lifetime reasoning as above.
         let right = unsafe { port_buffer(self.api, self.port_r, nframes) };
-        for i in 0..frames {
-            left[i] = self.interleaved[i * 2];
-            right[i] = self.interleaved[i * 2 + 1];
+        // Process in chunks bounded by the pre-allocated scratch buffer so
+        // dynamic quantum increases (e.g. PipeWire-JACK) keep rendering without
+        // muting or allocating on the realtime thread.
+        let mut offset = 0usize;
+        while offset < frames {
+            let chunk_frames = (frames - offset).min(max_chunk_frames);
+            let samples = chunk_frames * 2;
+            let chunk_anchor = if anchor_nanos == 0 || offset == 0 {
+                anchor_nanos
+            } else {
+                anchor_nanos.saturating_add(frames_to_nanos(self.sample_rate_hz, offset as u32))
+            };
+            let callback = CallbackInfo {
+                anchor_nanos: chunk_anchor,
+            };
+            let result = if measured_anchor.is_some() {
+                self.render.render_with_device_clock(
+                    OutputBufferMut::F32(&mut self.interleaved[..samples]),
+                    callback,
+                    self.sfx_receiver.try_iter(),
+                )
+            } else {
+                self.render.render(
+                    OutputBufferMut::F32(&mut self.interleaved[..samples]),
+                    callback,
+                    self.sfx_receiver.try_iter(),
+                )
+            };
+            report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
+            for i in 0..chunk_frames {
+                left[offset + i] = self.interleaved[i * 2];
+                right[offset + i] = self.interleaved[i * 2 + 1];
+            }
+            offset += chunk_frames;
         }
         let period_ns = frames_to_nanos(self.sample_rate_hz, nframes);
-        let latency_ns = frames_to_nanos(self.sample_rate_hz, latency_frames);
         publish_output_timing(
             self.sample_rate_hz,
             period_ns,
@@ -546,6 +574,7 @@ pub fn start(
         sample_rate_hz,
         period_frames,
     } = prep;
+    let interleaved_frames = (period_frames as usize).max(2048);
     let callback_state = Box::new(JackCallbackState {
         api: client.api,
         client: client.raw,
@@ -555,7 +584,7 @@ pub fn start(
         port_r: client.port_r,
         sample_rate_hz,
         latency_frames: period_frames,
-        interleaved: vec![0.0; period_frames as usize * 2],
+        interleaved: vec![0.0; interleaved_frames * 2],
     });
     let callback_state = Box::into_raw(callback_state);
     // SAFETY: `client.raw` is a live JACK client, `jack_process_callback` matches
@@ -573,6 +602,11 @@ pub fn start(
         // pointer and ownership returns to Rust immediately.
         unsafe { drop(Box::from_raw(callback_state)) };
         return Err("Couldn't set JACK process callback.".to_string());
+    }
+    if let Some(set_xrun_callback) = client.api.jack_set_xrun_callback {
+        // SAFETY: `client.raw` is a live JACK client and `jack_xrun_callback`
+        // only updates lock-free process telemetry.
+        let _ = unsafe { set_xrun_callback(client.raw, jack_xrun_callback, ptr::null_mut()) };
     }
     // SAFETY: `client.raw` is a live JACK client with its process callback already
     // installed, so activating it is valid here.
@@ -614,6 +648,13 @@ unsafe extern "C" fn jack_process_callback(nframes: JackNFrames, arg: *mut c_voi
             zero_port(state.api, state.port_l, nframes);
             zero_port(state.api, state.port_r, nframes);
         });
+    0
+}
+
+// SAFETY: JACK invokes this callback on an xrun; it only touches lock-free
+// global telemetry atomics.
+unsafe extern "C" fn jack_xrun_callback(_arg: *mut c_void) -> c_int {
+    note_output_underrun(now_nanos(), log_enabled!(Level::Trace));
     0
 }
 
@@ -731,11 +772,19 @@ fn callback_timing(
     measured_anchor: Option<u64>,
     latency_known: bool,
     now: u64,
+    latency_ns: u64,
 ) -> (u64, OutputTimingQuality) {
     match (measured_anchor, latency_known) {
         (Some(anchor), true) => (anchor, OutputTimingQuality::Trusted),
         (Some(anchor), false) => (anchor, OutputTimingQuality::Degraded),
-        (None, _) => (now, OutputTimingQuality::Fallback),
+        (None, _) => (
+            if now == 0 {
+                0
+            } else {
+                now.saturating_add(latency_ns)
+            },
+            OutputTimingQuality::Fallback,
+        ),
     }
 }
 
@@ -781,15 +830,19 @@ mod timing_tests {
         assert!(cycle_playback_anchor(100, 200, 1_000, 480, 0, 1_000).is_none());
         assert!(cycle_playback_anchor(100, 200, 100, 480, 960, 0).is_none());
         assert_eq!(
-            callback_timing(None, true, 123),
-            (123, OutputTimingQuality::Fallback)
+            callback_timing(None, true, 123, 5_000),
+            (5_123, OutputTimingQuality::Fallback)
         );
         assert_eq!(
-            callback_timing(Some(456), false, 123),
+            callback_timing(None, true, 0, 5_000),
+            (0, OutputTimingQuality::Fallback)
+        );
+        assert_eq!(
+            callback_timing(Some(456), false, 123, 5_000),
             (456, OutputTimingQuality::Degraded)
         );
         assert_eq!(
-            callback_timing(Some(456), true, 123),
+            callback_timing(Some(456), true, 123, 5_000),
             (456, OutputTimingQuality::Trusted)
         );
     }

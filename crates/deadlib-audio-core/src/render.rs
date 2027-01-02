@@ -1,11 +1,11 @@
-use crate::position::publish_callback_window_start_nanos_with_device_clock;
+use crate::position::publish_callback_window_complete;
 use crate::ring::{AudioRenderHandle, MusicBlock};
 use crate::{
-    ActiveSfx, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx,
-    f32_to_i16, i16_to_f32, mark_music_track_started, mix_active_sfx, music_gain_snap_generation,
+    ActiveSfx, MAX_ACTIVE_SFX, MixControls, MusicMapSeg, QueuedSfx, SfxRecycler, f32_to_i16,
+    i16_to_f32, mark_music_track_started, mix_active_sfx_with, music_gain_snap_generation,
     music_map_generation, music_target_gain, music_total_frames, music_track_active_relaxed,
     music_track_has_started, music_track_start_frame, note_timing_diag_callback_gap,
-    publish_callback_window_end, push_queued_sfx,
+    push_queued_sfx_with,
 };
 use std::sync::Arc;
 
@@ -34,6 +34,7 @@ pub struct RenderState {
     device_channels: usize,
     mix_f32: Vec<f32>,
     active_sfx: Vec<ActiveSfx>,
+    sfx_recycler: Option<SfxRecycler>,
     active_music: Option<MusicBlock>,
     active_sample: usize,
     /// Last consumed music endpoint, also valid when a pause begins at a block boundary.
@@ -179,6 +180,7 @@ impl RenderState {
             device_channels,
             mix_f32: vec![0.0; MIX_CHUNK_FRAMES * device_channels.max(1)],
             active_sfx: Vec::with_capacity(MAX_ACTIVE_SFX),
+            sfx_recycler: None,
             active_music: None,
             active_sample: 0,
             music_cursor: None,
@@ -190,12 +192,15 @@ impl RenderState {
         }
     }
 
+    /// Attaches a lock-free SFX recycler so finished or rejected SFX voices
+    /// drop their `Arc`s on the non-RT sender thread instead of the callback.
+    pub fn with_sfx_recycler(mut self, recycler: Option<SfxRecycler>) -> Self {
+        self.sfx_recycler = recycler;
+        self
+    }
+
     #[inline(always)]
-    fn begin_callback_nanos(
-        &mut self,
-        anchor_nanos: u64,
-        device_correlated: bool,
-    ) -> (u64, u64) {
+    fn begin_callback_nanos(&mut self, anchor_nanos: u64) -> (u64, u64) {
         self.stale_blocks_left = self.transport.capacity_blocks();
         let track_active = music_track_active_relaxed();
         self.refresh_music_generation(!track_active);
@@ -203,13 +208,7 @@ impl RenderState {
             let _ = self.recycle_active();
         }
         let total_before = music_total_frames();
-        let callback_gap_ns =
-            note_timing_diag_callback_gap(anchor_nanos).unwrap_or_default();
-        publish_callback_window_start_nanos_with_device_clock(
-            total_before,
-            anchor_nanos,
-            device_correlated,
-        );
+        let callback_gap_ns = note_timing_diag_callback_gap(anchor_nanos).unwrap_or_default();
         (total_before, callback_gap_ns)
     }
 
@@ -421,7 +420,12 @@ impl RenderState {
         I: IntoIterator<Item = QueuedSfx>,
     {
         for new_sfx in queued_sfx {
-            push_queued_sfx(&mut self.active_sfx, new_sfx, &self.controls);
+            let recycler = &mut self.sfx_recycler;
+            push_queued_sfx_with(&mut self.active_sfx, new_sfx, &self.controls, |active| {
+                if let Some(recycler) = recycler.as_mut() {
+                    recycler.recycle(active);
+                }
+            });
         }
     }
 
@@ -470,12 +474,18 @@ impl RenderState {
             self.mix_music::<false, false>(mix_f32, &mut [], total_before, stream_gain, target_gain)
         };
 
-        let mixed_sfx = mix_active_sfx(
+        let recycler = &mut self.sfx_recycler;
+        let mixed_sfx = mix_active_sfx_with(
             &mut self.active_sfx,
             mix_f32,
             total_before,
             self.device_channels.max(1),
             &self.controls,
+            |active| {
+                if let Some(recycler) = recycler.as_mut() {
+                    recycler.recycle(active);
+                }
+            },
         );
 
         (popped, mixed_sfx)
@@ -556,6 +566,8 @@ impl RenderState {
         total_before: u64,
         emitted_samples: usize,
         popped_samples: usize,
+        anchor_nanos: u64,
+        device_correlated: bool,
     ) -> bool {
         let frames = emitted_samples
             .checked_div(self.device_channels)
@@ -563,9 +575,12 @@ impl RenderState {
         let output_underrun = music_track_active_relaxed()
             && music_track_has_started()
             && popped_samples < frames * self.device_channels;
-        if frames > 0 {
-            publish_callback_window_end(total_before, frames as u64);
-        }
+        publish_callback_window_complete(
+            total_before,
+            frames as u64,
+            anchor_nanos,
+            device_correlated,
+        );
         output_underrun
     }
 
@@ -607,8 +622,7 @@ impl RenderState {
     where
         I: IntoIterator<Item = QueuedSfx>,
     {
-        let (total_before, callback_gap_ns) =
-            self.begin_callback_nanos(callback.anchor_nanos, device_correlated);
+        let (total_before, callback_gap_ns) = self.begin_callback_nanos(callback.anchor_nanos);
         let (emitted_samples, popped_samples) = match output {
             OutputBufferMut::I16(out) => {
                 let len = out.len();
@@ -620,7 +634,13 @@ impl RenderState {
             }
         };
         RenderReport {
-            output_underrun: self.finish_callback(total_before, emitted_samples, popped_samples),
+            output_underrun: self.finish_callback(
+                total_before,
+                emitted_samples,
+                popped_samples,
+                callback.anchor_nanos,
+                device_correlated,
+            ),
             callback_gap_ns,
         }
     }
@@ -899,7 +919,7 @@ mod tests {
                     assert_eq!(seg.music_start_sec, 20.0 * SEC_PER_FRAME);
                     assert_eq!(seg.music_sec_per_frame, 0.0);
                 }
-                assert!(!render.finish_callback(start + 20, 40, 40));
+                assert!(!render.finish_callback(start + 20, 40, 40, 0, false));
                 render.controls.set_stream_paused(false);
                 render.controls.set_stream_gain(1.0);
                 let (popped, _) = render.mix_f32_buffer(start + 60, 280 * CHANNELS);
@@ -1112,7 +1132,7 @@ mod tests {
 
         bump_music_map_generation();
         stop_music_track();
-        let (total_before, _) = render.begin_callback_nanos(0, false);
+        let (total_before, _) = render.begin_callback_nanos(0);
         let (popped, _) = render.mix_f32_buffer(total_before, CHANNELS);
 
         assert_eq!(popped, 0);
@@ -1155,7 +1175,7 @@ mod tests {
         ] {
             render.device_channels = channels;
             assert_eq!(
-                render.finish_callback(0, emitted, popped),
+                render.finish_callback(0, emitted, popped, 0, false),
                 underrun,
                 "channels={channels}, emitted={emitted}, popped={popped}"
             );
@@ -1234,5 +1254,42 @@ mod tests {
         assert_eq!(render.mix_f32[0].to_bits(), i16_to_f32(700).to_bits());
         assert_eq!(render.mix_f32[1].to_bits(), i16_to_f32(-700).to_bits());
         assert_eq!(render.stale_blocks_left, pool_blocks - (pool_blocks - 1));
+    }
+
+    #[test]
+    fn music_track_state_epoch_and_single_window_publication_are_coherent() {
+        let _guard = GlobalAudioGuard::acquire();
+        crate::reset_music_stream_clock_state();
+        assert!(!crate::music_track_active());
+        assert!(!crate::music_track_has_started());
+
+        // Inactive track ignores mark_music_track_started.
+        let before_start = music_track_start_frame();
+        crate::mark_music_track_started(before_start.wrapping_add(500));
+        assert!(!crate::music_track_has_started());
+        assert_eq!(music_track_start_frame(), before_start);
+
+        // Activating allows exactly one start publication until reset/stop.
+        activate_music_track();
+        assert!(crate::music_track_active());
+        assert!(!crate::music_track_has_started());
+        crate::mark_music_track_started(before_start.wrapping_add(240));
+        assert!(crate::music_track_has_started());
+        assert_eq!(music_track_start_frame(), before_start.wrapping_add(240));
+        crate::mark_music_track_started(before_start.wrapping_add(999));
+        assert_eq!(music_track_start_frame(), before_start.wrapping_add(240));
+        stop_music_track();
+        assert!(!crate::music_track_active());
+        assert!(!crate::music_track_has_started());
+
+        // Single-transaction callback publication updates window + total_frames atomically.
+        let total = crate::music_total_frames();
+        crate::position::publish_callback_window_complete(total, 240, 2_000_000_000, true);
+        let (_, window) = crate::position::load_callback_clock_snapshot_now(|| 2_000_000_000);
+        assert_eq!(window.total_frames, total + 240);
+        assert_eq!(window.last_base_frames, total);
+        assert_eq!(window.last_callback_frames, 240);
+        assert_eq!(window.last_nanos, 2_000_000_001);
+        assert!(window.device_correlated);
     }
 }

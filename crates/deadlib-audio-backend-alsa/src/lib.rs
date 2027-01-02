@@ -372,11 +372,6 @@ impl AlsaClockHealth {
     }
 
     #[inline(always)]
-    const fn should_warn_on_failure(&self) -> bool {
-        self.degraded_samples_remaining == 0
-    }
-
-    #[inline(always)]
     fn note_success(
         &mut self,
         status_host_nanos: u64,
@@ -451,12 +446,40 @@ fn render_thread_inner(
 
     let mut mix = vec![0i16; actual.period_frames as usize * actual.channels];
     let mut clock_health = AlsaClockHealth::new();
+    let mut started = false;
     while !stop_flag.load(Ordering::Relaxed) {
-        let timing_before = playback_status_timing(&pcm, actual.sample_rate_hz, &mut clock_health);
+        // Wait for at least one period of space before sampling status and
+        // rendering so the audio buffer stays fresh and we need only one
+        // `SNDRV_PCM_IOCTL_STATUS` call per period.
+        if started {
+            match pcm.wait(100) {
+                Ok(false) => continue,
+                Ok(true) => {
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    if is_interrupted(err) {
+                        continue;
+                    }
+                    note_output_underrun(now_nanos(), log_enabled!(Level::Trace));
+                    pcm.recover(err).map_err(|recover_err| {
+                        format!(
+                            "ALSA wait failed for '{}' and could not recover: {recover_err}",
+                            prep.device_name
+                        )
+                    })?;
+                    started = false;
+                    continue;
+                }
+            }
+        }
+        let timing = playback_status_timing(&pcm, actual.sample_rate_hz, &mut clock_health);
         let callback = CallbackInfo {
-            anchor_nanos: timing_before.playback_host_nanos,
+            anchor_nanos: timing.playback_host_nanos,
         };
-        let result = if timing_before.device_correlated {
+        let result = if timing.device_correlated {
             render.render_with_device_clock(
                 OutputBufferMut::I16(&mut mix),
                 callback,
@@ -470,20 +493,27 @@ fn render_thread_inner(
             )
         };
         report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
-        write_period(&pcm, &mix, actual.channels, stop_flag, &prep.device_name)?;
-        let timing_after = playback_status_timing(&pcm, actual.sample_rate_hz, &mut clock_health);
-        publish_output_timing_quality(worst_quality(
-            timing_before.timing_quality,
-            timing_after.timing_quality,
-        ));
+        let recovered = write_period(&pcm, &mix, actual.channels, stop_flag, &prep.device_name)?;
+        started = true;
+        let queued_frames = if recovered {
+            actual.period_frames
+        } else {
+            timing.delay_frames.saturating_add(actual.period_frames)
+        };
+        let estimated_delay_ns = if recovered {
+            period_ns
+        } else {
+            timing.estimated_output_delay_ns.saturating_add(period_ns)
+        };
+        publish_output_timing_quality(timing.timing_quality);
         publish_output_timing(
             actual.sample_rate_hz,
             period_ns,
             buffer_ns,
             actual.buffer_frames,
-            timing_after.delay_frames,
-            timing_after.delay_frames,
-            timing_after.estimated_output_delay_ns,
+            queued_frames,
+            queued_frames,
+            estimated_delay_ns,
         );
     }
     let _ = pcm.stop();
@@ -658,18 +688,29 @@ fn apply_sw_params(
         .map_err(|e| format!("ALSA sw params apply failed: {e}"))
 }
 
+#[inline(always)]
+fn is_interrupted(err: sys::Error) -> bool {
+    matches!(
+        err,
+        sys::Error::Call { code, .. }
+            if std::io::Error::from_raw_os_error(code.saturating_neg()).kind()
+                == std::io::ErrorKind::Interrupted
+    )
+}
+
 fn write_period(
     pcm: &Pcm,
     mix: &[i16],
     channels: usize,
     stop_flag: &AtomicBool,
     device_name: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let total_frames = mix.len() / channels.max(1);
     let mut written_frames = 0usize;
+    let mut recovered = false;
     while written_frames < total_frames {
         if stop_flag.load(Ordering::Relaxed) {
-            return Ok(());
+            return Ok(recovered);
         }
         let start = written_frames * channels;
         match pcm.writei(&mix[start..], channels) {
@@ -680,19 +721,22 @@ fn write_period(
                 written_frames = written_frames.saturating_add(frames);
             }
             Err(err) => {
+                if is_interrupted(err) {
+                    continue;
+                }
                 note_output_underrun(now_nanos(), log_enabled!(Level::Trace));
                 pcm.recover(err).map_err(|recover_err| {
                     format!(
                         "ALSA write failed for '{device_name}' and could not recover: {recover_err}"
                     )
                 })?;
-                if pcm.state() == sys::STATE_PREPARED {
-                    let _ = pcm.start();
-                }
+                // `start_threshold == period_frames`, so the next `writei`
+                // restarts DMA automatically once the period is queued.
+                recovered = true;
             }
         }
     }
-    Ok(())
+    Ok(recovered)
 }
 
 #[derive(Clone, Copy)]
@@ -730,6 +774,23 @@ fn playback_status_timing(
         return fallback_timing(now_nanos(), delay_frames, delay_ns, clock_health);
     };
     let now = now_nanos();
+    // Before the first write triggers DMA (or immediately after xrun recovery),
+    // ALSA hardware PCMs are `STATE_PREPARED` with a zero `htstamp`. Treat that
+    // expected pre-start state as unknown rather than tripping a sanity failure
+    // and locking the stream into `Degraded` for 48 periods.
+    if status.state == sys::STATE_PREPARED && status_host_nanos == 0 {
+        return PlaybackStatusTiming {
+            playback_host_nanos: if now == 0 {
+                0
+            } else {
+                now.saturating_add(delay_ns)
+            },
+            delay_frames,
+            estimated_output_delay_ns: delay_ns,
+            timing_quality: OutputTimingQuality::Unknown,
+            device_correlated: false,
+        };
+    }
     let playback_host_nanos = status_host_nanos.saturating_add(delay_ns);
     if status_host_nanos == 0
         || now == 0
@@ -742,16 +803,6 @@ fn playback_status_timing(
             && playback_host_nanos.saturating_add(ALSA_STATUS_REGRESSION_TOLERANCE_NS)
                 < clock_health.last_playback_host_nanos)
     {
-        if clock_health.should_warn_on_failure() {
-            warn!(
-                "ALSA timestamp sanity check failed: status={} now={} delay={}ns last_status={} last_playback={}; falling back to host-time anchor.",
-                status_host_nanos,
-                now,
-                delay_ns,
-                clock_health.last_status_host_nanos,
-                clock_health.last_playback_host_nanos
-            );
-        }
         return fallback_timing(now, delay_frames, delay_ns, clock_health);
     }
     PlaybackStatusTiming {
@@ -783,11 +834,6 @@ fn fallback_timing(
         timing_quality: OutputTimingQuality::Fallback,
         device_correlated: false,
     }
-}
-
-#[inline(always)]
-const fn worst_quality(a: OutputTimingQuality, b: OutputTimingQuality) -> OutputTimingQuality {
-    if (a as u8) >= (b as u8) { a } else { b }
 }
 
 #[inline(always)]

@@ -6,9 +6,10 @@ use deadlib_audio_core::{
     OutputTimingQuality, RenderState, SfxReceiver, note_output_clock_fallback,
     publish_output_timing, publish_output_timing_quality, report_audio_render_callback,
 };
-use deadlib_audio_core::{info, log_enabled, warn};
+use deadlib_audio_core::{debug, info, log_enabled};
 use deadlib_os::dylib::Library;
 use deadlib_os::host_time::now_nanos;
+use deadlib_os::linux_rt::{AppliedPolicy, ThreadRole, boost_current_thread};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
@@ -69,7 +70,7 @@ type PaSimpleWriteFn = unsafe extern "C" fn(
     error: *mut c_int,
 ) -> c_int;
 // SAFETY: Same FFI contract as above; the stream handle must come from PulseAudio.
-type PaSimpleDrainFn = unsafe extern "C" fn(stream: *mut PaSimple, error: *mut c_int) -> c_int;
+type PaSimpleFlushFn = unsafe extern "C" fn(stream: *mut PaSimple, error: *mut c_int) -> c_int;
 // SAFETY: Same FFI contract as above; the stream handle must come from PulseAudio.
 type PaSimpleGetLatencyFn = unsafe extern "C" fn(stream: *mut PaSimple, error: *mut c_int) -> u64;
 // SAFETY: Same FFI contract as above; the error code must be one produced by PulseAudio.
@@ -81,7 +82,7 @@ struct PulseApi {
     pa_simple_new: PaSimpleNewFn,
     pa_simple_free: PaSimpleFreeFn,
     pa_simple_write: PaSimpleWriteFn,
-    pa_simple_drain: PaSimpleDrainFn,
+    pa_simple_flush: PaSimpleFlushFn,
     pa_simple_get_latency: PaSimpleGetLatencyFn,
     pa_strerror: PaStrErrorFn,
 }
@@ -111,7 +112,7 @@ fn load_pulse_api() -> Result<PulseApi, String> {
         // SAFETY: same lifetime reasoning as above for the symbol resolution.
         pa_simple_write: unsafe { load_symbol(&simple, b"pa_simple_write\0")? },
         // SAFETY: same lifetime reasoning as above for the symbol resolution.
-        pa_simple_drain: unsafe { load_symbol(&simple, b"pa_simple_drain\0")? },
+        pa_simple_flush: unsafe { load_symbol(&simple, b"pa_simple_flush\0")? },
         // SAFETY: same lifetime reasoning as above for the symbol resolution.
         pa_simple_get_latency: unsafe { load_symbol(&simple, b"pa_simple_get_latency\0")? },
         // SAFETY: same lifetime reasoning as above for the symbol resolution.
@@ -294,21 +295,21 @@ impl PulseConnection {
     }
 
     #[inline(always)]
-    fn drain(&self) {
+    fn flush(&self) {
         let mut error = 0;
         // SAFETY: `self.raw` remains a valid PulseAudio stream until `Drop`, and
         // `error` points to writable stack storage for the call.
-        let _ = unsafe { (self.api.pa_simple_drain)(self.raw, &mut error) };
+        let _ = unsafe { (self.api.pa_simple_flush)(self.raw, &mut error) };
     }
 
     #[inline(always)]
-    fn latency_nanos(&self) -> Result<u64, String> {
+    fn latency_nanos(&self) -> Result<u64, c_int> {
         let mut error = 0;
         // SAFETY: `self.raw` remains a valid PulseAudio stream until `Drop`, and
         // `error` points to writable stack storage for the call.
         let latency_usec = unsafe { (self.api.pa_simple_get_latency)(self.raw, &mut error) };
         if latency_usec == u64::MAX {
-            return Err(pulse_error(self.api, error));
+            return Err(error);
         }
         Ok(usec_to_nanos(latency_usec))
     }
@@ -330,19 +331,6 @@ struct PulseTiming {
     timing_quality: OutputTimingQuality,
 }
 
-struct PulseClockHealth {
-    warned_fallback: bool,
-}
-
-impl PulseClockHealth {
-    #[inline(always)]
-    const fn new() -> Self {
-        Self {
-            warned_fallback: false,
-        }
-    }
-}
-
 fn render_thread(
     prep: PulseOutputPrep,
     render: RenderState,
@@ -362,6 +350,14 @@ fn render_thread_inner(
     stop_flag: &AtomicBool,
     ready_tx: &Sender<Result<(), String>>,
 ) -> Result<(), String> {
+    let _thread_policy = boost_current_thread(ThreadRole::AudioRender);
+    let applied = _thread_policy.applied();
+    if applied != AppliedPolicy::default() {
+        debug!(
+            "Applied Linux thread policy for audio_render (PulseAudio): timerslack_ns={:?} rt_prio={:?} nice={:?}",
+            applied.timer_slack_ns, applied.rt_priority, applied.nice
+        );
+    }
     let stream = PulseConnection::open(&prep)?;
     let period_ns = frames_to_nanos(prep.sample_rate_hz, prep.period_frames);
     let buffer_ns = frames_to_nanos(prep.sample_rate_hz, prep.buffer_frames);
@@ -380,50 +376,45 @@ fn render_thread_inner(
     }
 
     let mut mix = vec![0i16; prep.period_frames as usize * prep.channels];
-    let mut clock_health = PulseClockHealth::new();
     while !stop_flag.load(Ordering::Relaxed) {
-        let timing_before = playback_timing(&stream, prep.sample_rate_hz, &mut clock_health);
+        let timing = playback_timing(&stream, prep.sample_rate_hz);
         let result = render.render(
             OutputBufferMut::I16(&mut mix),
             CallbackInfo {
-                anchor_nanos: timing_before.playback_host_nanos,
+                anchor_nanos: timing.playback_host_nanos,
             },
             sfx_receiver.try_iter(),
         );
         report_audio_render_callback(result, log_enabled!(Level::Trace), now_nanos);
         stream.write_i16(&mix)?;
-        let timing_after = playback_timing(&stream, prep.sample_rate_hz, &mut clock_health);
-        publish_output_timing_quality(worst_quality(
-            timing_before.timing_quality,
-            timing_after.timing_quality,
-        ));
+        let (queued_frames, queued_ns) = if timing.timing_quality == OutputTimingQuality::Fallback {
+            (0, 0)
+        } else {
+            (
+                timing.latency_frames.saturating_add(prep.period_frames),
+                timing.latency_ns.saturating_add(period_ns),
+            )
+        };
+        publish_output_timing_quality(timing.timing_quality);
         publish_output_timing(
             prep.sample_rate_hz,
             period_ns,
             buffer_ns,
             prep.buffer_frames,
-            timing_after.latency_frames,
-            timing_after.latency_frames,
-            timing_after.latency_ns,
+            queued_frames,
+            queued_frames,
+            queued_ns,
         );
     }
-    stream.drain();
+    stream.flush();
     Ok(())
 }
 
 #[inline(always)]
-fn playback_timing(
-    stream: &PulseConnection,
-    sample_rate_hz: u32,
-    clock_health: &mut PulseClockHealth,
-) -> PulseTiming {
+fn playback_timing(stream: &PulseConnection, sample_rate_hz: u32) -> PulseTiming {
     let host_before = now_nanos();
     let Ok(latency_ns) = stream.latency_nanos() else {
         note_output_clock_fallback(host_before, log_enabled!(Level::Trace));
-        if !clock_health.warned_fallback {
-            warn!("PulseAudio latency query failed; falling back to host-time anchors.");
-            clock_health.warned_fallback = true;
-        }
         return PulseTiming {
             playback_host_nanos: host_before,
             latency_frames: 0,
@@ -437,7 +428,6 @@ fn playback_timing(
     } else {
         host_before.saturating_add(host_after.saturating_sub(host_before) / 2)
     };
-    clock_health.warned_fallback = false;
     if now == 0 {
         note_output_clock_fallback(now, log_enabled!(Level::Trace));
     }
@@ -505,11 +495,6 @@ fn nanos_to_frames(sample_rate_hz: u32, nanos: u64) -> u32 {
 #[inline(always)]
 fn usec_to_nanos(usec: u64) -> u64 {
     usec.saturating_mul(1_000)
-}
-
-#[inline(always)]
-const fn worst_quality(a: OutputTimingQuality, b: OutputTimingQuality) -> OutputTimingQuality {
-    if (a as u8) >= (b as u8) { a } else { b }
 }
 
 #[inline(always)]

@@ -92,11 +92,9 @@ deadlib_os::library_api! {
         snd_pcm_info: fn(*mut RawPcm, *mut RawPcmInfo) -> c_int;
         snd_pcm_open: fn(*mut *mut RawPcm, *const c_char, c_uint, c_int) -> c_int;
         snd_pcm_close: fn(*mut RawPcm) -> c_int;
-        snd_pcm_start: fn(*mut RawPcm) -> c_int;
         snd_pcm_drop: fn(*mut RawPcm) -> c_int;
         snd_pcm_recover: fn(*mut RawPcm, c_int, c_int) -> c_int;
         snd_pcm_wait: fn(*mut RawPcm, c_int) -> c_int;
-        snd_pcm_state: fn(*mut RawPcm) -> c_uint;
         snd_pcm_delay: fn(*mut RawPcm, *mut SFrames) -> c_int;
         snd_pcm_writei: fn(*mut RawPcm, *const c_void, UFrames) -> SFrames;
         snd_pcm_hw_params: fn(*mut RawPcm, *mut RawHwParams) -> c_int;
@@ -135,6 +133,7 @@ deadlib_os::library_api! {
         snd_pcm_status_malloc: fn(*mut *mut RawStatus) -> c_int;
         snd_pcm_status_free: fn(*mut RawStatus);
         snd_pcm_status: fn(*mut RawPcm, *mut RawStatus) -> c_int;
+        snd_pcm_status_get_state: fn(*const RawStatus) -> c_uint;
         snd_pcm_status_get_delay: fn(*const RawStatus) -> SFrames;
         snd_pcm_status_get_htstamp: fn(*const RawStatus, *mut Timespec);
     }
@@ -355,6 +354,8 @@ impl Drop for PcmInfo {
 /// One `snd_pcm_status` report.
 #[derive(Clone, Copy)]
 pub struct Status {
+    /// PCM stream state (`SND_PCM_STATE_*`).
+    pub state: c_uint,
     /// Frames queued ahead of the speaker.
     pub delay: SFrames,
     /// When the report was taken, in `CLOCK_MONOTONIC`.
@@ -415,10 +416,6 @@ impl Pcm {
         Ok(params)
     }
 
-    pub fn start(&self) -> Result<(), Error> {
-        check!(self.api, snd_pcm_start(self.raw)).map(drop)
-    }
-
     /// Stops playback, discarding queued frames.
     pub fn stop(&self) -> Result<(), Error> {
         check!(self.api, snd_pcm_drop(self.raw)).map(drop)
@@ -437,11 +434,6 @@ impl Pcm {
         check!(self.api, snd_pcm_wait(self.raw, timeout_ms)).map(|ready| ready == 1)
     }
 
-    pub fn state(&self) -> c_uint {
-        // SAFETY: `self.raw` is an open PCM.
-        unsafe { (self.api.snd_pcm_state)(self.raw) }
-    }
-
     pub fn delay(&self) -> Result<SFrames, Error> {
         let mut delay = 0;
         check!(self.api, snd_pcm_delay(self.raw, &mut delay))?;
@@ -452,11 +444,18 @@ impl Pcm {
         check!(self.api, snd_pcm_status(self.raw, self.status))?;
         let mut htstamp = Timespec::default();
         // SAFETY: `self.status` was just filled by `snd_pcm_status`.
-        let delay = unsafe {
+        let (state, delay) = unsafe {
             (self.api.snd_pcm_status_get_htstamp)(self.status, &mut htstamp);
-            (self.api.snd_pcm_status_get_delay)(self.status)
+            (
+                (self.api.snd_pcm_status_get_state)(self.status),
+                (self.api.snd_pcm_status_get_delay)(self.status),
+            )
         };
-        Ok(Status { delay, htstamp })
+        Ok(Status {
+            state,
+            delay,
+            htstamp,
+        })
     }
 
     /// Writes interleaved frames; returns how many frames were taken.

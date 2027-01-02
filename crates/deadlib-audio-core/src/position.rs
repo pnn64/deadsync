@@ -76,12 +76,57 @@ pub struct CallbackClockWindow {
     pub prev_callback_frames: u64,
 }
 
+#[repr(align(64))]
+struct CallbackClockLines {
+    seq: AtomicU64,
+    total_frames: AtomicU64,
+    // Stored as native monotonic host nanos + 1; 0 means "no callback yet".
+    last_elapsed_nanos: AtomicU64,
+    last_base_frames: AtomicU64,
+    last_callback_frames: AtomicU64,
+    last_device_correlated: AtomicBool,
+    prev_elapsed_nanos: AtomicU64,
+    prev_base_frames: AtomicU64,
+    prev_callback_frames: AtomicU64,
+    diag_last_nanos: AtomicU64,
+    diag_last_gap_ns: AtomicU64,
+}
+
+impl CallbackClockLines {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            total_frames: AtomicU64::new(0),
+            last_elapsed_nanos: AtomicU64::new(0),
+            last_base_frames: AtomicU64::new(0),
+            last_callback_frames: AtomicU64::new(0),
+            last_device_correlated: AtomicBool::new(false),
+            prev_elapsed_nanos: AtomicU64::new(0),
+            prev_base_frames: AtomicU64::new(0),
+            prev_callback_frames: AtomicU64::new(0),
+            diag_last_nanos: AtomicU64::new(0),
+            diag_last_gap_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+// Track lifecycle packed into one atomic word:
+//   bit 0: active
+//   bit 1: has_started
+//   bit 2: starting (in-progress start-frame publication)
+//   bits 3..64: monotonic epoch incremented on every activate/stop/reset
+// Packing prevents mark_music_track_started() from racing with a concurrent
+// reset_music_stream_clock_state() / activate_music_track().
+const TRACK_FLAG_ACTIVE: u64 = 1 << 0;
+const TRACK_FLAG_STARTED: u64 = 1 << 1;
+const TRACK_FLAG_STARTING: u64 = 1 << 2;
+const TRACK_EPOCH_STEP: u64 = 1 << 3;
+const TRACK_EPOCH_MASK: u64 = !(TRACK_FLAG_ACTIVE | TRACK_FLAG_STARTED | TRACK_FLAG_STARTING);
+
 // Global playback position tracking for the current music stream.
 // All counters are in device frames, not interleaved samples.
-static MUSIC_TOTAL_FRAMES: AtomicU64 = AtomicU64::new(0);
 static MUSIC_TRACK_START_FRAME: AtomicU64 = AtomicU64::new(0);
-static MUSIC_TRACK_HAS_STARTED: AtomicBool = AtomicBool::new(false);
-static MUSIC_TRACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MUSIC_TRACK_STATE: AtomicU64 = AtomicU64::new(0);
 // Song-time fallback for the current/pending music stream. The precise
 // packet map is published by the audio callback, but gameplay can query the
 // clock before the first mapped packet has been consumed.
@@ -100,19 +145,9 @@ static MUSIC_TARGET_GAIN_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 static MUSIC_GAIN_SNAP_GEN: AtomicU64 = AtomicU64::new(0);
 static MUSIC_MAP_GEN: AtomicU64 = AtomicU64::new(1);
 
-// Last audio callback timing, used to interpolate playback position between
-// callback invocations so reported stream time advances continuously.
-static CALLBACK_CLOCK_SEQ: AtomicU64 = AtomicU64::new(0);
-// Stored as native monotonic host nanos + 1; 0 means "no callback yet".
-static LAST_CALLBACK_ELAPSED_NANOS: AtomicU64 = AtomicU64::new(0);
-static LAST_CALLBACK_BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
-static LAST_CALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
-static LAST_CALLBACK_DEVICE_CORRELATED: AtomicBool = AtomicBool::new(false);
-static PREV_CALLBACK_ELAPSED_NANOS: AtomicU64 = AtomicU64::new(0);
-static PREV_CALLBACK_BASE_FRAMES: AtomicU64 = AtomicU64::new(0);
-static PREV_CALLBACK_FRAMES: AtomicU64 = AtomicU64::new(0);
-static AUDIO_TIMING_DIAG_LAST_NANOS: AtomicU64 = AtomicU64::new(0);
-static AUDIO_TIMING_DIAG_LAST_GAP_NS: AtomicU64 = AtomicU64::new(0);
+// Cache-line-isolated RT-written audio callback clock window so main-thread
+// writes to music controls never false-share the audio callback's seqlock.
+static CALLBACK_CLOCK: CallbackClockLines = CallbackClockLines::new();
 
 #[inline(always)]
 pub fn seed_music_stream_clock(cut_start_sec: f64, rate: f32) {
@@ -144,49 +179,77 @@ pub fn seeded_music_position(stream_seconds: f64) -> Option<(f64, f32)> {
 }
 
 #[inline(always)]
+fn transition_music_track_state(flags: u64) {
+    let mut cur = MUSIC_TRACK_STATE.load(Ordering::Relaxed);
+    loop {
+        let next = ((cur & TRACK_EPOCH_MASK).wrapping_add(TRACK_EPOCH_STEP)) | flags;
+        match MUSIC_TRACK_STATE.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+#[inline(always)]
 pub fn reset_music_stream_clock_state() {
-    let total = MUSIC_TOTAL_FRAMES.load(Ordering::Acquire);
+    let total = CALLBACK_CLOCK.total_frames.load(Ordering::Acquire);
     MUSIC_TRACK_START_FRAME.store(total, Ordering::Release);
-    MUSIC_TRACK_HAS_STARTED.store(false, Ordering::Release);
-    MUSIC_TRACK_ACTIVE.store(false, Ordering::Release);
+    transition_music_track_state(0);
     clear_music_stream_clock_seed();
 }
 
 #[inline(always)]
 pub fn activate_music_track() {
-    MUSIC_TRACK_ACTIVE.store(true, Ordering::Relaxed);
-    MUSIC_TRACK_HAS_STARTED.store(false, Ordering::Relaxed);
+    transition_music_track_state(TRACK_FLAG_ACTIVE);
 }
 
 #[inline(always)]
 pub fn stop_music_track() {
-    MUSIC_TRACK_ACTIVE.store(false, Ordering::Relaxed);
-    MUSIC_TRACK_HAS_STARTED.store(false, Ordering::Relaxed);
+    transition_music_track_state(0);
 }
 
 #[inline(always)]
 pub fn mark_music_track_started(total_before: u64) {
-    if MUSIC_TRACK_ACTIVE.load(Ordering::Relaxed)
-        && !MUSIC_TRACK_HAS_STARTED.load(Ordering::Acquire)
+    let state = MUSIC_TRACK_STATE.load(Ordering::Acquire);
+    if (state & TRACK_FLAG_ACTIVE) == 0 || (state & (TRACK_FLAG_STARTED | TRACK_FLAG_STARTING)) != 0
     {
-        MUSIC_TRACK_START_FRAME.store(total_before, Ordering::Release);
-        MUSIC_TRACK_HAS_STARTED.store(true, Ordering::Release);
+        return;
     }
+    let starting = state | TRACK_FLAG_STARTING;
+    if MUSIC_TRACK_STATE
+        .compare_exchange(state, starting, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    MUSIC_TRACK_START_FRAME.store(total_before, Ordering::Release);
+    let started = (state & TRACK_EPOCH_MASK) | TRACK_FLAG_ACTIVE | TRACK_FLAG_STARTED;
+    let _ = MUSIC_TRACK_STATE.compare_exchange(
+        starting,
+        started,
+        Ordering::Release,
+        Ordering::Relaxed,
+    );
 }
 
 #[inline(always)]
 pub fn music_track_active() -> bool {
-    MUSIC_TRACK_ACTIVE.load(Ordering::Acquire)
+    (MUSIC_TRACK_STATE.load(Ordering::Acquire) & TRACK_FLAG_ACTIVE) != 0
 }
 
 #[inline(always)]
 pub fn music_track_active_relaxed() -> bool {
-    MUSIC_TRACK_ACTIVE.load(Ordering::Relaxed)
+    (MUSIC_TRACK_STATE.load(Ordering::Relaxed) & TRACK_FLAG_ACTIVE) != 0
 }
 
 #[inline(always)]
 pub fn music_track_has_started() -> bool {
-    MUSIC_TRACK_HAS_STARTED.load(Ordering::Acquire)
+    (MUSIC_TRACK_STATE.load(Ordering::Acquire) & TRACK_FLAG_STARTED) != 0
 }
 
 #[inline(always)]
@@ -196,7 +259,7 @@ pub fn music_track_start_frame() -> u64 {
 
 #[inline(always)]
 pub fn music_total_frames() -> u64 {
-    MUSIC_TOTAL_FRAMES.load(Ordering::Relaxed)
+    CALLBACK_CLOCK.total_frames.load(Ordering::Relaxed)
 }
 
 #[inline(always)]
@@ -255,7 +318,7 @@ pub fn music_map_generation() -> u64 {
 
 #[inline(always)]
 pub fn timing_diag_last_callback_gap_ns() -> u64 {
-    AUDIO_TIMING_DIAG_LAST_GAP_NS.load(Ordering::Relaxed)
+    CALLBACK_CLOCK.diag_last_gap_ns.load(Ordering::Relaxed)
 }
 
 #[inline(always)]
@@ -263,38 +326,42 @@ pub fn note_timing_diag_callback_gap(anchor_nanos: u64) -> Option<u64> {
     if anchor_nanos == 0 {
         return None;
     }
-    let prev_nanos = AUDIO_TIMING_DIAG_LAST_NANOS.swap(anchor_nanos, Ordering::Relaxed);
+    let prev_nanos = CALLBACK_CLOCK.diag_last_nanos.load(Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .diag_last_nanos
+        .store(anchor_nanos, Ordering::Relaxed);
     if prev_nanos == 0 || anchor_nanos < prev_nanos {
         return None;
     }
     let gap_ns = anchor_nanos - prev_nanos;
-    AUDIO_TIMING_DIAG_LAST_GAP_NS.store(gap_ns, Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .diag_last_gap_ns
+        .store(gap_ns, Ordering::Relaxed);
     Some(gap_ns)
 }
 
 #[inline(always)]
-fn begin_callback_clock_write() {
-    CALLBACK_CLOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+fn begin_callback_clock_write() -> u64 {
+    let seq = CALLBACK_CLOCK.seq.load(Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .seq
+        .store(seq.wrapping_add(1), Ordering::Relaxed);
     // Pair with the reader's acquire fence through the relaxed payload stores.
     // A reader that sees a new payload must also see the odd/new sequence.
     fence(Ordering::Release);
+    seq
 }
 
 #[inline(always)]
-fn end_callback_clock_write() {
-    CALLBACK_CLOCK_SEQ.fetch_add(1, Ordering::Release);
+fn end_callback_clock_write(seq_before: u64) {
+    CALLBACK_CLOCK
+        .seq
+        .store(seq_before.wrapping_add(2), Ordering::Release);
 }
 
 #[inline(always)]
-pub fn publish_callback_window_start_nanos(
-    total_before: u64,
-    anchor_nanos: u64,
-) {
-    publish_callback_window_start_nanos_with_device_clock(
-        total_before,
-        anchor_nanos,
-        false,
-    );
+pub fn publish_callback_window_start_nanos(total_before: u64, anchor_nanos: u64) {
+    publish_callback_window_start_nanos_with_device_clock(total_before, anchor_nanos, false);
 }
 
 #[inline(always)]
@@ -303,35 +370,97 @@ pub fn publish_callback_window_start_nanos_with_device_clock(
     anchor_nanos: u64,
     device_correlated: bool,
 ) {
-    begin_callback_clock_write();
-    PREV_CALLBACK_BASE_FRAMES.store(
-        LAST_CALLBACK_BASE_FRAMES.load(Ordering::Relaxed),
+    let seq = begin_callback_clock_write();
+    CALLBACK_CLOCK.prev_base_frames.store(
+        CALLBACK_CLOCK.last_base_frames.load(Ordering::Relaxed),
         Ordering::Relaxed,
     );
-    PREV_CALLBACK_FRAMES.store(
-        LAST_CALLBACK_FRAMES.load(Ordering::Relaxed),
+    CALLBACK_CLOCK.prev_callback_frames.store(
+        CALLBACK_CLOCK.last_callback_frames.load(Ordering::Relaxed),
         Ordering::Relaxed,
     );
-    PREV_CALLBACK_ELAPSED_NANOS.store(
-        LAST_CALLBACK_ELAPSED_NANOS.load(Ordering::Relaxed),
+    CALLBACK_CLOCK.prev_elapsed_nanos.store(
+        CALLBACK_CLOCK.last_elapsed_nanos.load(Ordering::Relaxed),
         Ordering::Relaxed,
     );
-    LAST_CALLBACK_BASE_FRAMES.store(total_before, Ordering::Relaxed);
-    LAST_CALLBACK_FRAMES.store(0, Ordering::Relaxed);
-    LAST_CALLBACK_DEVICE_CORRELATED.store(device_correlated, Ordering::Relaxed);
-    LAST_CALLBACK_ELAPSED_NANOS.store(
-        if anchor_nanos == 0 { 0 } else { anchor_nanos.saturating_add(1) },
+    CALLBACK_CLOCK
+        .last_base_frames
+        .store(total_before, Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .last_callback_frames
+        .store(0, Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .last_device_correlated
+        .store(device_correlated, Ordering::Relaxed);
+    CALLBACK_CLOCK.last_elapsed_nanos.store(
+        if anchor_nanos == 0 {
+            0
+        } else {
+            anchor_nanos.saturating_add(1)
+        },
         Ordering::Relaxed,
     );
-    end_callback_clock_write();
+    end_callback_clock_write(seq);
 }
 
 #[inline(always)]
 pub fn publish_callback_window_end(total_before: u64, frames: u64) {
-    begin_callback_clock_write();
-    LAST_CALLBACK_FRAMES.store(frames, Ordering::Relaxed);
-    MUSIC_TOTAL_FRAMES.store(total_before.saturating_add(frames), Ordering::Relaxed);
-    end_callback_clock_write();
+    let seq = begin_callback_clock_write();
+    CALLBACK_CLOCK
+        .last_callback_frames
+        .store(frames, Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .total_frames
+        .store(total_before.saturating_add(frames), Ordering::Relaxed);
+    end_callback_clock_write(seq);
+}
+
+/// Publishes the completed callback clock window in a single seqlock
+/// transaction, avoiding the intermediate `last_callback_frames == 0` state
+/// and halving per-callback memory barriers.
+#[inline(always)]
+pub fn publish_callback_window_complete(
+    total_before: u64,
+    frames: u64,
+    anchor_nanos: u64,
+    device_correlated: bool,
+) {
+    let seq = begin_callback_clock_write();
+    CALLBACK_CLOCK.prev_base_frames.store(
+        CALLBACK_CLOCK.last_base_frames.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    CALLBACK_CLOCK.prev_callback_frames.store(
+        CALLBACK_CLOCK.last_callback_frames.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    CALLBACK_CLOCK.prev_elapsed_nanos.store(
+        CALLBACK_CLOCK.last_elapsed_nanos.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    CALLBACK_CLOCK
+        .last_base_frames
+        .store(total_before, Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .last_callback_frames
+        .store(frames, Ordering::Relaxed);
+    CALLBACK_CLOCK
+        .last_device_correlated
+        .store(device_correlated, Ordering::Relaxed);
+    CALLBACK_CLOCK.last_elapsed_nanos.store(
+        if anchor_nanos == 0 {
+            0
+        } else {
+            anchor_nanos.saturating_add(1)
+        },
+        Ordering::Relaxed,
+    );
+    if frames > 0 {
+        CALLBACK_CLOCK
+            .total_frames
+            .store(total_before.saturating_add(frames), Ordering::Relaxed);
+    }
+    end_callback_clock_write(seq);
 }
 
 /// Reads a coherent callback window and samples the same native host clock as
@@ -341,24 +470,26 @@ where
     F: FnMut() -> u64,
 {
     loop {
-        let seq_start = CALLBACK_CLOCK_SEQ.load(Ordering::Acquire);
+        let seq_start = CALLBACK_CLOCK.seq.load(Ordering::Acquire);
         if seq_start & 1 != 0 {
             std::hint::spin_loop();
             continue;
         }
         let at_nanos = clock_nanos();
         let window = CallbackClockWindow {
-            total_frames: MUSIC_TOTAL_FRAMES.load(Ordering::Relaxed),
-            last_nanos: LAST_CALLBACK_ELAPSED_NANOS.load(Ordering::Relaxed),
-            last_base_frames: LAST_CALLBACK_BASE_FRAMES.load(Ordering::Relaxed),
-            last_callback_frames: LAST_CALLBACK_FRAMES.load(Ordering::Relaxed),
-            device_correlated: LAST_CALLBACK_DEVICE_CORRELATED.load(Ordering::Relaxed),
-            prev_nanos: PREV_CALLBACK_ELAPSED_NANOS.load(Ordering::Relaxed),
-            prev_base_frames: PREV_CALLBACK_BASE_FRAMES.load(Ordering::Relaxed),
-            prev_callback_frames: PREV_CALLBACK_FRAMES.load(Ordering::Relaxed),
+            total_frames: CALLBACK_CLOCK.total_frames.load(Ordering::Relaxed),
+            last_nanos: CALLBACK_CLOCK.last_elapsed_nanos.load(Ordering::Relaxed),
+            last_base_frames: CALLBACK_CLOCK.last_base_frames.load(Ordering::Relaxed),
+            last_callback_frames: CALLBACK_CLOCK.last_callback_frames.load(Ordering::Relaxed),
+            device_correlated: CALLBACK_CLOCK
+                .last_device_correlated
+                .load(Ordering::Relaxed),
+            prev_nanos: CALLBACK_CLOCK.prev_elapsed_nanos.load(Ordering::Relaxed),
+            prev_base_frames: CALLBACK_CLOCK.prev_base_frames.load(Ordering::Relaxed),
+            prev_callback_frames: CALLBACK_CLOCK.prev_callback_frames.load(Ordering::Relaxed),
         };
         fence(Ordering::Acquire);
-        let seq_end = CALLBACK_CLOCK_SEQ.load(Ordering::Relaxed);
+        let seq_end = CALLBACK_CLOCK.seq.load(Ordering::Relaxed);
         if seq_start == seq_end {
             return (at_nanos, window);
         }

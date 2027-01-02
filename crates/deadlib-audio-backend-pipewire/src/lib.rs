@@ -131,9 +131,72 @@ impl Drop for LoopLock {
     }
 }
 
+const PW_TIME_FUTURE_TOLERANCE_NS: u64 = 50_000_000;
+const PW_TIME_STALE_TOLERANCE_NS: u64 = 250_000_000;
+const PW_TIME_NOW_REGRESSION_TOLERANCE_NS: u64 = 10_000_000;
+const PW_TIME_HEARD_REGRESSION_TOLERANCE_NS: u64 = 25_000_000;
+
+struct PwClockHealth {
+    last_pw_now: u64,
+    last_heard_at: u64,
+    last_ticks: u64,
+    last_size: u64,
+}
+
+impl PwClockHealth {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            last_pw_now: 0,
+            last_heard_at: 0,
+            last_ticks: 0,
+            last_size: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn validate(&mut self, time: Option<PwTime>, sample_rate_hz: u32, now: u64) -> (Option<u64>, bool) {
+        let Some(time) = time else {
+            return (None, false);
+        };
+        let mut underrun = false;
+        if time.ticks > 0 {
+            if self.last_ticks > 0 && time.ticks > self.last_ticks {
+                let quantum = time.size.max(self.last_size);
+                if quantum > 0 && time.ticks - self.last_ticks > quantum.saturating_mul(2) {
+                    underrun = true;
+                }
+            }
+            self.last_ticks = time.ticks;
+        }
+        if time.size > 0 {
+            self.last_size = time.size;
+        }
+        let Some(heard_at) = playback_nanos(time, sample_rate_hz) else {
+            return (None, underrun);
+        };
+        let pw_now = time.now as u64;
+        if now == 0
+            || pw_now > now.saturating_add(PW_TIME_FUTURE_TOLERANCE_NS)
+            || now.saturating_sub(pw_now) > PW_TIME_STALE_TOLERANCE_NS
+            || (self.last_pw_now != 0
+                && pw_now.saturating_add(PW_TIME_NOW_REGRESSION_TOLERANCE_NS) < self.last_pw_now)
+            || (self.last_heard_at != 0
+                && heard_at.saturating_add(PW_TIME_HEARD_REGRESSION_TOLERANCE_NS)
+                    < self.last_heard_at)
+        {
+            return (None, underrun);
+        }
+        self.last_pw_now = pw_now;
+        self.last_heard_at = heard_at;
+        (Some(heard_at), underrun)
+    }
+}
+
 struct CallbackState {
     render: RenderState,
     sfx_receiver: SfxReceiver,
+    clock_health: PwClockHealth,
 }
 
 impl CallbackState {
@@ -142,7 +205,7 @@ impl CallbackState {
         data: &mut [u8],
         sample_rate_hz: u32,
         channels: usize,
-        heard_at_nanos: Option<u64>,
+        time: Option<PwTime>,
     ) -> usize {
         let sample_rate_hz = sample_rate_hz.max(1);
         let channels = channels.max(1);
@@ -164,6 +227,10 @@ impl CallbackState {
         let output =
             unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<f32>(), samples) };
         let now = now_nanos();
+        let (heard_at_nanos, tick_underrun) = self.clock_health.validate(time, sample_rate_hz, now);
+        if tick_underrun {
+            note_output_underrun(now, log_enabled!(Level::Trace));
+        }
         let (anchor_nanos, quality) = callback_timing(heard_at_nanos, now);
         if heard_at_nanos.is_none() {
             note_output_clock_fallback(now, log_enabled!(Level::Trace));
@@ -264,17 +331,23 @@ unsafe fn fill_buffer(shared: &Shared, stream: *mut PwStream, buffer: *mut PwBuf
         return;
     }
     let stride = shared.channels * mem::size_of::<f32>() as u32;
+    let time = query_time(shared, stream);
     let mut capacity = data.maxsize;
     // Fill only this cycle's request. A full buffer queues ahead of the device
-    // and delays every later frame by the surplus.
-    if shared.api.pw_stream_get_time_n.is_some() {
+    // and delays every later frame by the surplus. When PipeWire leaves
+    // `requested == 0`, cap to the graph quantum (`time.size`) or our requested
+    // latency instead of filling the entire `maxsize` allocation.
+    let requested_frames = if shared.api.pw_stream_get_time_n.is_some() {
         // SAFETY: libraries with `pw_stream_get_time_n` have `requested`.
-        let requested = unsafe { (*buffer).requested }.saturating_mul(u64::from(stride));
-        if requested > 0 && requested < u64::from(capacity) {
-            capacity = requested as u32;
-        }
+        unsafe { (*buffer).requested }
+    } else {
+        0
+    };
+    let target_frames = capped_cycle_frames(requested_frames, time, shared.sample_rate_hz);
+    let target_bytes = target_frames.saturating_mul(u64::from(stride));
+    if target_bytes > 0 && target_bytes < u64::from(capacity) {
+        capacity = target_bytes as u32;
     }
-    let heard_at_nanos = heard_at_nanos(shared, stream);
     // SAFETY: PipeWire maps `maxsize` writable bytes at `data.data` for this
     // cycle, and `capacity <= maxsize`.
     let bytes =
@@ -285,7 +358,7 @@ unsafe fn fill_buffer(shared: &Shared, stream: *mut PwStream, buffer: *mut PwBuf
         bytes,
         shared.sample_rate_hz,
         shared.channels as usize,
-        heard_at_nanos,
+        time,
     );
     // SAFETY: checked non-null above; the chunk belongs to this lent buffer.
     let chunk = unsafe { &mut *data.chunk };
@@ -296,19 +369,26 @@ unsafe fn fill_buffer(shared: &Shared, stream: *mut PwStream, buffer: *mut PwBuf
     unsafe { (*buffer).size = u64::from(chunk.size / stride) };
 }
 
-/// The host time at which the next frame this stream writes is heard, when
-/// PipeWire reports it. The report's `now` is the start of the graph cycle in
-/// `CLOCK_MONOTONIC`. `delay` uses the graph rate; `buffered` and our `queued`
-/// buffer sizes use the stream sample rate, which can differ while resampling.
-fn heard_at_nanos(shared: &Shared, stream: *mut PwStream) -> Option<u64> {
+#[inline(always)]
+fn capped_cycle_frames(requested_frames: u64, time: Option<PwTime>, sample_rate_hz: u32) -> u64 {
+    if requested_frames > 0 {
+        return requested_frames;
+    }
+    if let Some(time) = time
+        && time.size > 0
+    {
+        return time.size;
+    }
+    u64::from(suggested_latency_frames(sample_rate_hz))
+}
+
+/// Queries the current `pw_time` report from PipeWire when supported.
+fn query_time(shared: &Shared, stream: *mut PwStream) -> Option<PwTime> {
     let get_time = shared.api.pw_stream_get_time_n?;
     let mut time = PwTime::default();
     // SAFETY: `time` is a writable `pw_time` of the size passed.
     let result = unsafe { get_time(stream, &mut time, mem::size_of::<PwTime>()) };
-    if result < 0 {
-        return None;
-    }
-    playback_nanos(time, shared.sample_rate_hz)
+    (result >= 0).then_some(time)
 }
 
 fn playback_nanos(time: PwTime, sample_rate_hz: u32) -> Option<u64> {
@@ -371,6 +451,7 @@ pub fn start(
         callback: UnsafeCell::new(CallbackState {
             render,
             sfx_receiver,
+            clock_health: PwClockHealth::new(),
         }),
         sample_rate_hz: prep.sample_rate_hz,
         channels: prep.channels as u32,
@@ -465,7 +546,7 @@ fn stream_properties_string(sample_rate_hz: u32) -> CString {
     let sample_rate_hz = sample_rate_hz.max(1);
     let latency_frames = suggested_latency_frames(sample_rate_hz);
     CString::new(format!(
-        "media.type=Audio media.category=Playback media.role=Music node.latency={latency_frames}/{sample_rate_hz}"
+        "media.type=Audio media.category=Playback media.role=Game node.latency={latency_frames}/{sample_rate_hz}"
     ))
     .expect("PipeWire stream property string contains no NUL")
 }
@@ -575,7 +656,88 @@ mod tests {
         assert_eq!(suggested_latency_frames(384_000), 1024);
         assert_eq!(
             stream_properties_string(48_000).to_str().unwrap(),
-            "media.type=Audio media.category=Playback media.role=Music node.latency=256/48000"
+            "media.type=Audio media.category=Playback media.role=Game node.latency=256/48000"
         );
+    }
+
+    #[test]
+    fn zero_requested_caps_to_quantum_or_suggested_latency() {
+        let with_quantum = PwTime {
+            size: 512,
+            ..PwTime::default()
+        };
+        assert_eq!(capped_cycle_frames(128, Some(with_quantum), 48_000), 128);
+        assert_eq!(capped_cycle_frames(0, Some(with_quantum), 48_000), 512);
+        assert_eq!(capped_cycle_frames(0, Some(PwTime::default()), 48_000), 256);
+        assert_eq!(capped_cycle_frames(0, None, 96_000), 512);
+    }
+
+    #[test]
+    fn clock_health_rejects_stale_future_and_regressed_reports_and_flags_tick_skips() {
+        let mut health = PwClockHealth::new();
+        let base = PwTime {
+            now: 1_000_000_000,
+            rate: sys::SpaFraction {
+                num: 1,
+                denom: 48_000,
+            },
+            ticks: 1_024,
+            delay: 256,
+            size: 256,
+            ..PwTime::default()
+        };
+        let (heard, underrun) = health.validate(Some(base), 48_000, 1_000_500_000);
+        assert!(heard.is_some());
+        assert!(!underrun);
+
+        // Stale > 250 ms or future > 50 ms falls back without poisoning last_pw_now.
+        assert_eq!(
+            health.validate(Some(base), 48_000, 1_300_000_000),
+            (None, false)
+        );
+        assert_eq!(
+            health.validate(
+                Some(PwTime {
+                    now: 1_200_000_000,
+                    ..base
+                }),
+                48_000,
+                1_100_000_000,
+            ),
+            (None, false)
+        );
+
+        // Regressed pw_now (> 10 ms) falls back.
+        assert_eq!(
+            health.validate(
+                Some(PwTime {
+                    now: 980_000_000,
+                    ..base
+                }),
+                48_000,
+                1_001_000_000,
+            ),
+            (None, false)
+        );
+
+        // Normal next cycle advances cleanly.
+        let next = PwTime {
+            now: 1_005_333_333,
+            ticks: 1_280,
+            ..base
+        };
+        let (heard, underrun) = health.validate(Some(next), 48_000, 1_005_500_000);
+        assert!(heard.is_some());
+        assert!(!underrun);
+
+        // Skipping multiple cycles (`delta_ticks > 2 * quantum`) flags an underrun.
+        let skipped = PwTime {
+            now: 1_026_666_666,
+            ticks: 2_304,
+            ..base
+        };
+        let (heard, underrun) = health.validate(Some(skipped), 48_000, 1_027_000_000);
+        assert!(heard.is_some());
+        assert!(underrun);
     }
 }

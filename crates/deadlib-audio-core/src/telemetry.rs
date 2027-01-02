@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
 use crate::output::{AudioOutputMode, OutputBackendReady, OutputTimingSnapshot};
 
@@ -64,7 +64,8 @@ impl AudioDiagEventSlot {
                 self.timing_quality.load(Ordering::Relaxed),
             ),
         };
-        let version_end = self.version.load(Ordering::Acquire);
+        fence(Ordering::Acquire);
+        let version_end = self.version.load(Ordering::Relaxed);
         (version_start == version_end).then_some(event)
     }
 }
@@ -260,6 +261,8 @@ impl AudioTelemetryState {
         let seq = self.stutter_diag_event_head.fetch_add(1, Ordering::Relaxed) + 1;
         let slot = &self.stutter_diag_events[(seq as usize - 1) % AUDIO_STUTTER_DIAG_EVENT_COUNT];
         slot.version.store((seq << 1) | 1, Ordering::Relaxed);
+        // Prevent payload writes from hoisting ahead of the odd seqlock marker.
+        fence(Ordering::Release);
         slot.at_host_nanos.store(at_host_nanos, Ordering::Relaxed);
         slot.kind.store(kind as u8, Ordering::Relaxed);
         slot.value_ns.store(value_ns, Ordering::Relaxed);

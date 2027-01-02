@@ -39,10 +39,12 @@ fn output_transport(
     controls: &Arc<MixControls>,
 ) -> (AudioStreamHandle, RenderState, SfxSender, SfxReceiver) {
     let (stream_handle, render_handle) = music_transport(sample_rate_hz, device_channels);
-    let (sfx_sender, sfx_receiver) = sfx_transport(SFX_QUEUE_CAP);
+    let (sfx_sender, mut sfx_receiver) = sfx_transport(SFX_QUEUE_CAP);
+    let sfx_recycler = sfx_receiver.take_recycler();
     (
         stream_handle,
-        RenderState::new(render_handle, Arc::clone(controls), device_channels),
+        RenderState::new(render_handle, Arc::clone(controls), device_channels)
+            .with_sfx_recycler(sfx_recycler),
         sfx_sender,
         sfx_receiver,
     )

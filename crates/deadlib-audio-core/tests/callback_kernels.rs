@@ -2,13 +2,13 @@
 #![allow(dead_code)]
 
 use deadlib_audio_core::{
-    ActiveSfx, MAX_ACTIVE_SFX, MixBus, MixControls, MusicMapSeg, QueuedSfx,
-    SfxPan, activate_music_track, bump_music_map_generation, f32_to_i16, i16_to_f32,
-    mark_music_track_started, mix_active_sfx, music_gain_snap_generation, music_map_generation,
-    music_target_gain, music_total_frames, music_track_active_relaxed, music_track_has_started,
-    music_track_start_frame, note_timing_diag_callback_gap, position, publish_callback_window_end,
-    push_queued_sfx, reset_music_target_gain, set_music_target_gain, snap_music_gain_generation,
-    stop_music_track,
+    ActiveSfx, MAX_ACTIVE_SFX, MixBus, MixControls, MusicMapSeg, QueuedSfx, SfxPan, SfxRecycler,
+    activate_music_track, bump_music_map_generation, f32_to_i16, i16_to_f32,
+    mark_music_track_started, mix_active_sfx_with, music_gain_snap_generation,
+    music_map_generation, music_target_gain, music_total_frames, music_track_active,
+    music_track_active_relaxed, music_track_has_started, music_track_start_frame,
+    note_timing_diag_callback_gap, position, push_queued_sfx_with, reset_music_stream_clock_state,
+    reset_music_target_gain, set_music_target_gain, snap_music_gain_generation, stop_music_track,
 };
 
 #[path = "../../../tests/support/allocations.rs"]

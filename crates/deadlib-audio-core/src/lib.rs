@@ -12,7 +12,7 @@ pub mod telemetry;
 pub use mixer::{
     ActiveSfx, MAX_ACTIVE_SFX, MAX_MIX_BUSES, MAX_SCHEDULE_AHEAD_FRAMES, MixBus, MixControls,
     QueuedSfx, ScheduledOnset, SfxPan, SfxVoiceControl, f32_to_i16, i16_to_f32, mix_active_sfx,
-    push_queued_sfx, scheduled_onset_decision,
+    mix_active_sfx_with, push_queued_sfx, push_queued_sfx_with, scheduled_onset_decision,
 };
 pub use output::{
     AudioOutputMode, LinuxAudioBackend, OutputBackendReady, OutputDeviceInfo, OutputTimingSnapshot,
@@ -26,7 +26,8 @@ pub use position::{
     music_nanos_from_seconds, music_target_gain, music_total_frames, music_track_active,
     music_track_active_relaxed, music_track_has_started, music_track_start_frame,
     next_music_track_id, normalized_music_rate, note_timing_diag_callback_gap,
-    publish_callback_window_end, publish_callback_window_start_nanos,
+    publish_callback_window_complete, publish_callback_window_end,
+    publish_callback_window_start_nanos,
     reset_music_stream_clock_state, reset_music_target_gain, seed_music_stream_clock,
     seeded_music_position, set_music_clock_rate, set_music_target_gain, snap_music_gain_generation,
     stop_music_track, stream_position_frames_from_window, timing_diag_last_callback_gap_ns,
@@ -36,7 +37,7 @@ pub use ring::{
     AudioRenderHandle, AudioStreamHandle, MusicBlockTiming, MusicBlockWriter, PlayedMapReader,
     music_transport, played_map_drops,
 };
-pub use sfx_ring::{SfxDrain, SfxReceiver, SfxSender, sfx_transport};
+pub use sfx_ring::{SfxDrain, SfxReceiver, SfxRecycler, SfxSender, sfx_transport};
 pub use telemetry::{
     AUDIO_STUTTER_DIAG_EVENT_COUNT, OutputTelemetryBackend, OutputTelemetryClock,
     OutputTimingQuality, StutterDiagAudioEvent, StutterDiagAudioEventKind,
