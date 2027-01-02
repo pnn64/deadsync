@@ -245,3 +245,74 @@ fn measured_latency_span_gate_fades_out_during_compositor_latency_jump() {
         .phase(period as f64, 1_500_000.0, gap as f64, 10_000_000.0, Some(2_000_000.0));
     assert_eq!(near_cut, 0.0);
 }
+
+#[test]
+fn measured_latency_ignores_isolated_acquire_blips_and_recovers_fast_from_stalls() {
+    let period = 4_167_000u64;
+    let gap = 2_860_000u64;
+    let mut clock = Clock::default();
+    let mut host = START;
+    let mut vblank = START;
+    let mut push = |clock: &mut Clock, step: u64| {
+        host += step;
+        while vblank + period <= host {
+            vblank += period;
+        }
+        clock.sample = Some(NoteScrollRefresh {
+            sampled_ns: host,
+            vblank_ns: vblank,
+            period_ns: period,
+            measured_latency_ns: Some(9_500_000),
+        });
+        clock.advance(host, (host - START) as i64, 1.0)
+    };
+    // Warm up with steady 350 FPS frames and distinct presentation samples.
+    for _ in 0..40 {
+        push(&mut clock, gap);
+    }
+    let steady = clock
+        .history
+        .phase(period as f64, 1_800_000.0, gap as f64, 9_500_000.0, Some(2_500_000.0));
+    assert!(steady.abs() > 400_000.0, "expected active steady phase: {steady}");
+
+    // An isolated 0.6 ms acquire blip (~0.144 * period) must NOT disable phase.
+    push(&mut clock, gap + 600_000);
+    let after_blip = clock
+        .history
+        .phase(period as f64, 1_800_000.0, gap as f64, 9_500_000.0, Some(2_500_000.0));
+    assert!(
+        (after_blip - steady).abs() < 1.0,
+        "isolated 0.6 ms blip should not attenuate phase: steady={steady} after={after_blip}"
+    );
+
+    // A real 1.6 ms stall (~0.38 * period) fades phase out immediately, then
+    // recovers once 4 steady frames pass (instead of a 32-frame hangover).
+    push(&mut clock, gap + 1_600_000);
+    let during_stall = clock
+        .history
+        .phase(period as f64, 1_800_000.0, gap as f64, 9_500_000.0, Some(2_500_000.0));
+    assert_eq!(during_stall, 0.0);
+    for _ in 0..MEASURED_STALL_WINDOW {
+        push(&mut clock, gap);
+    }
+    let recovered = clock
+        .history
+        .phase(period as f64, 1_800_000.0, gap as f64, 9_500_000.0, Some(2_500_000.0));
+    assert!(
+        recovered.abs() > 400_000.0,
+        "phase should recover after {MEASURED_STALL_WINDOW} steady frames: {recovered}"
+    );
+
+    // Sustained irregularity (6 large outliers inside 32 frames) still gates to 0.
+    for _ in 0..6 {
+        push(&mut clock, gap + 1_200_000);
+        push(&mut clock, gap - 600_000);
+    }
+    for _ in 0..MEASURED_STALL_WINDOW {
+        push(&mut clock, gap);
+    }
+    let sustained_irregular = clock
+        .history
+        .phase(period as f64, 1_800_000.0, gap as f64, 9_500_000.0, Some(2_500_000.0));
+    assert_eq!(sustained_irregular, 0.0);
+}

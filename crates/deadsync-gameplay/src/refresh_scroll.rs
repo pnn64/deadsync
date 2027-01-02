@@ -32,6 +32,8 @@ impl NoteScrollRefresh {
 const WINDOW: usize = 32;
 const LATENCY_WINDOW: usize = 16;
 const MIN_LATENCY_SAMPLES: usize = 8;
+const MEASURED_SPREAD_RANK: usize = WINDOW - 5; // 87.5th percentile (drops up to 4 blips)
+const MEASURED_STALL_WINDOW: usize = 4;
 const MIN_MEASURED_LATENCY_NS: u64 = 100_000;
 const MAX_MEASURED_LATENCY_NS: u64 = 100_000_000;
 const MAX_OFFSET_NS: f64 = 5_000_000.0;
@@ -163,16 +165,23 @@ impl History {
         if !(0.5..0.98).contains(&ratio) {
             return 0.0;
         }
-        let spread = self
-            .gaps
-            .iter()
-            .map(|&g| (g as f64 - mean).abs())
-            .fold(0.0, f64::max);
         let mut weight = ((ratio - 0.50) / 0.03)
             .min((0.98 - ratio) / 0.13)
-            .clamp(0.0, 1.0)
-            * (2.0 - 10.0 * spread / period).clamp(0.0, 1.0);
+            .clamp(0.0, 1.0);
         if let Some(span) = latency_span {
+            // When direct presentation latency is available, isolated Wayland
+            // acquire blips (~0.5 ms) should not disable phase for all 32
+            // frames (~90 ms). Gate sustained irregularity via the 87.5th
+            // percentile deviation and gate real stalls over the last 4 frames.
+            let mut devs = self.gaps.map(|g| (g as f64 - mean).abs());
+            let (_, nth, _) = devs.select_nth_unstable_by(MEASURED_SPREAD_RANK, f64::total_cmp);
+            let sustained_weight = (2.0 - 10.0 * (*nth) / period).clamp(0.0, 1.0);
+            let mut recent_dev = 0.0f64;
+            for k in 0..MEASURED_STALL_WINDOW {
+                let g = self.gaps[(self.next + WINDOW - 1 - k) % WINDOW] as f64;
+                recent_dev = recent_dev.max((g - mean).abs());
+            }
+            let stall_weight = ((0.30 - recent_dev / period) / 0.12).clamp(0.0, 1.0);
             // In steady state, shown-image ages stay strictly inside one
             // refresh interval around `lead`. Fade out when the window span
             // or the newest observation approaches the +/-0.5*period branch cut.
@@ -180,7 +189,14 @@ impl History {
             let span_weight = ((0.92 - span_ratio) / 0.14).clamp(0.0, 1.0);
             let latest_dev = (self.last_latency_ns as f64 - lead).abs() / period;
             let dev_weight = ((0.45 - latest_dev) / 0.09).clamp(0.0, 1.0);
-            weight *= span_weight * dev_weight;
+            weight *= sustained_weight * stall_weight * span_weight * dev_weight;
+        } else {
+            let spread = self
+                .gaps
+                .iter()
+                .map(|&g| (g as f64 - mean).abs())
+                .fold(0.0, f64::max);
+            weight *= (2.0 - 10.0 * spread / period).clamp(0.0, 1.0);
         }
         let residual = until_vblank - lead;
         let phase = residual - period * (residual / period).round_ties_even();
