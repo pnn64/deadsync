@@ -136,6 +136,7 @@ struct Owner {
     saved: Option<Rect>,
     resizable: bool,
     visible: bool,
+    fullscreen: bool,
     focused: bool,
     down: [bool; 256],
     crtc: Id,
@@ -416,6 +417,65 @@ unsafe extern "C" fn close(ptr: usize) {
     }
 }
 
+fn select_sync_output(mut names: Vec<String>, index: usize) -> Option<String> {
+    if names.len() <= 1 {
+        return None;
+    }
+    let clamped = index.min(names.len() - 1);
+    let name = names.swap_remove(clamped);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Resolve the XRandR output name for `index` (matching `outputs()` order)
+/// when running on a multi-monitor X11 session. Returns `None` on Wayland,
+/// single-monitor setups, or when RandR is unavailable.
+pub(crate) fn output_name_for_index(index: usize) -> Option<String> {
+    let set = |key| std::env::var_os(key).is_some_and(|s| !s.is_empty());
+    if set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET") || !set("DISPLAY") {
+        return None;
+    }
+    let lib = Libraries::load()?;
+    let rr = lib.randr.as_ref()?;
+    unsafe {
+        let d = (lib.x.XOpenDisplay)(null());
+        if d.is_null() {
+            return None;
+        }
+        let mut names = Vec::new();
+        if (rr.XRRQueryExtension)(d, &mut 0, &mut 0) != 0 {
+            let root = (lib.x.XDefaultRootWindow)(d);
+            let r = (rr.XRRGetScreenResourcesCurrent)(d, root);
+            if !r.is_null() {
+                for i in 0..(*r).ncrtc {
+                    let id = *(*r).crtcs.add(i as usize);
+                    let crtc = (rr.XRRGetCrtcInfo)(d, r, id);
+                    if crtc.is_null() {
+                        continue;
+                    }
+                    let c = &*crtc;
+                    if c.count > 0 && c.width != 0 && c.height != 0 {
+                        let info = (rr.XRRGetOutputInfo)(d, r, *c.outputs);
+                        if let Some(o) = info.as_ref() {
+                            let n = o.len.max(0) as usize;
+                            let bytes = if n != 0 && !o.name.is_null() {
+                                std::slice::from_raw_parts(o.name.cast::<u8>(), n)
+                            } else {
+                                &[]
+                            };
+                            names.push(String::from_utf8_lossy(bytes).into_owned());
+                            (rr.XRRFreeOutputInfo)(info);
+                        }
+                    }
+                    (rr.XRRFreeCrtcInfo)(crtc);
+                }
+                (rr.XRRFreeScreenResources)(r);
+            }
+        }
+        (lib.x.XCloseDisplay)(d);
+        select_sync_output(names, index)
+    }
+}
+
 fn change_mode(s: &Server, crtc: Id, mode: Id) -> Option<(Id, Id)> {
     let rr = s.rr?;
     if crtc == 0 || mode == 0 {
@@ -429,18 +489,19 @@ fn change_mode(s: &Server, crtc: Id, mode: Id) -> Option<(Id, Id)> {
         let c = (rr.XRRGetCrtcInfo)(s.d, r, crtc);
         let mut old = None;
         if !c.is_null() {
-            if (rr.XRRSetCrtcConfig)(
-                s.d,
-                r,
-                crtc,
-                0,
-                (*c).x,
-                (*c).y,
-                mode,
-                (*c).rotation,
-                (*c).outputs,
-                (*c).count,
-            ) == 0
+            if (*c).mode != mode
+                && (rr.XRRSetCrtcConfig)(
+                    s.d,
+                    r,
+                    crtc,
+                    0,
+                    (*c).x,
+                    (*c).y,
+                    mode,
+                    (*c).rotation,
+                    (*c).outputs,
+                    (*c).count,
+                ) == 0
             {
                 old = Some((crtc, (*c).mode));
             }
@@ -485,16 +546,39 @@ fn property(s: &Server, id: Id, index: Atom, kind: Id, data: &[Id]) {
         );
     }
 }
-fn fullscreen(s: &Server, w: &mut Owner, kind: i32, monitor: Id, mode: Id) {
-    restore(s, w);
-    let id = if monitor == 0 { w.crtc } else { monitor };
-    let screen = s
-        .outputs
+fn target_screen_in(outputs: &[Screen], monitor: Id, fallback: Id) -> Option<Screen> {
+    let id = if monitor == 0 { fallback } else { monitor };
+    outputs
         .iter()
         .find(|o| o.id == id)
-        .or_else(|| s.outputs.first());
+        .or_else(|| outputs.first())
+        .copied()
+}
+fn target_screen(s: &Server, monitor: Id, fallback: Id) -> Option<Screen> {
+    target_screen_in(&s.outputs, monitor, fallback)
+}
+fn send_net_state(s: &Server, id: Id, action: Id, atom: Id) {
+    let mut event = Event { pad: [0; 24] };
+    event.client = Client {
+        header: Header {
+            kind: 33,
+            window: id,
+            ..Header::default()
+        },
+        message: s.atom(NetState),
+        format: 32,
+        data: [action, atom, 0, 1, 0],
+    };
+    unsafe {
+        (s.x.XSendEvent)(s.d, s.root, 0, ROOT_EVENTS, &mut event);
+    }
+}
+fn fullscreen(s: &Server, w: &mut Owner, kind: i32, monitor: Id, mode: Id) {
+    restore(s, w);
+    let screen = target_screen(s, monitor, w.crtc);
     let enabled = kind != 0;
     let x = s.x;
+    let full = s.atom(Full);
     unsafe {
         if enabled {
             w.saved.get_or_insert(w.rect);
@@ -502,10 +586,21 @@ fn fullscreen(s: &Server, w: &mut Owner, kind: i32, monitor: Id, mode: Id) {
                 if kind == 2 {
                     w.restore = change_mode(s, o.id, mode);
                 }
-                (x.XMoveWindow)(s.d, w.id, o.rect.x, o.rect.y);
+                if !w.visible {
+                    w.rect.x = o.rect.x;
+                    w.rect.y = o.rect.y;
+                    hints(s, w, w.rect.w, w.rect.h, true);
+                    (x.XMoveWindow)(s.d, w.id, o.rect.x, o.rect.y);
+                } else {
+                    if w.fullscreen && o.id != w.crtc {
+                        send_net_state(s, w.id, 0, full);
+                    }
+                    if !w.fullscreen || o.id != w.crtc {
+                        (x.XMoveWindow)(s.d, w.id, o.rect.x, o.rect.y);
+                    }
+                }
             }
         }
-        let full = s.atom(Full);
         if !w.visible {
             property(
                 s,
@@ -519,19 +614,9 @@ fn fullscreen(s: &Server, w: &mut Owner, kind: i32, monitor: Id, mode: Id) {
                 },
             );
         } else {
-            let mut event = Event { pad: [0; 24] };
-            event.client = Client {
-                header: Header {
-                    kind: 33,
-                    window: w.id,
-                    ..Header::default()
-                },
-                message: s.atom(NetState),
-                format: 32,
-                data: [enabled as Id, full, 0, 1, 0],
-            };
-            (x.XSendEvent)(s.d, s.root, 0, ROOT_EVENTS, &mut event);
+            send_net_state(s, w.id, enabled as Id, full);
         }
+        w.fullscreen = enabled;
         let target = if !enabled {
             w.saved.take()
         } else if s.bare() {
@@ -567,6 +652,10 @@ unsafe extern "C" fn create(
                     (x.XDefaultDepth)(d, s.screen),
                 )
             };
+        let target = (o.fullscreen != 0)
+            .then(|| target_screen(s, o.monitor, 0))
+            .flatten();
+        let (x0, y0) = target.map_or((o.x, o.y), |m| (m.rect.x, m.rect.y));
         let map = (x.XCreateColormap)(d, s.root, visual, 0);
         let mut attrs = SetAttributes::default();
         attrs.colormap = map;
@@ -574,15 +663,15 @@ unsafe extern "C" fn create(
         attrs.event_mask = 3 | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 21) | (1 << 22);
         let mask = (1 << 13) | (1 << 3) | (1 << 1) | (1 << 11);
         let id = (x.XCreateWindow)(
-            d, s.root, o.x, o.y, o.width, o.height, 0, depth, 1, visual, mask, &mut attrs,
+            d, s.root, x0, y0, o.width, o.height, 0, depth, 1, visual, mask, &mut attrs,
         );
         if id == 0 {
             (x.XFreeColormap)(d, map);
             return false;
         }
         let rect = Rect {
-            x: o.x,
-            y: o.y,
+            x: x0,
+            y: y0,
             w: o.width as i32,
             h: o.height as i32,
         };
@@ -596,6 +685,7 @@ unsafe extern "C" fn create(
             saved: None,
             resizable: o.resizable,
             visible: false,
+            fullscreen: false,
             focused: false,
             down: [false; 256],
             crtc: 0,
@@ -623,7 +713,7 @@ unsafe extern "C" fn create(
         property(s, id, Type, ATOM, &[s.atom(Normal)]);
         property(s, id, Bypass, CARDINAL, &[1]);
         (x.XSetWMProtocols)(d, id, [s.atom(Delete), s.atom(Ping)].as_ptr(), 2);
-        hints(s, &w, rect.w, rect.h, o.positioned);
+        hints(s, &w, rect.w, rect.h, o.positioned || target.is_some());
         let n = o.icon_width as usize * o.icon_height as usize;
         if !o.icon.is_null() && n != 0 {
             let mut image = Vec::new();
@@ -807,6 +897,53 @@ unsafe fn frame_extents(s: &Server, w: &Owner, q: &Query) {
         position(w, q);
     }
 }
+unsafe fn sync_position(s: &Server, w: &mut Owner, q: &Query) {
+    unsafe {
+        let (mut px, mut py) = (w.rect.x, w.rect.y);
+        if (s.x.XTranslateCoordinates)(s.d, w.id, s.root, 0, 0, &mut px, &mut py, &mut 0) != 0 {
+            w.rect.x = px;
+            w.rect.y = py;
+            position(w, q);
+            locate(w, s);
+        }
+    }
+}
+unsafe fn net_wm_state(s: &Server, w: &mut Owner) {
+    unsafe {
+        let mut buf = null_mut();
+        let mut n = 0;
+        let mut format = 0;
+        let ok = (s.x.XGetWindowProperty)(
+            s.d,
+            w.id,
+            s.atom(NetState),
+            0,
+            32,
+            0,
+            ATOM,
+            &mut 0,
+            &mut format,
+            &mut n,
+            &mut 0,
+            &mut buf,
+        ) == 0;
+        if ok {
+            let atoms = if format == 32 && n > 0 && !buf.is_null() {
+                std::slice::from_raw_parts(buf.cast::<Id>(), n as usize)
+            } else {
+                &[]
+            };
+            let full = atoms.contains(&s.atom(Full));
+            let hidden = atoms.contains(&s.atom(Hidden));
+            w.fullscreen = full;
+            dw_event(w.rust, FULLSCREEN, full.into(), 0, null());
+            dw_event(w.rust, MINIMIZED, hidden.into(), 0, null());
+        }
+        if !buf.is_null() {
+            (s.x.XFree)(buf.cast());
+        }
+    }
+}
 // SAFETY: XNextEvent fills the union variant selected by its type tag.
 // Window nodes remain linked for the duration of dispatch.
 unsafe fn process(s: &Server, e: &mut Event) {
@@ -842,9 +979,11 @@ unsafe fn process(s: &Server, e: &mut Event) {
                 if item == s.atom(Ping) {
                     e.client.header.window = s.root;
                     (x.XSendEvent)(d, s.root, 0, ROOT_EVENTS, e);
+                    (x.XFlush)(d);
                 }
             }
             12 if e.details.values[4] == 0 => dw_event(state, REDRAW, 0, 0, null()),
+            19 | 21 => sync_position(s, w, q),
             22 => {
                 let c = &e.configure;
                 let (mut px, mut py) = (c.x, c.y);
@@ -883,6 +1022,7 @@ unsafe fn process(s: &Server, e: &mut Event) {
                 null(),
             ),
             28 if e.property.atom == s.atom(Frame) => frame_extents(s, w, q),
+            28 if e.property.atom == s.atom(NetState) && w.visible => net_wm_state(s, w),
             _ => {}
         }
     }
@@ -957,5 +1097,52 @@ unsafe extern "C" fn pump(ptr: usize, wake: i32, ns: i64) -> i32 {
             process(s, &mut e);
         }
         ready
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_output_requires_multi_monitor_and_clamps_index() {
+        assert_eq!(select_sync_output(vec![], 0), None);
+        assert_eq!(select_sync_output(vec!["DP-0".into()], 0), None);
+        let list = || vec!["DVI-D-0".into(), "DP-0".into(), "HDMI-0".into()];
+        assert_eq!(select_sync_output(list(), 0).as_deref(), Some("DVI-D-0"));
+        assert_eq!(select_sync_output(list(), 1).as_deref(), Some("DP-0"));
+        assert_eq!(select_sync_output(list(), 2).as_deref(), Some("HDMI-0"));
+        assert_eq!(select_sync_output(list(), 9).as_deref(), Some("HDMI-0"));
+        assert_eq!(select_sync_output(vec!["DVI-D-0".into(), String::new()], 1), None);
+    }
+
+    #[test]
+    fn target_screen_resolves_explicit_fallback_and_first() {
+        let outputs = [
+            Screen {
+                id: 10,
+                rect: Rect {
+                    x: 1920,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                scale: 1.0,
+            },
+            Screen {
+                id: 20,
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                scale: 1.0,
+            },
+        ];
+        assert_eq!(target_screen_in(&outputs, 20, 10).map(|s| s.id), Some(20));
+        assert_eq!(target_screen_in(&outputs, 0, 20).map(|s| s.id), Some(20));
+        assert_eq!(target_screen_in(&outputs, 99, 0).map(|s| s.id), Some(10));
+        assert_eq!(target_screen_in(&[], 20, 10).map(|s| s.id), None);
     }
 }

@@ -226,6 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         &startup_lines(&cfg, &dirs),
     );
+    app::prepare_display_env(cfg.display_monitor);
 
     if cli.restart {
         deadlib_log::info!(

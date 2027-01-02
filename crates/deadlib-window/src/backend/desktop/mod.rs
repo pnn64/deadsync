@@ -19,6 +19,8 @@ use std::{
 };
 mod native;
 use native::*;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) use native::x11_output_name_for_index;
 mod refresh;
 pub use refresh::*;
 #[cfg(test)]

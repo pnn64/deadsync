@@ -1472,6 +1472,36 @@ pub fn load_config() -> config::runtime_state::PublishedConfigEffects {
     effects
 }
 
+/// Prepare single-threaded display environment hints before worker threads or
+/// graphics drivers start.
+///
+/// On multi-monitor X11 setups, NVIDIA's Vulkan X11 driver defaults `FIFO`
+/// vblank sync to the X11 primary monitor even when the window runs on a
+/// higher-refresh secondary output. Setting `__GL_SYNC_DISPLAY_DEVICE` to the
+/// configured XRandR output name (when the user has not overridden it) aligns
+/// driver vblank sync with the selected monitor; Mesa and non-NVIDIA drivers
+/// ignore this variable.
+pub fn prepare_display_env(monitor_index: usize) {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if std::env::var_os("__GL_SYNC_DISPLAY_DEVICE").is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        if let Some(output) = deadlib_window::display::x11_sync_display_device(monitor_index) {
+            info!(
+                "X11 display sync target: __GL_SYNC_DISPLAY_DEVICE={output} (monitor={monitor_index})"
+            );
+            // SAFETY: called once during single-threaded startup before any
+            // worker threads are spawned.
+            unsafe {
+                std::env::set_var("__GL_SYNC_DISPLAY_DEVICE", &output);
+            }
+        }
+    }
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let _ = monitor_index;
+}
+
 /// Load local profiles after the machine settings have been loaded.
 pub fn load_profiles() {
     profile_data::app_runtime::initialize_machine_player_defaults(

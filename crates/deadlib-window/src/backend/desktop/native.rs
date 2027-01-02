@@ -67,6 +67,8 @@ pub(super) struct Api {
 #[cfg(not(target_os = "macos"))]
 mod unix;
 #[cfg(not(target_os = "macos"))]
+pub(crate) use unix::x11::output_name_for_index as x11_output_name_for_index;
+#[cfg(not(target_os = "macos"))]
 pub(super) use unix::x11::query as dw_x11_query;
 #[cfg(target_os = "macos")]
 mod appkit;

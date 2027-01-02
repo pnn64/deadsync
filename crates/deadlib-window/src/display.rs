@@ -194,6 +194,15 @@ pub fn resolve_monitor(
     (handle, count, clamped)
 }
 
+/// Return the XRandR output name for `monitor_index` when running on a
+/// multi-monitor X11 session, matching `available_monitors()` order.
+/// Returns `None` on Wayland, single-monitor X11 setups, or without RandR.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[must_use]
+pub fn x11_sync_display_device(monitor_index: usize) -> Option<String> {
+    crate::backend::x11_output_name_for_index(monitor_index)
+}
+
 /// Center the requested client area on the given monitor, clamped to its bounds.
 #[must_use]
 pub fn default_window_position(
